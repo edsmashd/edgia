@@ -66,6 +66,7 @@ const {
 const { hasCmpClassOrId, isOnlyAdLabelText, isRealtimeAppHost } = require('../content/cosmetic-and-cookies.js');
 import {
   shouldCloseOnActionClick,
+  evaluateActionClick,
   selectOtherUnpinnedTabs,
   selectTabsBelowUnpinned,
   selectAllUnpinnedTabs
@@ -712,13 +713,15 @@ test('Dark Override: emits native color-scheme only light without CSS invert or 
   assert.doesNotMatch(css, /invert\s*\(|hue-rotate\s*\(/i);
 
   const playerCss = buildVideoPlayerControlsFixCss();
-  assert.match(playerCss, /\.ytp-volume-slider-handle/);
-  assert.match(playerCss, /\.ytp-load-progress/);
-  assert.match(playerCss, /\.ytp-progress-list/);
-  assert.match(playerCss, /#808080/i);
-  assert.match(playerCss, /brightness\(2\.5\)/);
-  assert.doesNotMatch(playerCss, /invert\s*\(/i);
-  assert.doesNotMatch(playerCss, /(^|[\s{]):root|body\s*\{/i);
+  assert.equal(playerCss, '');
+  assert.doesNotMatch(playerCss, /#808080|brightness\(2\.5\)|invert\s*\(/i);
+
+  assert.equal(isProtectedControlSelector('.ytp-load-progress'), true);
+  assert.equal(isProtectedControlSelector('.ytp-play-progress'), true);
+  assert.equal(isProtectedControlSelector('.ytp-progress-list'), true);
+  assert.equal(isProtectedControlSelector('.vp-progress'), true);
+  assert.equal(isProtectedControlSelector('media-time-range'), true);
+  assert.equal(isProtectedControlSelector('.video-player .buffer-bar'), true);
 
   assert.equal(hostMatchesPattern('www.skool.com', 'www.skool.com'), true);
   assert.equal(hostMatchesPattern('sub.skool.com', 'skool.com'), true);
@@ -749,6 +752,12 @@ test('Close Tab Toolbar: protects pinned tabs and selects cleanup targets accura
   assert.equal(shouldCloseOnActionClick(tabs[0]), false);
   assert.equal(shouldCloseOnActionClick(tabs[2]), true);
   assert.equal(shouldCloseOnActionClick(null), false);
+
+  assert.equal(evaluateActionClick(tabs[2], undefined, 10_000), 'close');
+  assert.equal(evaluateActionClick(tabs[0], undefined, 10_000), 'prompt_pinned');
+  assert.equal(evaluateActionClick(tabs[0], 8_500, 10_000, 4000), 'confirm_close');
+  assert.equal(evaluateActionClick(tabs[0], 4_000, 10_000, 4000), 'prompt_pinned');
+  assert.equal(evaluateActionClick(null, undefined, 10_000), 'ignore');
 
   assert.deepEqual(selectOtherUnpinnedTabs(tabs, 4), [3, 5]);
   assert.deepEqual(selectTabsBelowUnpinned(tabs, tabs[2]), [4, 5]);

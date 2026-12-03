@@ -6,20 +6,7 @@
   }
 
   function buildVideoPlayerControlsFixCss() {
-    return [
-      '.ytp-progress-list, .ytp-play-progress, .ytp-load-progress {',
-      '  forced-color-adjust: none !important;',
-      '}',
-      '.ytp-progress-list {',
-      '  background-color: rgba(255, 255, 255, 0.25) !important;',
-      '}',
-      '.ytp-load-progress {',
-      '  background-color: #808080 !important;',
-      '}',
-      '.ytp-volume-slider-handle, .ytp-scrubber-button {',
-      '  filter: brightness(2.5) !important;',
-      '}'
-    ].join('\n');
+    return '';
   }
 
   function hostMatchesPattern(host, pattern) {
@@ -34,7 +21,7 @@
     return h === p || h.endsWith(`.${p}`);
   }
 
-  const PROTECTED_CONTROL_RE = /(::-webkit-slider-thumb|::-moz-range-thumb|::-webkit-slider-runnable-track|::-moz-range-track|::-webkit-media-controls|\.ytp-|\.html5-video-player|\.vjs-|\.plyr|\.jw-|\.shaka-|\.mejs-|volume|scrubber|seek-bar|seekbar|slider-handle|slider-thumb|range-thumb|knob|toggle-thumb|switch-thumb|switch-handle|play-btn|play-button)/i;
+  const PROTECTED_CONTROL_RE = /(::-webkit-slider-thumb|::-moz-range-thumb|::-webkit-slider-runnable-track|::-moz-range-track|::-webkit-media-controls|\.ytp-|\.vp-|\.html5-video-player|\.vjs-|\.plyr|\.jw-|\.shaka-|\.mejs-|mux-player|media-controller|media-time-range|wistia|video-player|progress-bar|progress-list|play-progress|load-progress|buffer-bar|buffered|time-rail|timeline-progress|\[role=["']?progressbar["']?\]|volume|scrubber|seek-bar|seekbar|slider-handle|slider-thumb|range-thumb|knob|toggle-thumb|switch-thumb|switch-handle|play-btn|play-button)/i;
 
   function isProtectedControlSelector(selectorText) {
     if (!selectorText) return false;
@@ -603,7 +590,7 @@
     for (let i = 0; i < limit; i++) {
       const el = targets[i];
       if (!el || el.closest('[data-edgier-no-dark]')) continue;
-      if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls')) continue;
+      if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vp-controls, .vjs-control-bar, .plyr__controls, mux-player, media-controller, .wistia_chrome, .video-player, [role="progressbar"]')) continue;
       if (el.tagName === 'DIV' && !hasDirectText(el)) continue;
 
       if (el.hasAttribute(FG_RESCUE_ATTR)) el.removeAttribute(FG_RESCUE_ATTR);
@@ -661,11 +648,11 @@
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
       if (!el || !el.style || el.closest('[data-edgier-no-dark]')) continue;
-      if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls, [role="slider"], [role="switch"], [role="progressbar"]')) {
+      if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vp-controls, .vjs-control-bar, .plyr__controls, mux-player, media-controller, .wistia_chrome, .video-player, [role="slider"], [role="switch"], [role="progressbar"]')) {
         continue;
       }
       const clsId = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
-      if (/(volume|scrubber|slider-thumb|slider-handle|range-thumb|knob|toggle-thumb|switch-thumb)/i.test(clsId)) {
+      if (/(volume|scrubber|slider-thumb|slider-handle|range-thumb|knob|toggle-thumb|switch-thumb|progress|buffer|time-rail)/i.test(clsId)) {
         continue;
       }
       const body = transformStyleDeclarations(el.style, true);
@@ -702,11 +689,7 @@
       isNativeDark = false;
       setDarkMeta('dark');
       ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
-
-      const host = location.hostname.toLowerCase();
-      if (host.includes('youtube.com') || host === 'youtu.be') {
-        ensureStyleEl(VIDEO_FIX_STYLE_ID, buildVideoPlayerControlsFixCss());
-      }
+      removeElById(VIDEO_FIX_STYLE_ID);
 
       const chunks = [];
       const sheets = document.styleSheets;
@@ -773,6 +756,7 @@
       rescuedColor[i].removeAttribute(RESCUE_COLOR_ATTR);
     }
     if (stateLabel === 'native-dark') {
+      removeElById(VIDEO_FIX_STYLE_ID);
       removeElById(EXCLUDE_STYLE_ID);
       setDarkMeta(null);
     } else if (stateLabel === 'excluded') {

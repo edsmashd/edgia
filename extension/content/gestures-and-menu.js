@@ -251,6 +251,161 @@
     }, 1300);
   }
 
+  // --- Quick Confirmation Card for Pinned Tab Close ---
+  let closePinnedTimer = null;
+
+  function dismissClosePinnedConfirm() {
+    if (closePinnedTimer) {
+      clearTimeout(closePinnedTimer);
+      closePinnedTimer = null;
+    }
+    const existing = document.getElementById('edgier-close-pinned-confirm');
+    if (existing) existing.remove();
+  }
+
+  function showClosePinnedConfirm({ tabId = null, title = '' } = {}) {
+    dismissClosePinnedConfirm();
+    const rootParent = document.documentElement || document.body;
+    if (!rootParent) return;
+
+    const host = document.createElement('div');
+    host.id = 'edgier-close-pinned-confirm';
+    host.style.cssText =
+      'position:fixed;top:14px;right:14px;z-index:2147483647;width:300px;max-width:calc(100vw - 28px);';
+    const shadow = host.attachShadow({ mode: 'closed' });
+
+    const style = document.createElement('style');
+    style.textContent = `
+      * { box-sizing: border-box; }
+      .card {
+        background: #202020;
+        color: #f3f3f3;
+        border: 1px solid rgba(252, 225, 0, 0.35);
+        border-radius: 9px;
+        padding: 12px 13px;
+        font: 12.5px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56);
+      }
+      .hdr {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+        font-size: 13px;
+        margin-bottom: 4px;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #fce100;
+        flex-shrink: 0;
+      }
+      .sub {
+        color: #b4b8c2;
+        font-size: 11.5px;
+        margin: 0 0 10px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .actions {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+      .btn {
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.06);
+        color: #f3f3f3;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font: 500 12px/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        cursor: pointer;
+      }
+      .btn:hover { background: rgba(255, 255, 255, 0.12); }
+      .btn.confirm {
+        background: #d94646;
+        border-color: #d94646;
+        color: #ffffff;
+        font-weight: 600;
+      }
+      .btn.confirm:hover { background: #ef5350; border-color: #ef5350; }
+      .btn:focus-visible { outline: 2px solid #4cc2ff; outline-offset: 1px; }
+    `;
+
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'hdr';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const hdrText = document.createElement('span');
+    hdrText.textContent = 'Close pinned tab?';
+    hdr.append(dot, hdrText);
+
+    const sub = document.createElement('p');
+    sub.className = 'sub';
+    sub.textContent = title || window.location.hostname || 'This tab is pinned.';
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+
+    const keepBtn = document.createElement('button');
+    keepBtn.className = 'btn';
+    keepBtn.type = 'button';
+    keepBtn.textContent = 'Keep';
+    keepBtn.addEventListener('click', dismissClosePinnedConfirm);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'btn confirm';
+    closeBtn.type = 'button';
+    closeBtn.textContent = 'Close tab';
+    closeBtn.addEventListener('click', () => {
+      dismissClosePinnedConfirm();
+      chrome.runtime.sendMessage({
+        type: 'EDGIER_CLOSE_ACTIVE_TAB',
+        tabId: typeof tabId === 'number' ? tabId : undefined,
+        force: true
+      }, () => {
+        void chrome.runtime?.lastError;
+      });
+    });
+
+    card.addEventListener('mouseenter', () => {
+      if (closePinnedTimer) {
+        clearTimeout(closePinnedTimer);
+        closePinnedTimer = null;
+      }
+    });
+    card.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        dismissClosePinnedConfirm();
+      }
+    });
+
+    actions.append(closeBtn, keepBtn);
+    card.append(hdr, sub, actions);
+    shadow.append(style, card);
+    rootParent.appendChild(host);
+    try { closeBtn.focus(); } catch {}
+
+    closePinnedTimer = setTimeout(dismissClosePinnedConfirm, 5000);
+  }
+
+  chrome.runtime?.onMessage?.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === 'EDGIER_SHOW_CLOSE_PINNED_CONFIRM') {
+      showClosePinnedConfirm({
+        tabId: msg.tabId,
+        title: msg.title || document.title || ''
+      });
+      sendResponse({ ok: true });
+      return false;
+    }
+    return false;
+  });
+
   // --- Right-Click Flick Gesture Engine ---
   let tracking = false;
   let drawActive = false;
@@ -355,7 +510,10 @@
       chrome.runtime.sendMessage({ type: 'EDGIER_CLOSE_ACTIVE_TAB' }, (res) => {
         void chrome.runtime?.lastError;
         if (res?.protected) {
-          showToast('Pinned tab protected');
+          showClosePinnedConfirm({
+            tabId: res.tabId,
+            title: res.title || document.title || ''
+          });
         }
       });
     } else if (action === 'reopen_tab') {
