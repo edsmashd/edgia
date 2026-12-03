@@ -43,6 +43,7 @@ Edgia hardens Microsoft Edge (`msedge.exe`) on Windows 11 without maintaining a 
    - **Customizable New Tab Page**: Built-in search engine selector (DuckDuckGo, Google, Brave, Kagi, Perplexity, Bing, Startpage, Ecosia, or Custom `%s`), solid colour swatches, 7 offline procedural textures, and compressed local/URL wallpapers with scrim dim and blur.
    - **Minimal Fluent Right-Click Menu & Flick Gestures**: Clean dark context menu with clean link copying (tracking parameters stripped), `Copy image`, `Copy`, plus quick right-click mouse gestures (`↘` close tab, `↖` reopen tab, `←/→` back/forward; hold `Shift + Right-click` anytime for the full Edge menu).
    - **Encrypted Local Vault & Private-Session PIN**: Argon2id + AES-256-GCM credential storage (`vault.enc`), `Zeroizing` RAM buffers, idle auto-lock, and Private/Incognito curtain lock.
+   - **State-Separate Multi-Account Windows**: Dragging a tab into a new window prompts whether to **Keep sign-ins**, move into a persistent **state-separate Edge profile window** (`--profile-directory` via Shield's `/v1/accounts/open`), or open a signed-out **InPrivate** window, with 1-click switching in Control Center → Privacy.
    - **Meet QoS Priority**: Detects active Google Meet calls and pauses background prefetch while boosting browser priority.
 
 ---

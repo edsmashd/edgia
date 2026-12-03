@@ -72,6 +72,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/qos/meet", post(post_qos_meet))
         .route("/v1/preconnect", post(post_preconnect))
         .route("/v1/system/startup", get(get_system_startup).patch(patch_system_startup))
+        .route("/v1/accounts", get(get_accounts))
+        .route("/v1/accounts/whoami", get(get_accounts_whoami))
+        .route("/v1/accounts/open", post(post_accounts_open))
+        .route("/v1/accounts/{id}", delete(delete_account))
         .route("/v1/agent/capabilities", get(get_agent_capabilities))
         .route("/v1/agent/fetch", post(post_agent_fetch))
         .route("/v1/agent/tabs", get(get_agent_tabs))
@@ -1181,4 +1185,106 @@ async fn post_agent_mcp(
     Json(req): Json<crate::agent::McpRequest>,
 ) -> impl IntoResponse {
     Json(crate::agent::handle_mcp_request(state, req).await)
+}
+
+async fn get_accounts(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "accounts": state.accounts.list()
+    }))
+}
+
+async fn get_accounts_whoami(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "account": state.accounts.peek_recent_spawn()
+    }))
+}
+
+async fn post_accounts_open(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::accounts::OpenAccountRequest>,
+) -> Response {
+    let valid_url = match crate::accounts::validate_open_url(req.url.as_deref()) {
+        Ok(u) => u,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    let account = match state.accounts.get_or_create(
+        req.account_id.as_deref(),
+        req.label.as_deref(),
+        req.create_new.unwrap_or(false),
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(err) = crate::accounts::seed_isolated_profile_preferences(
+        &state.paths.profile_dir,
+        &account.profile_dir,
+        &account.label,
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
+
+    state.accounts.record_recent_spawn(&account);
+
+    let skip_spawn = std::env::var("EDGIER_TEST_NO_SPAWN")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    if !skip_spawn {
+        if let Err(err) = crate::accounts::spawn_isolated_account_window(
+            &state.paths.profile_dir,
+            &account,
+            valid_url.as_deref(),
+            req.bounds.as_ref(),
+        ) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "account": account
+    }))
+    .into_response()
+}
+
+async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.accounts.delete(&id) {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "account not found" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }

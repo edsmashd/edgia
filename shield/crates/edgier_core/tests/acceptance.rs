@@ -2558,3 +2558,86 @@ async fn site_protection_levels_aggressive_lighter_normal_native() {
     proxy_task.abort();
     upstream_task.abort();
 }
+
+#[tokio::test]
+async fn isolated_account_profiles_api_lifecycle() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap();
+    std::env::set_var("EDGIER_TEST_NO_SPAWN", "1");
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = EdgierPaths::from_root(dir.path().to_path_buf());
+    let state = AppState::bootstrap(paths, 0, 0).unwrap();
+    let token = state.auth_token.clone();
+
+    let (api_addr, api_fut) = bind_api(Arc::clone(&state), SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let api_task = tokio::spawn(api_fut);
+
+    // 1. Initially empty
+    let (st_list0, body_list0) =
+        send_api(api_addr, Method::GET, "/v1/accounts", Some(&token), None).await;
+    assert_eq!(st_list0, StatusCode::OK);
+    let json_list0: serde_json::Value = serde_json::from_slice(&body_list0).unwrap();
+    assert_eq!(json_list0["accounts"].as_array().unwrap().len(), 0);
+
+    // 2. Reject unsafe javascript: URL
+    let bad_payload = serde_json::json!({
+        "url": "javascript:alert(1)",
+        "label": "Work",
+        "create_new": true
+    })
+    .to_string();
+    let (st_bad, _) =
+        send_api(api_addr, Method::POST, "/v1/accounts/open", Some(&token), Some(bad_payload)).await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+    // 3. Create & open Work account (spawning skipped via EDGIER_TEST_NO_SPAWN=1)
+    let open_payload = serde_json::json!({
+        "url": "https://mail.google.com/",
+        "label": "Work",
+        "create_new": true,
+        "bounds": { "left": 40, "top": 40, "width": 1200, "height": 800 }
+    })
+    .to_string();
+    let (st_open, body_open) =
+        send_api(api_addr, Method::POST, "/v1/accounts/open", Some(&token), Some(open_payload)).await;
+    assert_eq!(st_open, StatusCode::OK);
+    let json_open: serde_json::Value = serde_json::from_slice(&body_open).unwrap();
+    let acct_id = json_open["account"]["id"].as_str().unwrap().to_string();
+    assert_eq!(json_open["account"]["label"], "Work");
+    assert_eq!(json_open["account"]["profile_dir"], "EdgiaAccount-work");
+    assert!(dir
+        .path()
+        .join("profile")
+        .join("EdgiaAccount-work")
+        .join("Preferences")
+        .is_file());
+
+    // 4. Recent spawn whoami returns Work account
+    let (st_who, body_who) =
+        send_api(api_addr, Method::GET, "/v1/accounts/whoami", Some(&token), None).await;
+    assert_eq!(st_who, StatusCode::OK);
+    let json_who: serde_json::Value = serde_json::from_slice(&body_who).unwrap();
+    assert_eq!(json_who["account"]["id"], acct_id);
+
+    // 5. Delete account cleanly
+    let (st_del, _) = send_api(
+        api_addr,
+        Method::DELETE,
+        &format!("/v1/accounts/{acct_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+
+    let (st_list1, body_list1) =
+        send_api(api_addr, Method::GET, "/v1/accounts", Some(&token), None).await;
+    assert_eq!(st_list1, StatusCode::OK);
+    let json_list1: serde_json::Value = serde_json::from_slice(&body_list1).unwrap();
+    assert_eq!(json_list1["accounts"].as_array().unwrap().len(), 0);
+
+    std::env::remove_var("EDGIER_TEST_NO_SPAWN");
+    api_task.abort();
+}

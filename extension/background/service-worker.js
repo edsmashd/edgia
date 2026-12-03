@@ -231,6 +231,43 @@ function navHostInList(host, list) {
 }
 
 /**
+ * Pure predicate deciding whether pulling a tab into a newly created window should
+ * show the state-separate account prompt.
+ */
+export function shouldPromptWindowIsolation({
+  detachedAt = 0,
+  windowCreatedAt = 0,
+  now = Date.now(),
+  oldWindowId = null,
+  newWindowId = null,
+  windowTabCount = 0,
+  url = '',
+  incognito = false,
+  promptEnabled = true
+}) {
+  if (promptEnabled === false || incognito) return false;
+  if (typeof newWindowId !== 'number' || typeof oldWindowId !== 'number') return false;
+  if (newWindowId === oldWindowId) return false;
+  if (windowTabCount !== 1) return false;
+  if (!detachedAt || !windowCreatedAt) return false;
+  if (now - detachedAt > 3000 || now - windowCreatedAt > 3000) return false;
+
+  const rawUrl = String(url || '').trim();
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return true;
+    if (u.protocol === 'chrome-extension:' && u.pathname.endsWith('/newtab/newtab.html')) {
+      return true;
+    }
+    if (u.protocol === 'edge:' && u.hostname === 'newtab') return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
  * Pure background decision for newly opened tabs inside InPrivate windows.
  * Never touches internal browser tabs (`edge://`, `chrome://`, extensions, `about:newtab`).
  */
@@ -800,14 +837,82 @@ async function syncMeetPriorityState() {
   }
 }
 
+const recentDetachedTabs = new Map();
+const recentCreatedWindows = new Map();
+
+function sanitizeHttpUrlForNewWindow(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.href;
+    }
+  } catch {
+    // Fall back to clean new tab
+  }
+  return null;
+}
+
+async function isIsolatedAccountProfile() {
+  try {
+    const local = await chrome.storage.local.get(['edgier_isolated_account']);
+    return Boolean(local?.edgier_isolated_account?.profile_dir);
+  } catch {
+    return false;
+  }
+}
+
+async function detectIsolatedProfileOnInstall() {
+  try {
+    await bootstrapFromNativeHost();
+    const res = await apiFetch('/v1/accounts/whoami', { timeoutMs: 2000 });
+    if (res.ok && res.data?.account?.id) {
+      await chrome.storage.local.set({ edgier_isolated_account: res.data.account });
+      if (chrome.tabs?.query) {
+        const tabs = await chrome.tabs.query({}).catch(() => []);
+        const nonSync = tabs.filter((t) => !String(t.url || '').startsWith('edge://sync-confirmation-dialog'));
+        if (nonSync.length > 0) {
+          for (const t of tabs) {
+            if (t.id && String(t.url || '').startsWith('edge://sync-confirmation-dialog')) {
+              chrome.tabs.remove(t.id).catch(() => {});
+            }
+          }
+        }
+      }
+      return res.data.account;
+    }
+  } catch {
+    // Ignore when Shield is offline
+  }
+  return null;
+}
+
+async function fetchIsolatedAccountsContext() {
+  const [local, apiRes] = await Promise.all([
+    chrome.storage.local.get(['edgier_isolated_account', 'edgier_window_isolate_prompt']),
+    apiFetch('/v1/accounts', { timeoutMs: 2000 }).catch(() => ({ ok: false }))
+  ]);
+  const accounts = apiRes.ok && Array.isArray(apiRes.data?.accounts) ? apiRes.data.accounts : [];
+  return {
+    accounts,
+    currentAccount: local?.edgier_isolated_account || null,
+    promptEnabled: local?.edgier_window_isolate_prompt !== false,
+    shieldOnline: Boolean(apiRes.ok)
+  };
+}
+
 function registerServiceWorkerListeners() {
   loadRuntimeCaches();
-  bootstrapFromNativeHost().then(() => {
+  bootstrapFromNativeHost().then(async () => {
     refreshActionBadge();
     syncMeetPriorityState();
     syncSiteProfilesFromShield();
-    ensureStartupPinnedTabs({ openMissing: false });
-    startAgentCommandBridge();
+    const isolated = await isIsolatedAccountProfile();
+    if (!isolated) {
+      ensureStartupPinnedTabs({ openMissing: false });
+      startAgentCommandBridge();
+    }
   });
 
   chrome.runtime.onStartup.addListener(async () => {
@@ -816,6 +921,9 @@ function registerServiceWorkerListeners() {
     await refreshActionBadge();
     await syncMeetPriorityState();
     await syncSiteProfilesFromShield();
+    if (await isIsolatedAccountProfile()) {
+      return;
+    }
     startAgentCommandBridge();
     const normalWins = chrome.windows?.getAll
       ? (await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])).filter((w) => !w.incognito)
@@ -828,15 +936,21 @@ function registerServiceWorkerListeners() {
     }
   });
 
-  chrome.runtime.onInstalled.addListener(async () => {
+  chrome.runtime.onInstalled.addListener(async (details) => {
     await loadRuntimeCaches();
     await bootstrapFromNativeHost();
+    if (details?.reason === 'install') {
+      await detectIsolatedProfileOnInstall();
+    }
     await refreshActionBadge();
     await syncMeetPriorityState();
     await syncSiteProfilesFromShield();
-    await ensureStartupPinnedTabs({ openMissing: false });
+    const isolated = await isIsolatedAccountProfile();
+    if (!isolated) {
+      await ensureStartupPinnedTabs({ openMissing: false });
+      startAgentCommandBridge();
+    }
     await reinjectNavGuardIntoOpenTabs();
-    startAgentCommandBridge();
   });
 
 let pinnedSyncTimer = null;
@@ -847,6 +961,7 @@ function scheduleAutoSyncPinnedTabs() {
   pinnedSyncTimer = setTimeout(async () => {
     pinnedSyncTimer = null;
     try {
+      if (await isIsolatedAccountProfile()) return;
       const normalWins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
       const mainWin = normalWins.find((w) => !w.incognito);
       if (!mainWin?.id) return;
@@ -934,10 +1049,86 @@ function scheduleAutoSyncPinnedTabs() {
     chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
       clearBlankWatcher(tabId);
       allowedNewTabIds.delete(tabId);
+      recentDetachedTabs.delete(tabId);
       setTimeout(() => syncMeetPriorityState(), 200);
       if (!removeInfo?.isWindowClosing) {
         scheduleAutoSyncPinnedTabs();
       }
+    });
+  }
+  if (chrome.tabs?.onDetached) {
+    chrome.tabs.onDetached.addListener((tabId, detachInfo) => {
+      recentDetachedTabs.set(tabId, {
+        oldWindowId: detachInfo?.oldWindowId,
+        at: Date.now()
+      });
+    });
+  }
+  if (chrome.windows?.onCreated) {
+    chrome.windows.onCreated.addListener((win) => {
+      if (win && typeof win.id === 'number') {
+        recentCreatedWindows.set(win.id, Date.now());
+      }
+    });
+  }
+  if (chrome.tabs?.onAttached) {
+    chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
+      const detached = recentDetachedTabs.get(tabId);
+      recentDetachedTabs.delete(tabId);
+      if (!detached) return;
+      const newWindowId = attachInfo?.newWindowId;
+      if (typeof newWindowId !== 'number') return;
+
+      setTimeout(async () => {
+        try {
+          const [tab, win, local] = await Promise.all([
+            chrome.tabs.get(tabId).catch(() => null),
+            chrome.windows.get(newWindowId, { populate: true }).catch(() => null),
+            chrome.storage.local.get(['edgier_window_isolate_prompt'])
+          ]);
+          if (!tab || !win || win.type !== 'normal') return;
+          const windowCreatedAt = recentCreatedWindows.get(newWindowId) || 0;
+          const tabCount = Array.isArray(win.tabs) ? win.tabs.length : 0;
+          const shouldAsk = shouldPromptWindowIsolation({
+            detachedAt: detached.at,
+            windowCreatedAt,
+            now: Date.now(),
+            oldWindowId: detached.oldWindowId,
+            newWindowId,
+            windowTabCount: tabCount,
+            url: tab.url || tab.pendingUrl || '',
+            incognito: Boolean(win.incognito || tab.incognito),
+            promptEnabled: local?.edgier_window_isolate_prompt !== false
+          });
+          if (!shouldAsk) return;
+
+          const ctx = await fetchIsolatedAccountsContext();
+          const payload = {
+            type: 'EDGIER_SHOW_WINDOW_ISOLATE_PROMPT',
+            tabId: tab.id,
+            url: tab.url || tab.pendingUrl || '',
+            accounts: ctx.accounts,
+            currentAccount: ctx.currentAccount,
+            bounds: {
+              left: typeof win.left === 'number' ? win.left : null,
+              top: typeof win.top === 'number' ? win.top : null,
+              width: typeof win.width === 'number' ? win.width : null,
+              height: typeof win.height === 'number' ? win.height : null
+            }
+          };
+
+          const delivered = await chrome.tabs.sendMessage(tab.id, payload).then(() => true).catch(() => false);
+          if (!delivered && chrome.scripting?.executeScript && /^https?:/i.test(String(tab.url || ''))) {
+            await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              files: ['content/window-isolate-prompt.js']
+            }).catch(() => {});
+            await chrome.tabs.sendMessage(tab.id, payload).catch(() => {});
+          }
+        } catch {
+          // Ignore transient tab drag race
+        }
+      }, 220);
     });
   }
   if (chrome.webNavigation?.onCreatedNavigationTarget) {
@@ -1049,6 +1240,7 @@ function scheduleAutoSyncPinnedTabs() {
   }
 
   chrome.windows.onRemoved.addListener(async (winId) => {
+    recentCreatedWindows.delete(winId);
     if (markedPrivateWindows.delete(winId) || lockedWindows.delete(winId)) {
       await persistPrivateWindowSets();
     }
@@ -1611,6 +1803,69 @@ function scheduleAutoSyncPinnedTabs() {
             sendResponse({ ok: true, cssText: text });
           } catch (err) {
             sendResponse({ ok: false, error: err?.message || 'CSS fetch failed' });
+          }
+          return;
+        }
+        case 'EDGIER_GET_ACCOUNTS': {
+          const ctx = await fetchIsolatedAccountsContext();
+          sendResponse({ ok: true, ...ctx });
+          return;
+        }
+        case 'EDGIER_SET_WINDOW_ISOLATE_PROMPT': {
+          const enabled = msg.enabled !== false;
+          await chrome.storage.local.set({ edgier_window_isolate_prompt: enabled });
+          sendResponse({ ok: true, promptEnabled: enabled });
+          return;
+        }
+        case 'EDGIER_ISOLATE_WINDOW_TO_ACCOUNT': {
+          const cleanUrl = sanitizeHttpUrlForNewWindow(msg.url);
+          const bounds = msg.bounds && typeof msg.bounds === 'object' ? msg.bounds : null;
+          const res = await apiFetch('/v1/accounts/open', {
+            method: 'POST',
+            body: {
+              url: cleanUrl,
+              account_id: msg.accountId || null,
+              label: msg.label || null,
+              create_new: Boolean(msg.createNew),
+              bounds
+            }
+          });
+          if (!res.ok) {
+            sendResponse({ ok: false, error: res.error || 'Could not open separate account window' });
+            return;
+          }
+          const closeId = typeof msg.closeTabId === 'number' ? msg.closeTabId : null;
+          if (closeId != null) {
+            setTimeout(() => {
+              chrome.tabs.remove(closeId).catch(() => {});
+            }, 350);
+          }
+          sendResponse({ ok: true, account: res.data?.account || null });
+          return;
+        }
+        case 'EDGIER_ISOLATE_WINDOW_INPRIVATE': {
+          const cleanUrl = sanitizeHttpUrlForNewWindow(msg.url);
+          const b = msg.bounds && typeof msg.bounds === 'object' ? msg.bounds : {};
+          const createOpts = {
+            incognito: true,
+            focused: true
+          };
+          if (cleanUrl) createOpts.url = cleanUrl;
+          if (typeof b.left === 'number') createOpts.left = b.left;
+          if (typeof b.top === 'number') createOpts.top = b.top;
+          if (typeof b.width === 'number' && b.width >= 200) createOpts.width = b.width;
+          if (typeof b.height === 'number' && b.height >= 200) createOpts.height = b.height;
+          try {
+            const win = await chrome.windows.create(createOpts);
+            const closeId = typeof msg.closeTabId === 'number' ? msg.closeTabId : null;
+            if (closeId != null) {
+              setTimeout(() => {
+                chrome.tabs.remove(closeId).catch(() => {});
+              }, 200);
+            }
+            sendResponse({ ok: true, windowId: win?.id || null });
+          } catch (err) {
+            sendResponse({ ok: false, error: err?.message || 'Failed to open InPrivate window' });
           }
           return;
         }

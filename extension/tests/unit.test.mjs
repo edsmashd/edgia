@@ -26,7 +26,8 @@ import {
   shouldAutoPersistPinnedSet,
   isGoogleMeetCallUrl,
   isTrackerCookie,
-  evaluateBackgroundInPrivateTab
+  evaluateBackgroundInPrivateTab,
+  shouldPromptWindowIsolation
 } from '../background/service-worker.js';
 
 const require = createRequire(import.meta.url);
@@ -1139,4 +1140,34 @@ test('Realtime App Cosmetic Skip: protects Meet/Zoom/Discord/Workspace hosts fro
   assert.equal(isRealtimeAppHost('docs.google.com'), true);
   assert.equal(isRealtimeAppHost('example.com'), false);
   assert.equal(isRealtimeAppHost('news.ycombinator.com'), false);
+});
+
+
+test('Window Isolation Trigger: prompts only for newly torn-out single-tab non-Incognito windows', () => {
+  const base = {
+    detachedAt: 10_000,
+    windowCreatedAt: 10_040,
+    now: 10_260,
+    oldWindowId: 1,
+    newWindowId: 2,
+    windowTabCount: 1,
+    url: 'https://mail.google.com/',
+    incognito: false,
+    promptEnabled: true
+  };
+
+  assert.equal(shouldPromptWindowIsolation(base), true);
+  assert.equal(
+    shouldPromptWindowIsolation({
+      ...base,
+      url: 'chrome-extension://ednpmdiblmigkopkilpfnmmokcdpeiin/newtab/newtab.html'
+    }),
+    true
+  );
+  assert.equal(shouldPromptWindowIsolation({ ...base, windowTabCount: 2 }), false);
+  assert.equal(shouldPromptWindowIsolation({ ...base, incognito: true }), false);
+  assert.equal(shouldPromptWindowIsolation({ ...base, promptEnabled: false }), false);
+  assert.equal(shouldPromptWindowIsolation({ ...base, newWindowId: 1 }), false);
+  assert.equal(shouldPromptWindowIsolation({ ...base, now: 15_000 }), false);
+  assert.equal(shouldPromptWindowIsolation({ ...base, url: 'edge://settings' }), false);
 });

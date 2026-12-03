@@ -106,6 +106,10 @@ impl EdgierPaths {
     pub fn native_host_manifest_path(&self) -> PathBuf {
         self.native_host_dir.join("com.edgier.shield.json")
     }
+
+    pub fn accounts_path(&self) -> PathBuf {
+        self.root.join("accounts.json")
+    }
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {

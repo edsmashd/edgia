@@ -124,6 +124,11 @@
       "matches": ["<all_urls>"],
       "js": ["content/agent-dom.js"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content/window-isolate-prompt.js"],
+      "run_at": "document_idle"
     }
   ],
   "externally_connectable": {

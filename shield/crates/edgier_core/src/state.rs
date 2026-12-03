@@ -52,6 +52,7 @@ pub struct AppState {
     pub media_dl: Arc<MediaDownloader>,
     pub meet_priority_active: AtomicBool,
     pub agent: crate::agent::AgentBridgeState,
+    pub accounts: crate::accounts::AccountManager,
 }
 
 impl AppState {
@@ -74,6 +75,7 @@ impl AppState {
         let vault = VaultManager::new(paths.vault_path(), config.vault_idle_seconds);
         let media_accel = Arc::new(MediaAccelerator::new());
         let media_dl = Arc::new(MediaDownloader::new());
+        let accounts = crate::accounts::AccountManager::load(paths.accounts_path());
         let (stats_tx, _) = broadcast::channel(64);
 
         Ok(Arc::new(Self {
@@ -97,6 +99,7 @@ impl AppState {
             media_dl,
             meet_priority_active: AtomicBool::new(false),
             agent: crate::agent::AgentBridgeState::new(),
+            accounts,
         }))
     }
 
