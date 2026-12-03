@@ -256,6 +256,27 @@
 
     <section class="group">
       <div class="group-hdr row-between">
+        <span>Isolated Account Windows</span>
+        <span id="account-current-badge" class="sub-tag">Primary</span>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Ask when pulling tab out</span>
+          <span id="window-isolate-sub" class="setting-sub">Prompt to separate account on new window</span>
+        </div>
+        <button id="window-isolate-toggle" class="switch on" role="switch" aria-checked="true" aria-label="Toggle tab tear-out isolation prompt"></button>
+      </div>
+      <div class="account-box">
+        <form id="account-new-form" class="unlock-row">
+          <input id="account-new-label" type="text" maxlength="40" placeholder="Account name (e.g. Work)" autocomplete="off">
+          <button type="submit" class="btn accent">Open Separate</button>
+        </form>
+        <div id="account-pills" class="account-pills"></div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-hdr row-between">
         <span>Private Session Lock</span>
         <span id="private-info" class="sub-tag">Normal window</span>
       </div>

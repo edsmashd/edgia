@@ -865,6 +865,85 @@ $('site-reload-btn')?.addEventListener('click', async () => {
   $('site-reload-btn')?.classList.add('hidden');
 });
 
+let windowIsolatePromptEnabled = true;
+
+async function refreshAccountIsolation() {
+  const badge = $('account-current-badge');
+  const toggle = $('window-isolate-toggle');
+  const sub = $('window-isolate-sub');
+  const pillsWrap = $('account-pills');
+  const res = await chrome.runtime.sendMessage({ type: 'EDGIER_GET_ACCOUNTS' }).catch(() => null);
+  if (!res?.ok) return;
+
+  windowIsolatePromptEnabled = res.promptEnabled !== false;
+  setSwitch(toggle, windowIsolatePromptEnabled);
+  if (sub) {
+    sub.textContent = windowIsolatePromptEnabled
+      ? 'Prompt to separate account on new window'
+      : 'Keep sign-ins automatically on torn-out tabs';
+  }
+  if (badge) {
+    badge.textContent = res.currentAccount?.label
+      ? res.currentAccount.label
+      : 'Primary';
+  }
+  if (pillsWrap) {
+    pillsWrap.replaceChildren();
+    const accounts = Array.isArray(res.accounts) ? res.accounts : [];
+    for (const acct of accounts) {
+      if (!acct || acct.id === res.currentAccount?.id) continue;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'account-pill-btn';
+      btn.textContent = `Open in "${acct.label}"`;
+      btn.addEventListener('click', async () => {
+        const openRes = await chrome.runtime.sendMessage({
+          type: 'EDGIER_ISOLATE_WINDOW_TO_ACCOUNT',
+          url: activeTab?.url || '',
+          accountId: acct.id,
+          createNew: false
+        }).catch(() => null);
+        if (openRes?.ok) {
+          window.close();
+        } else {
+          setMessage(openRes?.error || 'Could not open separate account window.');
+        }
+      });
+      pillsWrap.appendChild(btn);
+    }
+  }
+}
+
+$('window-isolate-toggle')?.addEventListener('click', async () => {
+  const next = !windowIsolatePromptEnabled;
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_SET_WINDOW_ISOLATE_PROMPT',
+    enabled: next
+  }).catch(() => null);
+  if (res?.ok) {
+    await refreshAccountIsolation();
+    setMessage(next ? 'Window account isolation prompt enabled.' : 'Window account isolation prompt muted.');
+  }
+});
+
+$('account-new-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = $('account-new-label');
+  const label = (input?.value || '').trim();
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_ISOLATE_WINDOW_TO_ACCOUNT',
+    url: activeTab?.url || '',
+    label: label || null,
+    createNew: true
+  }).catch(() => null);
+  if (res?.ok) {
+    if (input) input.value = '';
+    window.close();
+  } else {
+    setMessage(res?.error || 'Could not open separate account window (is Shield running?).');
+  }
+});
+
 async function init() {
   activeTab = await getActiveTab();
   renderPageSecurity();
@@ -872,6 +951,7 @@ async function init() {
     refreshIncognitoBanner(),
     refreshShieldAndStats(),
     refreshSiteTuning(),
+    refreshAccountIsolation(),
     refreshCdpBadge(),
     refreshVaultStatus(),
     refreshGoogleSummary(),

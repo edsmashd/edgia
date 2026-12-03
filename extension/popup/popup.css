@@ -581,4 +581,28 @@ input:focus {
   line-height: 1.32;
   color: var(--text-sec);
 }
+.account-box {
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.account-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.account-pills:empty { display: none; }
+.account-pill-btn {
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(76, 194, 255, 0.35);
+  background: rgba(76, 194, 255, 0.1);
+  color: var(--text);
+  font: 500 11px/1.2 inherit;
+  cursor: pointer;
+}
+.account-pill-btn:hover {
+  background: rgba(76, 194, 255, 0.22);
+}
 .hidden { display: none !important; }
