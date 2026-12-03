@@ -513,11 +513,12 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
     }
 
     if cfg.proxy_mode == ProxyMode::Passthrough {
+        let filter = state.filter_snapshot();
         let overrides = Arc::clone(&*state.overrides.read().expect("overrides lock poisoned"));
         let canonical = state.cname.resolve_canonical(&host).await;
         if let Some(canon) = &canonical {
-            if state.filter.is_blocked_host(&host, &overrides).is_none()
-                && state.filter.is_blocked_host(canon, &overrides).is_some()
+            if filter.is_blocked_host(&host, &overrides).is_none()
+                && filter.is_blocked_host(canon, &overrides).is_some()
             {
                 state.counters.cnames_uncloaked.fetch_add(1, Ordering::Relaxed);
                 state.counters.trackers_blocked.fetch_add(1, Ordering::Relaxed);
@@ -534,7 +535,7 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
                 );
             }
         }
-        if let Some((_, kind)) = state.filter.is_blocked_host(&host, &overrides) {
+        if let Some((_, kind)) = filter.is_blocked_host(&host, &overrides) {
             record_block_stat(&state, kind, &host, "Passthrough host block");
             return simple_response(
                 StatusCode::FORBIDDEN,
@@ -549,7 +550,7 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
                 canonical.as_deref(),
                 &cfg,
                 &overrides,
-                &*state.filter,
+                &*filter,
                 should_check_nrd(&state, &host, None),
             )
             .await
@@ -698,8 +699,9 @@ async fn handle_http_exchange(
     }
 
     if cfg.proxy_mode == ProxyMode::Scrub && !bypass {
+        let filter = state.filter_snapshot();
         // 1. Direct Ad/Tracker check BEFORE any network DoH/RDAP lookup (0.01ms fast-path)
-        let direct_verdict = state.filter.check_url(&full_url, host, &zap_rules, &overrides);
+        let direct_verdict = filter.check_url(&full_url, host, &zap_rules, &overrides);
         let is_force_blocked = overrides
             .block_forever
             .iter()
@@ -746,7 +748,7 @@ async fn handle_http_exchange(
                     canonical.as_deref(),
                     &cfg,
                     &overrides,
-                    &*state.filter,
+                    &*filter,
                     check_nrd,
                 )
                 .await
@@ -803,7 +805,7 @@ async fn handle_http_exchange(
                     format!("{scheme}://{canon}:{port}{path_and_query}")
                 };
                 if let FilterVerdict::Block { rule, kind } =
-                    state.filter.check_url(&canon_url, canon, &zap_rules, &overrides)
+                    filter.check_url(&canon_url, canon, &zap_rules, &overrides)
                 {
                     state.counters.cnames_uncloaked.fetch_add(1, Ordering::Relaxed);
                     match kind {
@@ -828,7 +830,7 @@ async fn handle_http_exchange(
             if !is_ws_upgrade
                 && (req.method() == Method::GET || req.method() == Method::HEAD)
             {
-                if let Some((cleaned_url, stripped_count)) = state.filter.strip_tracking_params(&full_url) {
+                if let Some((cleaned_url, stripped_count)) = filter.strip_tracking_params(&full_url) {
                     state
                         .counters
                         .params_stripped
@@ -1068,7 +1070,7 @@ async fn handle_http_exchange(
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
 
-        let filter_arc = Arc::clone(&state.filter);
+        let filter_arc = state.filter_snapshot();
         let zap_arc = Arc::clone(&zap_rules);
         let overrides_arc = Arc::clone(&overrides);
         let full_url_owned = full_url.clone();

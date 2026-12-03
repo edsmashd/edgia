@@ -467,7 +467,7 @@ pub async fn fetch_and_distill_url(
     let zap_rules = Arc::clone(&*state.zap_rules.read().expect("zap_rules lock poisoned"));
     let overrides = Arc::clone(&*state.overrides.read().expect("overrides lock poisoned"));
     let (scrubbed, scrub_stats) =
-        scrub_html(&decoded, &final_url, &host, &*state.filter, &zap_rules, &overrides);
+        scrub_html(&decoded, &final_url, &host, &*state.filter_snapshot(), &zap_rules, &overrides);
 
     let mut page = distill_html_to_markdown(&scrubbed, &final_url, max_chars.clamp(500, 40_000));
     page.ad_elements_stripped =

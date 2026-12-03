@@ -12,12 +12,23 @@ Edgia pairs an isolated, debloated `msedge.exe` profile with a loopback-only Rus
 
 - Microsoft Edge (`msedge.exe`) installed
 - PowerShell 7+ (`pwsh`) or Windows PowerShell 5.1
-- Rust toolchain (`cargo`) + MSVC build tools
-- Node.js 20+ (optional, for running `extension/tests/unit.test.mjs`)
+- **Fast path (no Rust required):** Pre-built binaries ship in every GitHub Release (`edgia-win64.zip` + `checksums.txt`) via `install.ps1`
+- **Source build path:** Rust toolchain (`cargo`) + MSVC build tools, plus Node.js 20+ (optional, for `extension/tests/unit.test.mjs`)
 
 ---
 
-## 2. Clone & Build Gently
+## 2. Fast Pre-Built Install (Zero Compilation)
+
+```powershell
+# Preview install plan first (-DryRun)
+irm https://raw.githubusercontent.com/edsmashd/edgia/main/install.ps1 -OutFile "$env:TEMP\install-edgia.ps1"
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\install-edgia.ps1" -IncludeAgentShortcut -SkipDefaultBrowser -SkipLaunch -DryRun
+
+# Install verified pre-built release to %LOCALAPPDATA%\Edgia
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\install-edgia.ps1" -IncludeAgentShortcut -SkipDefaultBrowser -SkipLaunch
+```
+
+Or build from source:
 
 ```powershell
 git clone https://github.com/edsmashd/edgia.git

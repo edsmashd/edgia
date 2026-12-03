@@ -43,7 +43,7 @@ pub struct AppState {
     pub recent_events: Mutex<VecDeque<StatsEvent>>,
     pub stats_tx: broadcast::Sender<StatsPayload>,
     pub tls_ca: Arc<TlsCa>,
-    pub filter: Arc<PureFilterEngine>,
+    pub filter: RwLock<Arc<PureFilterEngine>>,
     pub cname: CnameResolver,
     pub quarantine: QuarantineEngine,
     pub decision_tokens: DecisionTokenStore,
@@ -90,7 +90,7 @@ impl AppState {
             recent_events: Mutex::new(VecDeque::with_capacity(25)),
             stats_tx,
             tls_ca,
-            filter,
+            filter: RwLock::new(filter),
             cname,
             quarantine,
             decision_tokens,
@@ -101,6 +101,17 @@ impl AppState {
             agent: crate::agent::AgentBridgeState::new(),
             accounts,
         }))
+    }
+
+    pub fn filter_snapshot(&self) -> Arc<PureFilterEngine> {
+        Arc::clone(&*self.filter.read().expect("filter lock poisoned"))
+    }
+
+    pub fn reload_filter(&self) -> Arc<PureFilterEngine> {
+        let fresh = Arc::new(PureFilterEngine::from_bundled_and_dir(&self.paths.lists_dir()));
+        let mut guard = self.filter.write().expect("filter lock poisoned");
+        *guard = Arc::clone(&fresh);
+        fresh
     }
 
     pub fn stats_snapshot(&self) -> StatsPayload {

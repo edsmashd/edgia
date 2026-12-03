@@ -25,6 +25,10 @@ import {
   isSafeImageSource
 } from '../shared/newtab-settings.js';
 import { compressImageFileToDataUrl } from '../shared/newtab-image.js';
+import {
+  buildSettingsBackupPayload,
+  validateSettingsBackupPayload
+} from '../shared/settings-backup.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -968,6 +972,207 @@ $('bootstrap-native').addEventListener('click', async () => {
 
 $('refresh-all').addEventListener('click', refreshAll);
 
+async function loadIsolatedAccounts() {
+  const local = await chrome.storage.local.get(['edgier_window_isolate_prompt']);
+  if ($('acct-prompt-toggle')) {
+    $('acct-prompt-toggle').checked = local.edgier_window_isolate_prompt !== false;
+  }
+  const container = $('acct-list');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const res = await apiFetch('/v1/accounts');
+  if (!res.ok) {
+    container.innerHTML = '<div class="empty">Start Edgia Shield to manage isolated account windows.</div>';
+    return;
+  }
+  const accounts = Array.isArray(res.data?.accounts) ? res.data.accounts : [];
+  if (!accounts.length) {
+    container.innerHTML = '<div class="empty">No extra isolated accounts yet. Create one above or pull any tab out into a new window.</div>';
+    return;
+  }
+  for (const acct of accounts) {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+
+    const left = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = acct.label || acct.profile_dir;
+    const sub = document.createElement('div');
+    sub.className = 'hint';
+    sub.textContent = `Profile: ${acct.profile_dir}`;
+    left.append(title, sub);
+
+    const actions = document.createElement('div');
+    actions.className = 'inline';
+
+    const openBtn = document.createElement('button');
+    openBtn.className = 'btn';
+    openBtn.textContent = 'Open';
+    openBtn.addEventListener('click', async () => {
+      const r = await apiFetch('/v1/accounts/open', {
+        method: 'POST',
+        body: { account_id: acct.id }
+      });
+      showMsg('acct-msg', r.ok ? `Opened ${acct.label}.` : (r.error || 'Could not open account.'), !r.ok);
+    });
+
+    const renameBtn = document.createElement('button');
+    renameBtn.className = 'btn';
+    renameBtn.textContent = 'Rename';
+    renameBtn.addEventListener('click', async () => {
+      const next = window.prompt('Rename isolated account:', acct.label || '');
+      if (next == null) return;
+      const trimmed = next.trim();
+      if (!trimmed) return showMsg('acct-msg', 'Account name cannot be empty.', true);
+      const r = await apiFetch(`/v1/accounts/${encodeURIComponent(acct.id)}`, {
+        method: 'PATCH',
+        body: { label: trimmed }
+      });
+      if (r.ok) {
+        showMsg('acct-msg', `Renamed to "${r.data?.account?.label || trimmed}".`);
+        await loadIsolatedAccounts();
+      } else {
+        showMsg('acct-msg', r.error || 'Rename failed.', true);
+      }
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'btn danger';
+    delBtn.textContent = 'Remove';
+    delBtn.addEventListener('click', async () => {
+      if (!window.confirm(`Remove "${acct.label}" from the saved account switcher?`)) return;
+      const r = await apiFetch(`/v1/accounts/${encodeURIComponent(acct.id)}`, { method: 'DELETE' });
+      if (r.ok) {
+        showMsg('acct-msg', `Removed ${acct.label}.`);
+        await loadIsolatedAccounts();
+      } else {
+        showMsg('acct-msg', r.error || 'Remove failed.', true);
+      }
+    });
+
+    actions.append(openBtn, renameBtn, delBtn);
+    row.append(left, actions);
+    container.appendChild(row);
+  }
+}
+
+$('acct-prompt-toggle')?.addEventListener('change', async () => {
+  const enabled = Boolean($('acct-prompt-toggle').checked);
+  await chrome.storage.local.set({ edgier_window_isolate_prompt: enabled });
+  showMsg('acct-msg', enabled ? 'Tab tear-out isolation prompt enabled.' : 'Tab tear-out prompt disabled.');
+});
+
+$('acct-create-btn')?.addEventListener('click', async () => {
+  const label = ($('acct-new-label')?.value || '').trim();
+  const res = await apiFetch('/v1/accounts/open', {
+    method: 'POST',
+    body: { label: label || null, create_new: true }
+  });
+  if (res.ok) {
+    if ($('acct-new-label')) $('acct-new-label').value = '';
+    showMsg('acct-msg', `Opened isolated window "${res.data?.account?.label || 'New Account'}".`);
+    await loadIsolatedAccounts();
+  } else {
+    showMsg('acct-msg', res.error || 'Could not create isolated account window.', true);
+  }
+});
+
+function formatBytes(n) {
+  const b = Number(n) || 0;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
+
+async function loadFilterListsStatus() {
+  const container = $('filter-lists-status');
+  if (!container) return;
+  container.innerHTML = '';
+  const res = await apiFetch('/v1/rules/lists/status');
+  if (!res.ok) {
+    container.innerHTML = '<div class="empty">Start Edgia Shield to inspect or update filter lists.</div>';
+    return;
+  }
+  const lists = Array.isArray(res.data?.lists) ? res.data.lists : [];
+  if (!lists.length) {
+    container.innerHTML = '<div class="empty">Only bundled core rules are loaded. Click "Update Filter Lists Now" to fetch community lists.</div>';
+    return;
+  }
+  for (const item of lists) {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const dt = item.modified_ms ? new Date(item.modified_ms).toLocaleString() : 'Unknown';
+    row.innerHTML = `<div><strong>${item.name}</strong><div class="hint">${formatBytes(item.bytes)} &middot; Updated ${dt}</div></div>`;
+    container.appendChild(row);
+  }
+}
+
+$('update-filter-lists-btn')?.addEventListener('click', async () => {
+  const btn = $('update-filter-lists-btn');
+  btn.disabled = true;
+  showMsg('filter-lists-msg', 'Downloading & hot-reloading filter lists...');
+  try {
+    const res = await apiFetch('/v1/rules/lists/update', { method: 'POST', timeoutMs: 45000 });
+    if (res.ok && res.data) {
+      const u = Array.isArray(res.data.updated) ? res.data.updated.length : 0;
+      const f = Array.isArray(res.data.failed) ? res.data.failed.length : 0;
+      showMsg(
+        'filter-lists-msg',
+        f > 0 ? `Updated ${u} list(s), ${f} failed.` : `Updated & hot-reloaded ${u} filter list(s).`,
+        u === 0 && f > 0
+      );
+      await loadFilterListsStatus();
+    } else {
+      showMsg('filter-lists-msg', res.error || 'Filter list update failed.', true);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('export-settings-btn')?.addEventListener('click', async () => {
+  const [storageLocal, cfgRes, zapRes] = await Promise.all([
+    chrome.storage.local.get(null),
+    apiFetch('/v1/config'),
+    apiFetch('/v1/rules/zap')
+  ]);
+  const payload = buildSettingsBackupPayload({
+    storageLocal,
+    shieldConfig: cfgRes.ok ? cfgRes.data : null,
+    zapRules: zapRes.ok && Array.isArray(zapRes.data) ? zapRes.data : []
+  });
+  triggerDownload('edgia-settings-backup.json', JSON.stringify(payload, null, 2), 'application/json');
+  showMsg('backup-msg', 'Exported settings backup (zero secrets included).');
+});
+
+$('import-settings-btn')?.addEventListener('click', async () => {
+  const file = $('import-settings-file')?.files?.[0];
+  if (!file) return showMsg('backup-msg', 'Select an edgia-settings-backup.json file first.', true);
+  const text = await file.text();
+  const validated = validateSettingsBackupPayload(text);
+  if (!validated.ok) {
+    return showMsg('backup-msg', validated.error || 'Invalid backup file.', true);
+  }
+  await chrome.storage.local.set(validated.localPatch);
+  const cfgRes = await apiFetch('/v1/config', {
+    method: 'PATCH',
+    body: validated.shieldPatch
+  });
+  let zapImported = 0;
+  for (const r of validated.zapRules) {
+    const zr = await apiFetch('/v1/rules/zap', { method: 'POST', body: r });
+    if (zr.ok) zapImported += 1;
+  }
+  showMsg(
+    'backup-msg',
+    cfgRes.ok
+      ? `Settings restored & synced to Shield (${zapImported} zap rule(s)).`
+      : 'Settings restored locally (Shield offline).'
+  );
+  await refreshAll();
+});
+
 async function refreshAll() {
   await loadBridgeSettings();
   await Promise.all([
@@ -979,6 +1184,8 @@ async function refreshAll() {
     loadGoogleSettings(),
     loadLlmAndZapSettings(),
     loadShieldConfigAndHealth(),
+    loadIsolatedAccounts(),
+    loadFilterListsStatus(),
     loadVault()
   ]);
 }

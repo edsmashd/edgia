@@ -11,7 +11,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
@@ -55,6 +55,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/config", get(get_config).patch(patch_config))
         .route("/v1/rules/zap", get(get_zap_rules).post(post_zap_rule))
         .route("/v1/rules/zap/{id}", delete(delete_zap_rule))
+        .route("/v1/rules/lists/status", get(get_filter_lists_status))
+        .route("/v1/rules/lists/update", post(post_filter_lists_update))
         .route("/v1/pin/set", post(post_pin_set))
         .route("/v1/pin/verify", post(post_pin_verify))
         .route("/v1/vault/status", get(get_vault_status))
@@ -75,7 +77,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/accounts", get(get_accounts))
         .route("/v1/accounts/whoami", get(get_accounts_whoami))
         .route("/v1/accounts/open", post(post_accounts_open))
-        .route("/v1/accounts/{id}", delete(delete_account))
+        .route("/v1/accounts/{id}", patch(patch_account).delete(delete_account))
         .route("/v1/agent/capabilities", get(get_agent_capabilities))
         .route("/v1/agent/fetch", post(post_agent_fetch))
         .route("/v1/agent/tabs", get(get_agent_tabs))
@@ -1270,6 +1272,34 @@ async fn post_accounts_open(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct PatchAccountRequest {
+    label: String,
+}
+
+async fn patch_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchAccountRequest>,
+) -> Response {
+    match state
+        .accounts
+        .rename(&state.paths.profile_dir, &id, &req.label)
+    {
+        Ok(Some(account)) => Json(json!({ "ok": true, "account": account })).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "account not found" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1287,4 +1317,164 @@ async fn delete_account(
         )
             .into_response(),
     }
+}
+
+fn collect_filter_list_files(lists_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut items: Vec<(String, u64, i64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(lists_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_txt = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("txt"))
+                .unwrap_or(false);
+            if !is_txt {
+                continue;
+            }
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            items.push((name, meta.len(), modified_ms));
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+        .into_iter()
+        .map(|(name, bytes, modified_ms)| {
+            json!({
+                "name": name,
+                "bytes": bytes,
+                "modified_ms": modified_ms
+            })
+        })
+        .collect()
+}
+
+fn resolve_filter_list_sources() -> Vec<(String, String)> {
+    if let Ok(raw) = std::env::var("EDGIER_TEST_LIST_SOURCES") {
+        if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) {
+            let mut out: Vec<(String, String)> = map
+                .into_iter()
+                .filter(|(k, v)| {
+                    !k.is_empty()
+                        && !k.contains('/')
+                        && !k.contains('\\')
+                        && !k.contains("..")
+                        && k.ends_with(".txt")
+                        && (v.starts_with("http://") || v.starts_with("https://"))
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            return out;
+        }
+    }
+    vec![
+        (
+            "peter-lowe-hosts.txt".to_string(),
+            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext".to_string(),
+        ),
+        (
+            "hagezi-light.txt".to_string(),
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt".to_string(),
+        ),
+        (
+            "adguard-dns.txt".to_string(),
+            "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt".to_string(),
+        ),
+    ]
+}
+
+async fn get_filter_lists_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let lists_dir = state.paths.lists_dir();
+    let lists = collect_filter_list_files(&lists_dir);
+    Json(json!({
+        "ok": true,
+        "lists": lists
+    }))
+}
+
+async fn post_filter_lists_update(State(state): State<Arc<AppState>>) -> Response {
+    const MAX_LIST_BYTES: usize = 15 * 1024 * 1024;
+    let lists_dir = state.paths.lists_dir();
+    if let Err(err) = std::fs::create_dir_all(&lists_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response();
+    }
+
+    let socks = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .socks_upstream
+        .clone();
+    let ctx = crate::media_accel::RequestContextHeaders {
+        user_agent: Some("Edgia-Shield/0.1.1".to_string()),
+        ..Default::default()
+    };
+
+    let sources = resolve_filter_list_sources();
+    let mut updated: Vec<serde_json::Value> = Vec::new();
+    let mut failed: Vec<serde_json::Value> = Vec::new();
+
+    for (name, url) in sources {
+        match crate::proxy::fetch_upstream_simple("GET", &url, None, &ctx, socks.as_deref()).await {
+            Ok(resp) => {
+                if !(200..300).contains(&resp.status) {
+                    failed.push(json!({ "name": name, "error": format!("HTTP {}", resp.status) }));
+                    continue;
+                }
+                if resp.body.is_empty() || resp.body.len() > MAX_LIST_BYTES {
+                    failed.push(json!({
+                        "name": name,
+                        "error": format!("Unexpected payload size ({} bytes)", resp.body.len())
+                    }));
+                    continue;
+                }
+                let dest = lists_dir.join(&name);
+                match crate::paths::atomic_write(&dest, &resp.body) {
+                    Ok(()) => updated.push(json!({ "name": name, "bytes": resp.body.len() })),
+                    Err(err) => failed.push(json!({ "name": name, "error": err.to_string() })),
+                }
+            }
+            Err(err) => {
+                failed.push(json!({ "name": name, "error": err.to_string() }));
+            }
+        }
+    }
+
+    state.reload_filter();
+    if !updated.is_empty() {
+        state.push_event(
+            "lists_updated",
+            "edgia.local",
+            format!("Updated {} filter list(s)", updated.len()),
+        );
+    }
+
+    let lists = collect_filter_list_files(&lists_dir);
+    Json(json!({
+        "ok": !updated.is_empty() || failed.is_empty(),
+        "updated": updated,
+        "failed": failed,
+        "lists": lists
+    }))
+    .into_response()
 }

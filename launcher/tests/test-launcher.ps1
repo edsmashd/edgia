@@ -42,7 +42,10 @@ function Get-PolicySnapshot {
 }
 
 Write-Host "[1/5] Checking pure ASCII invariant on all owned .ps1 files..."
-$ps1Files = @((Join-Path $repoRoot 'edgier-setup.ps1'))
+$ps1Files = @(
+    (Join-Path $repoRoot 'edgier-setup.ps1'),
+    (Join-Path $repoRoot 'install.ps1')
+)
 $ps1Files += Get-ChildItem -Path $launcherDir -Filter '*.ps1' -Recurse | ForEach-Object { $_.FullName }
 foreach ($file in $ps1Files) {
     $bytes = [System.IO.File]::ReadAllBytes($file)
@@ -251,6 +254,23 @@ try {
     Assert-True ($setupOut -match 'Allow in InPrivate') 'edgier-setup.ps1 must remind user about Allow in InPrivate'
     Assert-True ($setupOut -match 'Edgia Companion') 'edgier-setup.ps1 must name Edgia Companion'
     Assert-True ($setupOut -match 'Setup flow complete') 'edgier-setup.ps1 did not complete cleanly'
+
+    $installScript = Join-Path $repoRoot 'install.ps1'
+    $installDryJson = Invoke-ScriptCapture -ScriptPath $installScript -Arguments @('-DryRun', '-Version', 'v0.1.1') | ConvertFrom-Json
+    Assert-True ($installDryJson.dry_run -eq $true) 'install.ps1 -DryRun dry_run must be true'
+    Assert-True ($installDryJson.action -eq 'install') 'install.ps1 default action must be install'
+    Assert-True ($installDryJson.zip_url -like '*/releases/download/v0.1.1/edgia-win64.zip') 'install.ps1 zip_url mismatch'
+    Assert-True ($installDryJson.checksums_url -like '*/releases/download/v0.1.1/checksums.txt') 'install.ps1 checksums_url mismatch'
+
+    $uninstallDryJson = Invoke-ScriptCapture -ScriptPath $installScript -Arguments @('-Uninstall', '-DryRun') | ConvertFrom-Json
+    Assert-True ($uninstallDryJson.dry_run -eq $true) 'install.ps1 -Uninstall -DryRun dry_run must be true'
+    Assert-True ($uninstallDryJson.action -eq 'uninstall') 'install.ps1 -Uninstall action must be uninstall'
+
+    $pkgScript = Join-Path $launcherDir 'package-release.ps1'
+    $pkgDryJson = Invoke-ScriptCapture -ScriptPath $pkgScript -Arguments @('-DryRun', '-Version', 'v0.1.1') | ConvertFrom-Json
+    Assert-True ($pkgDryJson.dry_run -eq $true) 'package-release.ps1 -DryRun dry_run must be true'
+    Assert-True ($pkgDryJson.zip_path -like '*edgia-win64.zip') 'package-release.ps1 zip_path mismatch'
+    Assert-True (@($pkgDryJson.required_bins).Count -eq 3) 'package-release.ps1 must require all 3 release binaries'
 }
 finally {
     if ($null -eq $prevDataDir) {
