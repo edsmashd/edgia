@@ -973,9 +973,9 @@ $('bootstrap-native').addEventListener('click', async () => {
 $('refresh-all').addEventListener('click', refreshAll);
 
 async function loadIsolatedAccounts() {
-  const local = await chrome.storage.local.get(['edgier_window_isolate_prompt']);
+  const local = await chrome.storage.local.get(['edgier_isolate_on_logout']);
   if ($('acct-prompt-toggle')) {
-    $('acct-prompt-toggle').checked = local.edgier_window_isolate_prompt !== false;
+    $('acct-prompt-toggle').checked = local.edgier_isolate_on_logout !== false;
   }
   const container = $('acct-list');
   if (!container) return;
@@ -1059,8 +1059,8 @@ async function loadIsolatedAccounts() {
 
 $('acct-prompt-toggle')?.addEventListener('change', async () => {
   const enabled = Boolean($('acct-prompt-toggle').checked);
-  await chrome.storage.local.set({ edgier_window_isolate_prompt: enabled });
-  showMsg('acct-msg', enabled ? 'Tab tear-out isolation prompt enabled.' : 'Tab tear-out prompt disabled.');
+  await chrome.storage.local.set({ edgier_isolate_on_logout: enabled });
+  showMsg('acct-msg', enabled ? 'Sign-out window isolation enabled.' : 'Sign-out window isolation disabled.');
 });
 
 $('acct-create-btn')?.addEventListener('click', async () => {

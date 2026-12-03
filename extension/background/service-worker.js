@@ -1056,79 +1056,28 @@ function scheduleAutoSyncPinnedTabs() {
       }
     });
   }
-  if (chrome.tabs?.onDetached) {
-    chrome.tabs.onDetached.addListener((tabId, detachInfo) => {
-      recentDetachedTabs.set(tabId, {
-        oldWindowId: detachInfo?.oldWindowId,
-        at: Date.now()
-      });
-    });
+  async function syncProfileWindowCount() {
+    try {
+      const wins = await chrome.windows.getAll({ populate: false, windowTypes: ['normal'] });
+      const normalCount = wins.filter((w) => !w.incognito).length;
+      await chrome.storage.local.set({ edgier_profile_window_count: normalCount });
+    } catch {
+      // Ignore transient window query errors
+    }
   }
+  syncProfileWindowCount();
+
   if (chrome.windows?.onCreated) {
     chrome.windows.onCreated.addListener((win) => {
       if (win && typeof win.id === 'number') {
         recentCreatedWindows.set(win.id, Date.now());
       }
+      syncProfileWindowCount();
     });
   }
-  if (chrome.tabs?.onAttached) {
-    chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
-      const detached = recentDetachedTabs.get(tabId);
-      recentDetachedTabs.delete(tabId);
-      if (!detached) return;
-      const newWindowId = attachInfo?.newWindowId;
-      if (typeof newWindowId !== 'number') return;
-
-      setTimeout(async () => {
-        try {
-          const [tab, win, local] = await Promise.all([
-            chrome.tabs.get(tabId).catch(() => null),
-            chrome.windows.get(newWindowId, { populate: true }).catch(() => null),
-            chrome.storage.local.get(['edgier_window_isolate_prompt'])
-          ]);
-          if (!tab || !win || win.type !== 'normal') return;
-          const windowCreatedAt = recentCreatedWindows.get(newWindowId) || 0;
-          const tabCount = Array.isArray(win.tabs) ? win.tabs.length : 0;
-          const shouldAsk = shouldPromptWindowIsolation({
-            detachedAt: detached.at,
-            windowCreatedAt,
-            now: Date.now(),
-            oldWindowId: detached.oldWindowId,
-            newWindowId,
-            windowTabCount: tabCount,
-            url: tab.url || tab.pendingUrl || '',
-            incognito: Boolean(win.incognito || tab.incognito),
-            promptEnabled: local?.edgier_window_isolate_prompt !== false
-          });
-          if (!shouldAsk) return;
-
-          const ctx = await fetchIsolatedAccountsContext();
-          const payload = {
-            type: 'EDGIER_SHOW_WINDOW_ISOLATE_PROMPT',
-            tabId: tab.id,
-            url: tab.url || tab.pendingUrl || '',
-            accounts: ctx.accounts,
-            currentAccount: ctx.currentAccount,
-            bounds: {
-              left: typeof win.left === 'number' ? win.left : null,
-              top: typeof win.top === 'number' ? win.top : null,
-              width: typeof win.width === 'number' ? win.width : null,
-              height: typeof win.height === 'number' ? win.height : null
-            }
-          };
-
-          const delivered = await chrome.tabs.sendMessage(tab.id, payload).then(() => true).catch(() => false);
-          if (!delivered && chrome.scripting?.executeScript && /^https?:/i.test(String(tab.url || ''))) {
-            await chrome.scripting.executeScript({
-              target: { tabId: tab.id },
-              files: ['content/window-isolate-prompt.js']
-            }).catch(() => {});
-            await chrome.tabs.sendMessage(tab.id, payload).catch(() => {});
-          }
-        } catch {
-          // Ignore transient tab drag race
-        }
-      }, 220);
+  if (chrome.windows?.onRemoved) {
+    chrome.windows.onRemoved.addListener(() => {
+      syncProfileWindowCount();
     });
   }
   if (chrome.webNavigation?.onCreatedNavigationTarget) {
@@ -1878,8 +1827,53 @@ function scheduleAutoSyncPinnedTabs() {
         }
         case 'EDGIER_SET_WINDOW_ISOLATE_PROMPT': {
           const enabled = msg.enabled !== false;
-          await chrome.storage.local.set({ edgier_window_isolate_prompt: enabled });
-          sendResponse({ ok: true, promptEnabled: enabled });
+          await chrome.storage.local.set({ edgier_isolate_on_logout: enabled });
+          sendResponse({ ok: true, isolateOnLogout: enabled });
+          return;
+        }
+        case 'EDGIER_ISOLATE_ON_LOGOUT': {
+          const senderTab = sender?.tab;
+          if (!senderTab || senderTab.incognito) {
+            sendResponse({ ok: false, isolated: false });
+            return;
+          }
+          const [wins, local] = await Promise.all([
+            chrome.windows.getAll({ populate: false, windowTypes: ['normal'] }).catch(() => []),
+            chrome.storage.local.get(['edgier_isolate_on_logout'])
+          ]);
+          const normalWins = wins.filter((w) => !w.incognito);
+          if (local?.edgier_isolate_on_logout === false || normalWins.length <= 1) {
+            sendResponse({ ok: false, isolated: false });
+            return;
+          }
+          const win = senderTab.windowId != null
+            ? await chrome.windows.get(senderTab.windowId).catch(() => null)
+            : null;
+          const bounds = win ? {
+            left: typeof win.left === 'number' ? win.left : null,
+            top: typeof win.top === 'number' ? win.top : null,
+            width: typeof win.width === 'number' ? win.width : null,
+            height: typeof win.height === 'number' ? win.height : null
+          } : null;
+          const cleanUrl = sanitizeHttpUrlForNewWindow(msg.url || senderTab.url || '');
+          const res = await apiFetch('/v1/accounts/open', {
+            method: 'POST',
+            body: {
+              url: cleanUrl,
+              create_new: true,
+              bounds
+            }
+          });
+          if (!res.ok) {
+            sendResponse({ ok: false, isolated: false, error: res.error || 'Could not open isolated account window' });
+            return;
+          }
+          if (typeof senderTab.id === 'number') {
+            setTimeout(() => {
+              chrome.tabs.remove(senderTab.id).catch(() => {});
+            }, 300);
+          }
+          sendResponse({ ok: true, isolated: true, account: res.data?.account || null });
           return;
         }
         case 'EDGIER_ISOLATE_WINDOW_TO_ACCOUNT': {
