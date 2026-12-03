@@ -160,9 +160,9 @@
     {
       "name": "EfficiencyModeEnabled",
       "type": "DWord",
-      "value": 1,
+      "value": 0,
       "category": "performance",
-      "description": "Enable Edge Efficiency Mode for power and resource savings."
+      "description": "Disable Edge Efficiency Mode so real-time WebRTC and WebGL workloads such as Google Meet background blur are not CPU/GPU throttled."
     },
     {
       "name": "TrackingPrevention",

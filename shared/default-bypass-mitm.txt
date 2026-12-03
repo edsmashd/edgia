@@ -26,6 +26,7 @@ realtime-pa.clients6.google.com
 meetings-pa.clients6.google.com
 chat-pa.clients6.google.com
 workspace-pa.clients6.google.com
+www.gstatic.com
 *.l.google.com
 *.1e100.net
 *.webrtc.org

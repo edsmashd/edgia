@@ -91,7 +91,7 @@ $expectedPolicies = [ordered]@{
     StartupBoostEnabled                         = @{ type = 'DWord'; value = 0 }
     SleepingTabsEnabled                         = @{ type = 'DWord'; value = 1 }
     SleepingTabsTimeout                         = @{ type = 'DWord'; value = 300 }
-    EfficiencyModeEnabled                       = @{ type = 'DWord'; value = 1 }
+    EfficiencyModeEnabled                       = @{ type = 'DWord'; value = 0 }
     TrackingPrevention                          = @{ type = 'DWord'; value = 2 }
     WebRtcLocalhostIpHandling                   = @{ type = 'String'; value = 'default' }
     HttpsOnlyMode                               = @{ type = 'String'; value = 'force_balanced_enabled' }

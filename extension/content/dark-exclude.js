@@ -803,10 +803,12 @@
         if (m.type === 'attributes') {
           if (m.attributeName === INLINE_ID_ATTR || m.attributeName === FG_RESCUE_ATTR || m.attributeName === RESCUE_COLOR_ATTR || m.attributeName === 'data-edgier-dark-state') continue;
           if (m.target && m.target.hasAttribute && m.target.hasAttribute(META_ATTR)) continue;
+          if (isNativeDark && m.target !== document.documentElement && m.target !== document.body) continue;
           shouldRebuild = true;
           break;
         }
         if (m.type === 'childList') {
+          if (isNativeDark) continue;
           const allOurs = (nodes) => Array.from(nodes || []).every(
             (n) => (n.id && OUR_STYLE_IDS.has(n.id)) || (n.getAttribute && n.getAttribute(META_ATTR) === '1')
           );

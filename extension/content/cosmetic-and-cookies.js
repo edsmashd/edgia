@@ -131,6 +131,27 @@
     return false;
   }
 
+  const REALTIME_APP_SKIP_HOSTS = [
+    'meet.google.com',
+    'zoom.us',
+    'teams.microsoft.com',
+    'discord.com',
+    'slack.com',
+    'example.com',
+    'docs.google.com',
+    'sheets.google.com',
+    'slides.google.com',
+    'calendar.google.com',
+    'figma.com',
+    'linear.app'
+  ];
+
+  function isRealtimeAppHost(hostname) {
+    const h = String(hostname || '').trim().toLowerCase();
+    if (!h) return false;
+    return REALTIME_APP_SKIP_HOSTS.some((d) => h === d || h.endsWith(`.${d}`));
+  }
+
   function isOnlyAdLabelText(text) {
     const clean = String(text || '').replace(/\s+/g, ' ').trim();
     if (!clean) return true;
@@ -139,7 +160,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { hasCmpClassOrId, isOnlyAdLabelText };
+    module.exports = { hasCmpClassOrId, isOnlyAdLabelText, isRealtimeAppHost };
   }
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return;
@@ -173,7 +194,7 @@
   }
 
   function applyBundledCosmetics() {
-    if (currentSiteLevel === 'native') {
+    if (currentSiteLevel === 'native' || isRealtimeAppHost(window.location.hostname)) {
       removeStyle(STYLE_BUNDLED_ID);
       restoreCollapsedAdSlots();
       return true;
@@ -490,7 +511,7 @@
   }
 
   function collapseEmptyAdSlots() {
-    if (currentSiteLevel === 'native' || !document.body) return;
+    if (currentSiteLevel === 'native' || isRealtimeAppHost(window.location.hostname) || !document.body) return;
 
     // 1. Walk up to 3 ancestor wrappers around explicit ad slots & ad iframes
     const adNodes = document.querySelectorAll(AD_SLOT_QUERY);
@@ -529,22 +550,24 @@
   let collapseObserver = null;
 
   function ensureCollapseObserver() {
-    if (collapseObserver || !document.body) return;
+    if (collapseObserver || !document.body || isRealtimeAppHost(window.location.hostname)) return;
     collapseObserver = new MutationObserver(() => {
-      if (currentSiteLevel === 'native') return;
+      if (currentSiteLevel === 'native' || isRealtimeAppHost(window.location.hostname)) return;
       if (collapseObsTimer) clearTimeout(collapseObsTimer);
-      collapseObsTimer = setTimeout(collapseEmptyAdSlots, 180);
+      collapseObsTimer = setTimeout(collapseEmptyAdSlots, 300);
     });
     collapseObserver.observe(document.body, { childList: true, subtree: true });
   }
 
   function scheduleCookieHybrid() {
     const host = String(window.location.hostname || '').toLowerCase();
-    collapseEmptyAdSlots();
-    ensureCollapseObserver();
-    setTimeout(collapseEmptyAdSlots, 450);
-    setTimeout(collapseEmptyAdSlots, 1400);
-    window.addEventListener('load', () => collapseEmptyAdSlots(), { once: true });
+    if (!isRealtimeAppHost(host)) {
+      collapseEmptyAdSlots();
+      ensureCollapseObserver();
+      setTimeout(collapseEmptyAdSlots, 450);
+      setTimeout(collapseEmptyAdSlots, 1400);
+      window.addEventListener('load', () => collapseEmptyAdSlots(), { once: true });
+    }
     if (AUTH_CONSENT_SKIP_HOSTS.has(host)) return;
     runTier1Reject();
     setTimeout(runTier1Reject, 350);
