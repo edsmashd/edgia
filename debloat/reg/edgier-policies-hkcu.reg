@@ -23,7 +23,7 @@ Windows Registry Editor Version 5.00
 "StartupBoostEnabled"=dword:00000000
 "SleepingTabsEnabled"=dword:00000001
 "SleepingTabsTimeout"=dword:0000012c
-"EfficiencyModeEnabled"=dword:00000001
+"EfficiencyModeEnabled"=dword:00000000
 "TrackingPrevention"=dword:00000002
 "WebRtcLocalhostIpHandling"="default"
 "HttpsOnlyMode"="force_balanced_enabled"

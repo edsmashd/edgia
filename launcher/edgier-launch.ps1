@@ -6,7 +6,7 @@ param(
     [switch]$AgentMode,
     [string]$SocksProxy = '',
     [string]$ProfileDir = (Join-Path $env:LOCALAPPDATA 'Edgier\profile'),
-    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;fathom.video;*.fathom.video;fathom.us;*.fathom.us;fathomhq.com;*.fathomhq.com;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
+    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;fathom.video;*.fathom.video;fathom.us;*.fathom.us;fathomhq.com;*.fathomhq.com;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
     [int]$ProxyPort = 18420,
     [int]$ApiPort = 18421,
     [switch]$StartupBoost,
@@ -500,7 +500,6 @@ elseif ($PSBoundParameters.ContainsKey('SocksProxy')) {
 
 $edgeArgs = @(
     "--user-data-dir=`"$ProfileDir`""
-    '--process-per-site'
     '--enable-gpu-rasterization'
     "--proxy-server=`"http://127.0.0.1:$ProxyPort`""
     "--proxy-bypass-list=`"$BypassList`""
@@ -508,7 +507,6 @@ $edgeArgs = @(
 )
 $features = @('PlatformHEVCDecoderSupport')
 $edgeArgs += "--enable-features=$($features -join ',')"
-$edgeArgs += '--disable-features=MediaFoundationVideoCapture,MediaFoundationD3D11VideoCapture'
 if ($AgentMode) {
     $edgeArgs += '--remote-debugging-port=9222'
     $edgeArgs += '--remote-debugging-address=127.0.0.1'

@@ -62,7 +62,7 @@ const {
   transformCssValue,
   inferCustomPropRole
 } = require('../content/dark-color-engine.js');
-const { hasCmpClassOrId, isOnlyAdLabelText } = require('../content/cosmetic-and-cookies.js');
+const { hasCmpClassOrId, isOnlyAdLabelText, isRealtimeAppHost } = require('../content/cosmetic-and-cookies.js');
 import {
   shouldCloseOnActionClick,
   selectOtherUnpinnedTabs,
@@ -1129,4 +1129,14 @@ test('Perceptual OKLCH Dark Mode WCAG AA Rescue: handles washed-out opacity and 
   const rescuedDarkHex = ensureReadableForeground(lightOnAmber, amber, 4.6);
   assert.equal(rescuedDarkHex, '#14161a');
   assert.ok(contrastRatio(parseCssColor(rescuedDarkHex), amber) >= 9.0);
+});
+
+
+test('Realtime App Cosmetic Skip: protects Meet/Zoom/Discord/Workspace hosts from layout thrashing', () => {
+  assert.equal(isRealtimeAppHost('meet.google.com'), true);
+  assert.equal(isRealtimeAppHost('app.zoom.us'), true);
+  assert.equal(isRealtimeAppHost('discord.com'), true);
+  assert.equal(isRealtimeAppHost('docs.google.com'), true);
+  assert.equal(isRealtimeAppHost('example.com'), false);
+  assert.equal(isRealtimeAppHost('news.ycombinator.com'), false);
 });
