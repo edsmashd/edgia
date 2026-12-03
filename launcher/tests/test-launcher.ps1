@@ -95,6 +95,7 @@ Assert-True (-not ($defaultJson.edge_args -contains '--process-per-site')) 'must
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '*MediaFoundationVideoCapture*' }).Count -eq 0) 'must keep MediaFoundationVideoCapture enabled for D3D11 zero-copy and FrameServer sharing'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '*WebContentsForceDark*' }).Count -eq 0) 'WebContentsForceDark must not be passed by default (handled by Perceptual OKLCH engine)'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--enable-features=*PlatformHEVCDecoderSupport*' }).Count -eq 1) 'missing PlatformHEVCDecoderSupport by default'
+Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--disable-features=*BackgroundVideoTrackOptimization*' }).Count -eq 1) 'missing BackgroundVideoTrackOptimization disable flag (prevents black video after tab switch)'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--user-data-dir=*' }).Count -eq 1) 'missing --user-data-dir'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--proxy-server="http://127.0.0.1:18420"' }).Count -eq 1) 'missing --proxy-server'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--proxy-bypass-list="*<-loopback>;127.0.0.1;localhost*googlevideo.com*meet.google.com*realtime-pa.clients6.google.com*www.gstatic.com*example.com*"' }).Count -eq 1) 'missing --proxy-bypass-list with googlevideo.com, Meet, www.gstatic.com, and example.com'
