@@ -1,5 +1,17 @@
+const COMPANION_ID = 'ednpmdiblmigkopkilpfnmmokcdpeiin';
+const PINNED_CONFIRM_WINDOW_MS = 4000;
+
 export function shouldCloseOnActionClick(tab) {
   return Boolean(tab && typeof tab.id === 'number' && !tab.pinned);
+}
+
+export function evaluateActionClick(tab, pendingConfirmAt, now = Date.now(), confirmWindowMs = PINNED_CONFIRM_WINDOW_MS) {
+  if (!tab || typeof tab.id !== 'number') return 'ignore';
+  if (!tab.pinned) return 'close';
+  if (typeof pendingConfirmAt === 'number' && pendingConfirmAt > 0 && (now - pendingConfirmAt) <= confirmWindowMs) {
+    return 'confirm_close';
+  }
+  return 'prompt_pinned';
 }
 
 export function selectOtherUnpinnedTabs(tabs, activeTabId) {
@@ -54,7 +66,7 @@ async function syncIcon(tab) {
   const pinned = Boolean(tab.pinned);
   const iconSet = { 16: 'icons/close16.png', 48: 'icons/close48.png' };
   const title = pinned
-    ? 'Pinned tab protected (Right-click \u2192 "Close this pinned tab" or cleanup)'
+    ? 'Close pinned tab (Click to confirm \u00B7 Right-click for cleanup)'
     : 'Close tab (Click to close \u00B7 Right-click for cleanup)';
   try {
     await chrome.action.setIcon({ tabId: tab.id, path: iconSet });
@@ -64,20 +76,46 @@ async function syncIcon(tab) {
   }
 }
 
-async function flashPinnedProtectionBadge(tabId) {
+const pendingPinnedConfirm = new Map();
+
+function clearPendingPinnedConfirm(tabId) {
+  const rec = pendingPinnedConfirm.get(tabId);
+  if (rec?.timer) clearTimeout(rec.timer);
+  pendingPinnedConfirm.delete(tabId);
+  if (typeof tabId === 'number' && chrome.action?.setBadgeText) {
+    chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+  }
+}
+
+async function promptPinnedCloseConfirmation(tab) {
+  const tabId = tab?.id;
   if (typeof tabId !== 'number') return;
+  clearPendingPinnedConfirm(tabId);
+
+  const timer = setTimeout(() => {
+    clearPendingPinnedConfirm(tabId);
+  }, PINNED_CONFIRM_WINDOW_MS);
+  pendingPinnedConfirm.set(tabId, { at: Date.now(), timer });
+
   try {
-    await chrome.action.setBadgeBackgroundColor({ tabId, color: '#4CC2FF' });
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: '#FCE100' });
     if (chrome.action.setBadgeTextColor) {
-      await chrome.action.setBadgeTextColor({ tabId, color: '#0F1720' });
+      await chrome.action.setBadgeTextColor({ tabId, color: '#14161A' });
     }
-    await chrome.action.setBadgeText({ tabId, text: 'PIN' });
-    setTimeout(() => {
-      chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
-    }, 1200);
+    await chrome.action.setBadgeText({ tabId, text: '?' });
+    await chrome.action.setTitle({
+      tabId,
+      title: 'Click X again (or confirm on page) to close pinned tab'
+    });
   } catch {
     // Ignore closed tab
   }
+
+  chrome.runtime.sendMessage(COMPANION_ID, {
+    type: 'EDGIER_CONFIRM_CLOSE_PINNED_TAB',
+    tabId,
+    title: tab.title || ''
+  }).catch(() => {});
 }
 
 if (typeof chrome !== 'undefined' && chrome.action) {
@@ -89,10 +127,14 @@ if (typeof chrome !== 'undefined' && chrome.action) {
   });
 
   chrome.action.onClicked.addListener(async (tab) => {
-    if (shouldCloseOnActionClick(tab)) {
-      await chrome.tabs.remove(tab.id).catch(() => {});
-    } else if (tab && typeof tab.id === 'number') {
-      await flashPinnedProtectionBadge(tab.id);
+    const tabId = tab?.id;
+    const pendingAt = typeof tabId === 'number' ? pendingPinnedConfirm.get(tabId)?.at : undefined;
+    const verdict = evaluateActionClick(tab, pendingAt, Date.now(), PINNED_CONFIRM_WINDOW_MS);
+    if (verdict === 'close' || verdict === 'confirm_close') {
+      if (typeof tabId === 'number') clearPendingPinnedConfirm(tabId);
+      await chrome.tabs.remove(tabId).catch(() => {});
+    } else if (verdict === 'prompt_pinned') {
+      await promptPinnedCloseConfirmation(tab);
     }
   });
 
@@ -130,9 +172,14 @@ if (typeof chrome !== 'undefined' && chrome.action) {
     await syncIcon(tab);
   });
 
-  chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+  chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if ('pinned' in changeInfo || changeInfo.status === 'complete') {
+      if (changeInfo.pinned === false) clearPendingPinnedConfirm(tabId);
       await syncIcon(tab);
     }
+  });
+
+  chrome.tabs.onRemoved?.addListener((tabId) => {
+    clearPendingPinnedConfirm(tabId);
   });
 }

@@ -1653,7 +1653,9 @@ function scheduleAutoSyncPinnedTabs() {
           return;
         }
         case 'EDGIER_CLOSE_ACTIVE_TAB': {
-          let targetTab = sender?.tab || null;
+          let targetTab = typeof msg.tabId === 'number'
+            ? await chrome.tabs.get(msg.tabId).catch(() => null)
+            : (sender?.tab || null);
           if (!targetTab?.id) {
             const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
             targetTab = active || null;
@@ -1662,8 +1664,14 @@ function scheduleAutoSyncPinnedTabs() {
             sendResponse({ ok: false, closed: false, error: 'No active tab' });
             return;
           }
-          if (targetTab.pinned) {
-            sendResponse({ ok: true, closed: false, protected: true });
+          if (targetTab.pinned && msg.force !== true) {
+            sendResponse({
+              ok: true,
+              closed: false,
+              protected: true,
+              tabId: targetTab.id,
+              title: targetTab.title || ''
+            });
             return;
           }
           await chrome.tabs.remove(targetTab.id).catch(() => {});
@@ -1900,6 +1908,28 @@ function scheduleAutoSyncPinnedTabs() {
           await chrome.storage.local.set({ darkExcludedDomains: next, edgier_dark_excluded: next });
           apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: next } }).catch(() => {});
           sendResponse({ ok: true, isLight, hosts: next });
+          return;
+        }
+        if (msg.type === 'EDGIER_CONFIRM_CLOSE_PINNED_TAB') {
+          const tabId = typeof msg.tabId === 'number' ? msg.tabId : null;
+          if (tabId == null) {
+            sendResponse({ ok: false, error: 'Missing tabId' });
+            return;
+          }
+          const payload = {
+            type: 'EDGIER_SHOW_CLOSE_PINNED_CONFIRM',
+            tabId,
+            title: String(msg.title || '')
+          };
+          const delivered = await chrome.tabs.sendMessage(tabId, payload).then(() => true).catch(() => false);
+          if (!delivered && chrome.scripting?.executeScript) {
+            await chrome.scripting.executeScript({
+              target: { tabId },
+              files: ['content/gestures-and-menu.js']
+            }).catch(() => {});
+            await chrome.tabs.sendMessage(tabId, payload).catch(() => {});
+          }
+          sendResponse({ ok: true, delivered });
           return;
         }
         sendResponse({ ok: false });
