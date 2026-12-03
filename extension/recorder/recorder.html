@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Edgia Studio: Capture &amp; Recorder</title>
+  <link rel="stylesheet" href="recorder.css">
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <img src="../icons/icon48.png" alt="">
+      <div>
+        <h1>Edgia Studio</h1>
+        <small id="studio-sub">Local zero-cloud capture &amp; recording</small>
+      </div>
+    </div>
+    <div class="tabs">
+      <button id="tab-btn-record" class="tab-btn active">Recorder</button>
+      <button id="tab-btn-shot" class="tab-btn">Screenshot</button>
+    </div>
+  </header>
+
+  <main id="panel-record" class="panel">
+    <div class="rec-status">
+      <span id="rec-dot" class="dot"></span>
+      <span id="rec-state">Ready</span>
+      <strong id="rec-timer">00:00</strong>
+    </div>
+
+    <label class="chk">
+      <input id="chk-mic" type="checkbox">
+      <span>Include microphone audio (mixed with tab/system audio)</span>
+    </label>
+
+    <div class="controls">
+      <button id="btn-start" class="btn primary">Start Recording</button>
+      <button id="btn-pause" class="btn" disabled>Pause</button>
+      <button id="btn-stop" class="btn danger" disabled>Stop</button>
+    </div>
+
+    <video id="rec-preview" class="preview hidden" controls playsinline></video>
+
+    <div class="actions">
+      <a id="btn-save-video" class="btn primary hidden" download="edgia-recording.webm">Download .webm</a>
+      <span id="rec-meta" class="muted"></span>
+    </div>
+  </main>
+
+  <main id="panel-shot" class="panel hidden">
+    <div class="shot-meta">
+      <span id="shot-info">No screenshot captured yet.</span>
+    </div>
+    <div class="shot-wrap">
+      <img id="shot-preview" class="shot-img hidden" alt="Captured screenshot">
+    </div>
+    <div class="controls">
+      <button id="btn-copy-shot" class="btn" disabled>Copy PNG</button>
+      <a id="btn-save-shot" class="btn primary disabled" download="edgia-shot.png">Download PNG</a>
+    </div>
+    <small id="shot-status" class="muted"></small>
+  </main>
+
+  <script type="module" src="recorder.js"></script>
+</body>
+</html>

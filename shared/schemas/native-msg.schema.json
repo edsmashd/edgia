@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NativeMessageEnvelope",
+  "type": "object",
+  "required": ["id", "op", "payload"],
+  "properties": {
+    "id": { "type": "string" },
+    "op": {
+      "type": "string",
+      "enum": ["auth.bootstrap", "ping", "stats.get", "vault.status", "vault.unlock", "vault.lock", "vault.query", "vault.upsert"]
+    },
+    "payload": { "type": "object" }
+  }
+}

@@ -1,0 +1,2185 @@
+use crate::filter::{is_bypass_host, BlockKind, FilterEngine, FilterVerdict};
+use crate::media_accel::{
+    detect_drm_in_m3u8, extract_hls_segment_urls, is_hls_playlist, is_hls_segment_url,
+    is_media_url, is_video_content_type, parse_content_range, parse_range_header,
+    reorder_hls_master_for_height, spawn_hls_prefetch, spawn_range_prefetch, CachedCorsHeaders,
+    RequestContextHeaders, HLS_PREFETCH_AHEAD, PREFETCH_CHUNK_SIZE,
+};
+use crate::protocol::{resolve_site_level, EdgierConfig, ProxyMode, SiteProtectionLevel};
+use crate::quarantine::render_quarantine_html;
+use crate::scrub::{decode_body, scrub_html, update_scrubbed_headers};
+use crate::state::AppState;
+use bytes::{Bytes, BytesMut};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::upgrade::Upgraded;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use moka::future::Cache;
+use rustls::pki_types::ServerName;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_socks::tcp::Socks5Stream;
+use url::Url;
+
+type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+const MAX_HTML_SCRUB_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_M3U8_SCAN_BYTES: u64 = 1024 * 1024;
+
+pub struct SimpleUpstreamResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub content_range: Option<String>,
+    pub cors: CachedCorsHeaders,
+    pub body: Bytes,
+}
+
+enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            UpstreamStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            UpstreamStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            UpstreamStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            UpstreamStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+struct PooledIo {
+    io: TokioIo<UpstreamStream>,
+    is_h2: bool,
+}
+
+impl hyper::rt::Read for PooledIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for PooledIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+impl Connection for PooledIo {
+    fn connected(&self) -> Connected {
+        if self.is_h2 {
+            Connected::new().negotiated_h2()
+        } else {
+            Connected::new()
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DirectEdgierConnector {
+    tls_cfg: Arc<rustls::ClientConfig>,
+}
+
+impl DirectEdgierConnector {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            tls_cfg: build_upstream_tls_config()?,
+        })
+    }
+}
+
+impl tower_service::Service<Uri> for DirectEdgierConnector {
+    type Response = PooledIo;
+    type Error = anyhow::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let tls_cfg = Arc::clone(&self.tls_cfg);
+        Box::pin(async move {
+            let scheme = dst.scheme_str().unwrap_or("http");
+            let host = dst
+                .host()
+                .ok_or_else(|| anyhow::anyhow!("missing host in URI"))?
+                .to_ascii_lowercase();
+            let default_port = if scheme == "https" { 443 } else { 80 };
+            let port = dst.port_u16().unwrap_or(default_port);
+
+            let tcp = connect_upstream_tcp(&host, port, None).await?;
+            let (stream, is_h2) = if scheme == "https" {
+                let effective_tls = match std::env::var("EDGIER_TEST_UPSTREAM_CA") {
+                    Ok(v) if !v.trim().is_empty() => build_upstream_tls_config()?,
+                    _ => tls_cfg,
+                };
+                let connector = TlsConnector::from(effective_tls);
+                let server_name = ServerName::try_from(host)?;
+                let tls_stream = connector.connect(server_name, tcp).await?;
+                let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                (UpstreamStream::Tls(Box::new(tls_stream)), h2)
+            } else {
+                (UpstreamStream::Plain(tcp), false)
+            };
+            Ok(PooledIo {
+                io: TokioIo::new(stream),
+                is_h2,
+            })
+        })
+    }
+}
+
+static SHARED_POOL_CLIENT: OnceLock<Client<DirectEdgierConnector, ProxyBody>> = OnceLock::new();
+static DNS_CACHE: OnceLock<Cache<(String, u16), Vec<SocketAddr>>> = OnceLock::new();
+
+fn dns_cache() -> &'static Cache<(String, u16), Vec<SocketAddr>> {
+    DNS_CACHE.get_or_init(|| {
+        Cache::builder()
+            .max_capacity(2048)
+            .time_to_live(Duration::from_secs(300))
+            .build()
+    })
+}
+
+fn shared_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector, ProxyBody>> {
+    if let Some(c) = SHARED_POOL_CLIENT.get() {
+        return Ok(c);
+    }
+    let connector = DirectEdgierConnector::new()?;
+    let client = Client::builder(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(8))
+        .pool_max_idle_per_host(32)
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
+        .http2_max_frame_size(Some(64 * 1024))
+        .http2_max_header_list_size(512 * 1024)
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .build(connector);
+    let _ = SHARED_POOL_CLIENT.set(client);
+    Ok(SHARED_POOL_CLIENT.get().expect("client initialized"))
+}
+
+pub fn spawn_preconnect_urls(urls: Vec<String>) -> usize {
+    let mut targets: Vec<(String, String, u16)> = Vec::new();
+    let mut seen: HashSet<(String, String, u16)> = HashSet::new();
+    for raw in urls {
+        let Ok(u) = Url::parse(raw.trim()) else {
+            continue;
+        };
+        let scheme = u.scheme().to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            continue;
+        }
+        let Some(host) = u.host_str().map(|h| h.to_ascii_lowercase()) else {
+            continue;
+        };
+        if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+            continue;
+        }
+        let port = u.port_or_known_default().unwrap_or(if scheme == "https" { 443 } else { 80 });
+        let key = (scheme, host, port);
+        if seen.insert(key.clone()) {
+            targets.push(key);
+            if targets.len() >= 12 {
+                break;
+            }
+        }
+    }
+    let count = targets.len();
+    for (scheme, host, port) in targets {
+        tokio::spawn(async move {
+            let default_port = if scheme == "https" { 443 } else { 80 };
+            let uri_str = if port == default_port {
+                format!("{scheme}://{host}/")
+            } else {
+                format!("{scheme}://{host}:{port}/")
+            };
+            let host_hdr = if port == default_port {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+            if let (Ok(uri), Ok(client)) = (uri_str.parse::<Uri>(), shared_pool_client()) {
+                if let Ok(req) = Request::builder()
+                    .method(Method::HEAD)
+                    .uri(uri)
+                    .header(http::header::HOST, host_hdr)
+                    .header(http::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/158.0.0.0")
+                    .body(empty_body())
+                {
+                    let _ = tokio::time::timeout(Duration::from_millis(2500), client.request(req)).await;
+                }
+            }
+        });
+    }
+    count
+}
+
+fn empty_body() -> ProxyBody {
+    Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn full_body(bytes: impl Into<Bytes>) -> ProxyBody {
+    Full::new(bytes.into())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+pub(crate) async fn fetch_url_for_agent(
+    raw_url: &str,
+    max_bytes: usize,
+) -> anyhow::Result<(String, http::StatusCode, http::HeaderMap, Vec<u8>)> {
+    let client = shared_pool_client()?;
+    let mut current_url = Url::parse(raw_url.trim())?;
+    for _hop in 0..5 {
+        let scheme = current_url.scheme().to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            anyhow::bail!("unsupported URL scheme: {scheme}");
+        }
+        let uri: Uri = current_url.as_str().parse()?;
+        let req = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(uri)
+            .header(http::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) EdgierAgent/1.0")
+            .header(http::header::ACCEPT, "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
+            .header(http::header::ACCEPT_ENCODING, "gzip, deflate, br")
+            .body(empty_body())?;
+
+        let resp = tokio::time::timeout(Duration::from_secs(12), client.request(req))
+            .await
+            .map_err(|_| anyhow::anyhow!("upstream fetch timed out"))??;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            if let Some(loc) = resp.headers().get(http::header::LOCATION).and_then(|v| v.to_str().ok()) {
+                if let Ok(next_url) = current_url.join(loc.trim()) {
+                    current_url = next_url;
+                    continue;
+                }
+            }
+        }
+
+        let headers = resp.headers().clone();
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res?;
+            if let Some(data) = frame.data_ref() {
+                if out.len() + data.len() > max_bytes {
+                    let take = max_bytes.saturating_sub(out.len());
+                    out.extend_from_slice(&data[..take]);
+                    break;
+                }
+                out.extend_from_slice(data);
+            }
+        }
+        return Ok((current_url.to_string(), status, headers, out));
+    }
+    anyhow::bail!("too many redirects")
+}
+
+struct TeeBody {
+    rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
+}
+
+impl Body for TeeBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.rx).poll_recv(cx)
+    }
+}
+
+fn tee_and_cache_206_body(
+    mut upstream_body: Incoming,
+    media_accel: Arc<crate::media_accel::MediaAccelerator>,
+    url: String,
+    chunk_idx: u64,
+) -> ProxyBody {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut accum = BytesMut::new();
+        let mut overflow = false;
+        let mut ok = true;
+        while let Some(res) = upstream_body.frame().await {
+            match res {
+                Ok(frame) => {
+                    if let Some(data) = frame.data_ref() {
+                        if !overflow {
+                            if accum.len() + data.len() <= PREFETCH_CHUNK_SIZE as usize {
+                                accum.extend_from_slice(data);
+                            } else {
+                                overflow = true;
+                                accum.clear();
+                            }
+                        }
+                    }
+                    if tx.send(Ok(frame)).await.is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    ok = false;
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+        if ok && !overflow && accum.len() as u64 == PREFETCH_CHUNK_SIZE {
+            media_accel.cache_chunk(&url, chunk_idx, accum.freeze());
+        }
+    });
+    TeeBody { rx }.boxed()
+}
+
+pub async fn bind_proxy(
+    state: Arc<AppState>,
+    addr: SocketAddr,
+) -> anyhow::Result<(SocketAddr, Pin<Box<dyn Future<Output = ()> + Send>>)> {
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    let fut = Box::pin(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let st_req = Arc::clone(&st);
+                    async move { handle_outer_request(st_req, req).await }
+                });
+                if let Err(err) = http1::Builder::new()
+                    .preserve_header_case(true)
+                    .title_case_headers(true)
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await
+                {
+                    tracing::debug!("proxy outer connection ended: {err}");
+                }
+            });
+        }
+    });
+    Ok((local_addr, fut))
+}
+
+async fn handle_outer_request(
+    state: Arc<AppState>,
+    req: Request<Incoming>,
+) -> Result<Response<ProxyBody>, hyper::Error> {
+    if req.method() == Method::CONNECT {
+        return Ok(handle_connect(state, req).await);
+    }
+
+    let uri = req.uri().clone();
+    let (host, port) = extract_host_port(&uri, req.headers(), 80);
+    if host.is_empty() {
+        return Ok(simple_response(
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            "Missing Host in proxy request",
+        ));
+    }
+
+    let scheme = uri.scheme_str().unwrap_or("http");
+    Ok(handle_http_exchange(state, scheme, &host, port, req).await)
+}
+
+async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Response<ProxyBody> {
+    let authority = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .or_else(|| {
+            req.headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string)
+        });
+
+    let Some(auth) = authority else {
+        return simple_response(
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            "CONNECT missing authority",
+        );
+    };
+
+    let (host, port) = split_host_port(&auth, 443);
+    let cfg = Arc::clone(&*state.config.read().expect("config lock poisoned"));
+    let bypass = is_bypass_host(&host, &cfg.bypass_mitm)
+        || resolve_site_level(&host, &cfg.site_profiles) == SiteProtectionLevel::Native;
+
+    if bypass {
+        let state_clone = Arc::clone(&state);
+        let host_clone = host.clone();
+        tokio::spawn(async move {
+            match hyper::upgrade::on(req).await {
+                Ok(upgraded) => {
+                    if let Err(err) =
+                        tunnel_direct(&state_clone, &cfg, &host_clone, port, upgraded).await
+                    {
+                        tracing::debug!("bypass tunnel closed ({host_clone}:{port}): {err}");
+                    }
+                }
+                Err(err) => tracing::debug!("CONNECT upgrade error: {err}"),
+            }
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .body(empty_body())
+            .unwrap();
+    }
+
+    if cfg.proxy_mode == ProxyMode::Passthrough {
+        let overrides = Arc::clone(&*state.overrides.read().expect("overrides lock poisoned"));
+        let canonical = state.cname.resolve_canonical(&host).await;
+        if let Some(canon) = &canonical {
+            if state.filter.is_blocked_host(&host, &overrides).is_none()
+                && state.filter.is_blocked_host(canon, &overrides).is_some()
+            {
+                state.counters.cnames_uncloaked.fetch_add(1, Ordering::Relaxed);
+                state.counters.trackers_blocked.fetch_add(1, Ordering::Relaxed);
+                state.counters.blocked_total.fetch_add(1, Ordering::Relaxed);
+                state.push_event(
+                    "cname_uncloak",
+                    &host,
+                    format!("Passthrough blocked CNAME -> {canon}"),
+                );
+                return simple_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    "Blocked by Edgia Shield",
+                );
+            }
+        }
+        if let Some((_, kind)) = state.filter.is_blocked_host(&host, &overrides) {
+            record_block_stat(&state, kind, &host, "Passthrough host block");
+            return simple_response(
+                StatusCode::FORBIDDEN,
+                "text/plain",
+                "Blocked by Edgia Shield",
+            );
+        }
+        if let Some(hit) = state
+            .quarantine
+            .check_host(
+                &host,
+                canonical.as_deref(),
+                &cfg,
+                &overrides,
+                &*state.filter,
+                should_check_nrd(&state, &host, None),
+            )
+            .await
+        {
+            state.counters.quarantined_total.fetch_add(1, Ordering::Relaxed);
+            state.counters.blocked_total.fetch_add(1, Ordering::Relaxed);
+            state.push_event(
+                "quarantine",
+                &hit.host,
+                format!("Passthrough quarantined ({})", hit.reason.as_str()),
+            );
+            return simple_response(
+                StatusCode::FORBIDDEN,
+                "text/plain",
+                "Quarantined by Edgia Shield",
+            );
+        }
+
+        let state_clone = Arc::clone(&state);
+        let host_clone = host.clone();
+        tokio::spawn(async move {
+            match hyper::upgrade::on(req).await {
+                Ok(upgraded) => {
+                    if let Err(err) =
+                        tunnel_direct(&state_clone, &cfg, &host_clone, port, upgraded).await
+                    {
+                        tracing::debug!("passthrough tunnel closed ({host_clone}:{port}): {err}");
+                    }
+                }
+                Err(err) => tracing::debug!("CONNECT upgrade error: {err}"),
+            }
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .body(empty_body())
+            .unwrap();
+    }
+
+    // Scrub mode: MITM TLS with per-host leaf certificate.
+    let server_cfg = match state.tls_ca.server_config_for_host(&host) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!("leaf cert error for {host}: {err}");
+            return simple_response(
+                StatusCode::BAD_GATEWAY,
+                "text/plain",
+                "Failed to mint leaf certificate",
+            );
+        }
+    };
+
+    let state_clone = Arc::clone(&state);
+    let host_clone = host.clone();
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(req).await else {
+            return;
+        };
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let Ok(tls_stream) = acceptor.accept(TokioIo::new(upgraded)).await else {
+            return;
+        };
+        let io = TokioIo::new(tls_stream);
+        let svc = service_fn(move |inner_req: Request<Incoming>| {
+            let st_inner = Arc::clone(&state_clone);
+            let h = host_clone.clone();
+            async move {
+                Ok::<_, hyper::Error>(handle_http_exchange(st_inner, "https", &h, port, inner_req).await)
+            }
+        });
+        let mut srv_builder = auto::Builder::new(TokioExecutor::new());
+        srv_builder
+            .http2()
+            .initial_stream_window_size(Some(2 * 1024 * 1024))
+            .initial_connection_window_size(Some(8 * 1024 * 1024))
+            .max_frame_size(Some(64 * 1024))
+            .max_header_list_size(512 * 1024)
+            .adaptive_window(true);
+        if let Err(err) = srv_builder.serve_connection_with_upgrades(io, svc).await {
+            tracing::debug!("MITM inner HTTP connection closed: {err}");
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(empty_body())
+        .unwrap()
+}
+
+async fn tunnel_direct(
+    state: &AppState,
+    cfg: &EdgierConfig,
+    host: &str,
+    port: u16,
+    upgraded: Upgraded,
+) -> anyhow::Result<()> {
+    let mut upstream = connect_upstream_tcp(host, port, cfg.socks_upstream.as_deref()).await?;
+    let mut client = TokioIo::new(upgraded);
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    let _ = state;
+    Ok(())
+}
+
+async fn handle_http_exchange(
+    state: Arc<AppState>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    mut req: Request<Incoming>,
+) -> Response<ProxyBody> {
+    let cfg = Arc::clone(&*state.config.read().expect("config lock poisoned"));
+    let overrides = Arc::clone(&*state.overrides.read().expect("overrides lock poisoned"));
+    let zap_rules = Arc::clone(&*state.zap_rules.read().expect("zap_rules lock poisoned"));
+    let is_doc_dest = is_html_document_dest(req.headers());
+    let is_ws_upgrade = is_websocket_upgrade(req.method(), req.headers());
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let mut full_url = if port == default_port {
+        format!("{scheme}://{host}{path_and_query}")
+    } else {
+        format!("{scheme}://{host}:{port}{path_and_query}")
+    };
+
+    let page_host = extract_page_host(req.headers());
+    let site_level = effective_site_level(host, page_host.as_deref(), &cfg.site_profiles);
+    let is_native = site_level == SiteProtectionLevel::Native;
+    let bypass = is_bypass_host(host, &cfg.bypass_mitm) || is_native;
+
+    if cfg.proxy_mode == ProxyMode::Scrub
+        && !bypass
+        && req.method() == Method::GET
+        && is_microsoft_edge_ntp_url(host, req.uri().path())
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(http::header::CACHE_CONTROL, "no-store")
+            .header("X-Edgier-Ntp", "1")
+            .body(full_body(render_edgier_newtab_html()))
+            .unwrap();
+    }
+
+    if cfg.proxy_mode == ProxyMode::Scrub && !bypass {
+        // 1. Direct Ad/Tracker check BEFORE any network DoH/RDAP lookup (0.01ms fast-path)
+        let direct_verdict = state.filter.check_url(&full_url, host, &zap_rules, &overrides);
+        let is_force_blocked = overrides
+            .block_forever
+            .iter()
+            .any(|p| crate::filter::host_matches_pattern(host, p));
+        let same_site = page_host
+            .as_deref()
+            .map(|p| is_same_site_host(host, p))
+            .unwrap_or(false);
+        let should_block = match &direct_verdict {
+            FilterVerdict::Allow => false,
+            FilterVerdict::Block { kind, .. } => {
+                if *kind == BlockKind::Threat || is_force_blocked {
+                    true
+                } else {
+                    match site_level {
+                        SiteProtectionLevel::Aggressive => true,
+                        SiteProtectionLevel::Lighter => !same_site,
+                        SiteProtectionLevel::Normal => !same_site && *kind == BlockKind::Ad,
+                        SiteProtectionLevel::Native => false,
+                    }
+                }
+            }
+        };
+        if should_block {
+            if let FilterVerdict::Block { rule, kind } = &direct_verdict {
+                if *kind != BlockKind::Threat && !is_force_blocked {
+                    record_block_stat(&state, *kind, host, &format!("Blocked by rule: {rule}"));
+                    return blocked_subresource_or_page(&req, &full_url);
+                }
+            }
+        }
+
+        let mut canonical = None;
+        if site_level == SiteProtectionLevel::Aggressive {
+            // 2. CNAME uncloaking (instant for apex/local hosts & cached subdomains)
+            canonical = state.cname.resolve_canonical(host).await;
+
+            // 3. Quarantine check (NRD check runs on navigations, cached RDAP hits, or test mode)
+            let check_nrd = should_check_nrd(&state, host, Some(req.headers()));
+            if let Some(hit) = state
+                .quarantine
+                .check_host(
+                    host,
+                    canonical.as_deref(),
+                    &cfg,
+                    &overrides,
+                    &*state.filter,
+                    check_nrd,
+                )
+                .await
+            {
+                state.counters.quarantined_total.fetch_add(1, Ordering::Relaxed);
+                state.counters.blocked_total.fetch_add(1, Ordering::Relaxed);
+                state.push_event(
+                    "quarantine",
+                    &hit.host,
+                    format!("Quarantined ({})", hit.reason.as_str()),
+                );
+
+                match state.decision_tokens.issue(
+                    &hit.host,
+                    hit.canonical_host.as_deref(),
+                    hit.reason,
+                    &full_url,
+                    Duration::from_secs(600),
+                ) {
+                    Ok(token) => {
+                        let html = render_quarantine_html(&hit, &full_url, state.api_port, &token);
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+                            .header(http::header::CACHE_CONTROL, "no-store")
+                            .body(full_body(html))
+                            .unwrap();
+                    }
+                    Err(err) => {
+                        tracing::error!("failed to issue decision token: {err}");
+                        return simple_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "text/plain",
+                            "Quarantine token failure",
+                        );
+                    }
+                }
+            }
+        }
+
+        if should_block {
+            if let FilterVerdict::Block { rule, kind } = direct_verdict {
+                record_block_stat(&state, kind, host, &format!("Blocked by rule: {rule}"));
+                return blocked_subresource_or_page(&req, &full_url);
+            }
+        }
+
+        if site_level == SiteProtectionLevel::Aggressive {
+            // 4. Canonical CNAME Filter check
+            if let Some(canon) = &canonical {
+                let canon_url = if port == default_port {
+                    format!("{scheme}://{canon}{path_and_query}")
+                } else {
+                    format!("{scheme}://{canon}:{port}{path_and_query}")
+                };
+                if let FilterVerdict::Block { rule, kind } =
+                    state.filter.check_url(&canon_url, canon, &zap_rules, &overrides)
+                {
+                    state.counters.cnames_uncloaked.fetch_add(1, Ordering::Relaxed);
+                    match kind {
+                        BlockKind::Tracker => {
+                            state.counters.trackers_blocked.fetch_add(1, Ordering::Relaxed);
+                        }
+                        BlockKind::Ad | BlockKind::Threat => {
+                            state.counters.ads_blocked.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    state.counters.blocked_total.fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "cname_uncloak",
+                        host,
+                        format!("Uncloaked {host} -> {canon} ({rule})"),
+                    );
+                    return blocked_subresource_or_page(&req, &full_url);
+                }
+            }
+
+            // 5. Strip tracking query parameters (read navigations / GET / HEAD only; never API mutations or WS)
+            if !is_ws_upgrade
+                && (req.method() == Method::GET || req.method() == Method::HEAD)
+            {
+                if let Some((cleaned_url, stripped_count)) = state.filter.strip_tracking_params(&full_url) {
+                    state
+                        .counters
+                        .params_stripped
+                        .fetch_add(stripped_count as u64, Ordering::Relaxed);
+                    state.push_event(
+                        "param_strip",
+                        host,
+                        format!("Stripped {stripped_count} tracking param(s)"),
+                    );
+
+                    if is_top_level_navigation(req.headers()) {
+                        return Response::builder()
+                            .status(StatusCode::TEMPORARY_REDIRECT)
+                            .header(http::header::LOCATION, cleaned_url)
+                            .header(http::header::CACHE_CONTROL, "no-store")
+                            .body(empty_body())
+                            .unwrap();
+                    } else if let Ok(parsed) = url::Url::parse(&cleaned_url) {
+                        let new_pq = match parsed.query() {
+                            Some(q) => format!("{}?{q}", parsed.path()),
+                            None => parsed.path().to_string(),
+                        };
+                        if let Ok(new_uri) = new_pq.parse::<Uri>() {
+                            *req.uri_mut() = new_uri;
+                        }
+                        full_url = cleaned_url;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_ws_upgrade {
+        return handle_websocket_upgrade(scheme, host, port, req, &cfg).await;
+    }
+
+    let method = req.method().clone();
+    let ctx_headers = extract_ctx_headers(req.headers());
+    let req_range_hdr = req
+        .headers()
+        .get(http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    // 6. Serve warm HLS segment or 4K video Range chunk directly from localhost RAM
+    let meet_qos = state.meet_priority_active.load(Ordering::Relaxed);
+    if method == Method::GET && !is_native {
+        if req_range_hdr.is_none() && is_hls_segment_url(&full_url) {
+            if let Some(seg) = state.media_accel.try_get_hls_segment(&full_url) {
+                if !meet_qos {
+                    let next_segs = state.media_accel.next_hls_segments(&full_url);
+                    if !next_segs.is_empty() {
+                        spawn_hls_prefetch(
+                            Arc::clone(&state.media_accel),
+                            next_segs,
+                            ctx_headers.clone(),
+                            cfg.socks_upstream.clone(),
+                        );
+                    }
+                }
+                let len = seg.data.len();
+                let builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, seg.content_type)
+                    .header(http::header::CONTENT_LENGTH, len.to_string())
+                    .header("X-Edgier-Cache", "HIT");
+                let builder = apply_cached_cors_headers(builder, &seg.cors);
+                return builder.body(full_body(seg.data)).unwrap();
+            }
+        }
+        if let Some(ref raw_range) = req_range_hdr {
+            if is_media_url(&full_url) {
+                if let Some((req_start, req_end)) = parse_range_header(raw_range) {
+                    if let Some((slice, actual_start, actual_end, total, ct, cors)) = state
+                        .media_accel
+                        .try_serve_cached_range(&full_url, req_start, req_end)
+                    {
+                        state
+                            .media_accel
+                            .note_active_chunk(&full_url, actual_end / PREFETCH_CHUNK_SIZE);
+                        if !meet_qos {
+                            spawn_range_prefetch(
+                                Arc::clone(&state.media_accel),
+                                full_url.clone(),
+                                actual_end / PREFETCH_CHUNK_SIZE,
+                                total,
+                                ctx_headers.clone(),
+                                cfg.socks_upstream.clone(),
+                            );
+                        }
+                        let content_range = format!("bytes {actual_start}-{actual_end}/{total}");
+                        let builder = Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::CONTENT_TYPE, ct)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(http::header::CONTENT_RANGE, content_range)
+                            .header(http::header::CONTENT_LENGTH, slice.len().to_string())
+                            .header("X-Edgier-Cache", "HIT");
+                        let builder = apply_cached_cors_headers(builder, &cors);
+                        return builder.body(full_body(slice)).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Forward upstream (zero-copy request & response streaming, keep-alive pooled)
+    let mut forward_pq = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    if forward_pq.is_empty() {
+        forward_pq = "/".to_string();
+    }
+
+    let mut headers = req.headers().clone();
+    strip_hop_by_hop_headers(&mut headers);
+    normalize_http1_cookies(&mut headers);
+
+    let keep_raw_encoding = req_range_hdr.is_some() || is_media_url(&full_url);
+    if cfg.proxy_mode == ProxyMode::Scrub && !bypass && !keep_raw_encoding {
+        strip_unsupported_encodings(&mut headers);
+    }
+
+    let body_stream: ProxyBody = req.into_body().boxed();
+
+    let upstream_resp = if cfg.socks_upstream.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        if !headers.contains_key(http::header::HOST) {
+            let host_val = if port == default_port {
+                host.to_string()
+            } else {
+                format!("{host}:{port}")
+            };
+            if let Ok(hv) = HeaderValue::from_str(&host_val) {
+                headers.insert(http::header::HOST, hv);
+            }
+        }
+        let mut out_req_builder = Request::builder().method(method).uri(&forward_pq);
+        for (k, v) in headers.iter() {
+            out_req_builder = out_req_builder.header(k, v);
+        }
+        let Ok(out_req) = out_req_builder.body(body_stream) else {
+            return simple_response(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", "Failed building upstream request");
+        };
+        send_via_socks_direct(scheme, host, port, cfg.socks_upstream.as_deref(), out_req).await
+    } else {
+        // Hyper sets Host (HTTP/1.1) or :authority (HTTP/2) directly from abs_uri.
+        headers.remove(http::header::HOST);
+        let Ok(abs_uri) = full_url.parse::<Uri>() else {
+            return simple_response(StatusCode::BAD_REQUEST, "text/plain", "Invalid upstream URI");
+        };
+        let build_pool_req = |body: ProxyBody| -> Option<Request<ProxyBody>> {
+            let mut b = Request::builder().method(method.clone()).uri(abs_uri.clone());
+            for (k, v) in headers.iter() {
+                b = b.header(k, v);
+            }
+            b.body(body).ok()
+        };
+        let Some(out_req) = build_pool_req(body_stream) else {
+            return simple_response(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", "Failed building upstream request");
+        };
+        let Ok(client) = shared_pool_client() else {
+            return simple_response(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", "Pool init failed");
+        };
+        let is_idempotent_empty = method == Method::GET || method == Method::HEAD;
+        match client.request(out_req).await {
+            Ok(resp) => Ok(resp),
+            Err(err) if is_idempotent_empty && !err.is_connect() => {
+                tracing::debug!("retrying idempotent upstream request after {err:?} for {full_url}");
+                if let Some(retry_req) = build_pool_req(empty_body()) {
+                    client.request(retry_req).await.map_err(|e| {
+                        tracing::warn!("upstream request failed on retry for {full_url}: {e:?}");
+                        format!("Upstream request failed: {e}")
+                    })
+                } else {
+                    tracing::warn!("upstream request failed for {full_url}: {err:?}");
+                    Err(format!("Upstream request failed: {err}"))
+                }
+            }
+            Err(err) => {
+                tracing::warn!("upstream request failed for {full_url}: {err:?}");
+                Err(format!("Upstream request failed: {err}"))
+            }
+        }
+    };
+
+    let upstream_resp = match upstream_resp {
+        Ok(r) => r,
+        Err(err) => return simple_response(StatusCode::BAD_GATEWAY, "text/plain", &err),
+    };
+
+    let status = upstream_resp.status();
+    let mut resp_headers = upstream_resp.headers().clone();
+    strip_hop_by_hop_headers(&mut resp_headers);
+    if cfg.proxy_mode == ProxyMode::Scrub && !bypass {
+        resp_headers.remove("alt-svc");
+    }
+
+    let ct_str = resp_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let content_len = resp_headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let content_range_hdr = resp_headers
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    let is_html = ct_str.to_ascii_lowercase().contains("text/html");
+    let should_scrub_html = cfg.proxy_mode == ProxyMode::Scrub
+        && !bypass
+        && site_level == SiteProtectionLevel::Aggressive
+        && is_html
+        && status == StatusCode::OK
+        && is_doc_dest
+        && !is_streaming_app_host(host)
+        && content_len.map(|l| l <= MAX_HTML_SCRUB_BYTES).unwrap_or(true);
+
+    if should_scrub_html {
+        let raw_bytes = match upstream_resp.into_body().collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(err) => {
+                return simple_response(
+                    StatusCode::BAD_GATEWAY,
+                    "text/plain",
+                    &format!("Failed reading HTML body: {err}"),
+                );
+            }
+        };
+        let enc = resp_headers
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+
+        let filter_arc = Arc::clone(&state.filter);
+        let zap_arc = Arc::clone(&zap_rules);
+        let overrides_arc = Arc::clone(&overrides);
+        let full_url_owned = full_url.clone();
+        let host_owned = host.to_string();
+        let raw_for_task = raw_bytes.clone();
+
+        let scrub_res = tokio::task::spawn_blocking(move || {
+            decode_body(&raw_for_task, enc.as_deref()).map(|decoded| {
+                scrub_html(
+                    &decoded,
+                    &full_url_owned,
+                    &host_owned,
+                    &*filter_arc,
+                    &zap_arc,
+                    &overrides_arc,
+                )
+            })
+        })
+        .await;
+
+        let final_bytes = match scrub_res {
+            Ok(Ok((scrubbed, st))) => {
+                if st.shadow_scripts_stripped > 0
+                    || st.ads_blocked > 0
+                    || st.trackers_blocked > 0
+                {
+                    state
+                        .counters
+                        .shadow_scripts_stripped
+                        .fetch_add(st.shadow_scripts_stripped, Ordering::Relaxed);
+                    state
+                        .counters
+                        .ads_blocked
+                        .fetch_add(st.ads_blocked, Ordering::Relaxed);
+                    state
+                        .counters
+                        .trackers_blocked
+                        .fetch_add(st.trackers_blocked, Ordering::Relaxed);
+                    state
+                        .counters
+                        .blocked_total
+                        .fetch_add(st.ads_blocked + st.trackers_blocked, Ordering::Relaxed);
+                    state
+                        .counters
+                        .bytes_saved
+                        .fetch_add(st.bytes_saved, Ordering::Relaxed);
+                    state.push_event(
+                        "html_scrub",
+                        host,
+                        format!(
+                            "Stripped {} script(s), {} pixel(s), saved {}B",
+                            st.shadow_scripts_stripped, st.trackers_blocked, st.bytes_saved
+                        ),
+                    );
+                }
+                update_scrubbed_headers(&mut resp_headers, scrubbed.len(), st.inline_scrubbed);
+                Bytes::from(scrubbed)
+            }
+            _ => raw_bytes,
+        };
+
+        let mut builder = Response::builder().status(status);
+        for (k, v) in resp_headers.iter() {
+            builder = builder.header(k, v);
+        }
+        return builder.body(full_body(final_bytes)).unwrap();
+    }
+
+    // Small HLS playlist inspection (DRM check + lookahead segment prefetch + Media catalog)
+    if !is_native
+        && is_hls_playlist(&full_url, &ct_str)
+        && status == StatusCode::OK
+        && content_len.map(|l| l <= MAX_M3U8_SCAN_BYTES).unwrap_or(true)
+    {
+        let raw_bytes = match upstream_resp.into_body().collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(err) => {
+                return simple_response(
+                    StatusCode::BAD_GATEWAY,
+                    "text/plain",
+                    &format!("Failed reading HLS playlist: {err}"),
+                );
+            }
+        };
+        let enc = resp_headers
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let decoded = decode_body(&raw_bytes, enc.as_deref()).unwrap_or_else(|_| raw_bytes.to_vec());
+        let text = String::from_utf8_lossy(&decoded);
+        let drm = detect_drm_in_m3u8(&text);
+        let ct_recorded = if ct_str.is_empty() {
+            "application/vnd.apple.mpegurl".to_string()
+        } else {
+            ct_str.clone()
+        };
+        state.media_dl.record_detected(
+            &full_url,
+            host,
+            &ct_recorded,
+            Some(raw_bytes.len() as u64),
+            drm,
+            ctx_headers.clone(),
+        );
+        if !drm {
+            let all_segs = extract_hls_segment_urls(&full_url, &text, 2000);
+            if !all_segs.is_empty() {
+                state.media_accel.record_hls_playlist_order(&all_segs);
+                if !meet_qos {
+                    let initial_segs: Vec<String> =
+                        all_segs.into_iter().take(HLS_PREFETCH_AHEAD).collect();
+                    spawn_hls_prefetch(
+                        Arc::clone(&state.media_accel),
+                        initial_segs,
+                        ctx_headers,
+                        cfg.socks_upstream.clone(),
+                    );
+                }
+            }
+            if cfg.preferred_video_height > 0 {
+                if let Some(rewritten) =
+                    reorder_hls_master_for_height(&text, cfg.preferred_video_height)
+                {
+                    let out_bytes = Bytes::from(rewritten.into_bytes());
+                    resp_headers.remove(http::header::CONTENT_ENCODING);
+                    resp_headers.remove(http::header::TRANSFER_ENCODING);
+                    if let Ok(len_hv) = HeaderValue::from_str(&out_bytes.len().to_string()) {
+                        resp_headers.insert(http::header::CONTENT_LENGTH, len_hv);
+                    }
+                    let mut builder = Response::builder().status(status);
+                    for (k, v) in resp_headers.iter() {
+                        builder = builder.header(k, v);
+                    }
+                    return builder.body(full_body(out_bytes)).unwrap();
+                }
+            }
+        }
+        let mut builder = Response::builder().status(status);
+        for (k, v) in resp_headers.iter() {
+            builder = builder.header(k, v);
+        }
+        return builder.body(full_body(raw_bytes)).unwrap();
+    }
+
+    // Non-HTML streaming response: sniff non-DRM video & trigger 4K Range prefetch if 206
+    if !is_native
+        && (status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT)
+        && (is_video_content_type(&ct_str) || is_media_url(&full_url))
+    {
+        let parsed_cr = content_range_hdr.as_deref().and_then(parse_content_range);
+        let total_bytes = parsed_cr.map(|(_, _, t)| t).or(content_len);
+        state.media_dl.record_detected(
+            &full_url,
+            host,
+            &ct_str,
+            total_bytes,
+            false,
+            ctx_headers.clone(),
+        );
+
+        if status == StatusCode::OK && req_range_hdr.is_none() && is_hls_segment_url(&full_url) && !meet_qos {
+            let next_segs = state.media_accel.next_hls_segments(&full_url);
+            if !next_segs.is_empty() {
+                spawn_hls_prefetch(
+                    Arc::clone(&state.media_accel),
+                    next_segs,
+                    ctx_headers.clone(),
+                    cfg.socks_upstream.clone(),
+                );
+            }
+        }
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            if let Some((start, end, total)) = parsed_cr {
+                if total >= PREFETCH_CHUNK_SIZE {
+                    let cors = extract_cors_headers(&resp_headers);
+                    state
+                        .media_accel
+                        .record_meta_with_cors(&full_url, total, &ct_str, cors);
+                    state
+                        .media_accel
+                        .note_active_chunk(&full_url, start / PREFETCH_CHUNK_SIZE);
+                    if !meet_qos {
+                        spawn_range_prefetch(
+                            Arc::clone(&state.media_accel),
+                            full_url.clone(),
+                            start / PREFETCH_CHUNK_SIZE,
+                            total,
+                            ctx_headers,
+                            cfg.socks_upstream.clone(),
+                        );
+                    }
+                    if start % PREFETCH_CHUNK_SIZE == 0
+                        && end >= start
+                        && (end - start + 1) == PREFETCH_CHUNK_SIZE
+                    {
+                        let teed_body = tee_and_cache_206_body(
+                            upstream_resp.into_body(),
+                            Arc::clone(&state.media_accel),
+                            full_url.clone(),
+                            start / PREFETCH_CHUNK_SIZE,
+                        );
+                        let mut builder = Response::builder().status(status);
+                        for (k, v) in resp_headers.iter() {
+                            builder = builder.header(k, v);
+                        }
+                        return builder.body(teed_body).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    // ZERO-COPY STREAMING: forward upstream response body directly without collecting!
+    let mut builder = Response::builder().status(status);
+    for (k, v) in resp_headers.iter() {
+        builder = builder.header(k, v);
+    }
+    builder.body(upstream_resp.into_body().boxed()).unwrap()
+}
+
+async fn send_via_socks_direct(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    socks_upstream: Option<&str>,
+    req: Request<ProxyBody>,
+) -> Result<Response<Incoming>, String> {
+    let tcp = connect_upstream_tcp(host, port, socks_upstream)
+        .await
+        .map_err(|e| format!("Upstream connect failed for {host}:{port}: {e}"))?;
+    if scheme == "https" {
+        let tls_cfg = build_upstream_tls_config()
+            .map_err(|e| format!("Upstream TLS config failed: {e}"))?;
+        let connector = TlsConnector::from(tls_cfg);
+        let server_name =
+            ServerName::try_from(host.to_string()).map_err(|_| "Invalid upstream host".to_string())?;
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("Upstream TLS handshake failed for {host}:{port}: {e}"))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .map_err(|_| "Upstream HTTP1 handshake failed".to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("Upstream request failed: {e}"))
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|_| "Upstream HTTP1 handshake failed".to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("Upstream request failed: {e}"))
+    }
+}
+
+/// Shared pooled HTTP/HTTPS fetcher used by 4K Range prefetcher & 6x media downloader.
+pub async fn fetch_upstream_simple(
+    method_str: &str,
+    raw_url: &str,
+    range_hdr: Option<&str>,
+    ctx_headers: &RequestContextHeaders,
+    socks_upstream: Option<&str>,
+) -> anyhow::Result<SimpleUpstreamResponse> {
+    let mut cur_url = raw_url.to_string();
+    for _hop in 0..=5 {
+        let parsed = Url::parse(&cur_url)?;
+        let scheme = parsed.scheme();
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("missing host in {cur_url}"))?
+            .to_string();
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let port = parsed.port().unwrap_or(default_port);
+
+        let method = Method::from_bytes(method_str.as_bytes())?;
+        let mut builder = Request::builder().method(method);
+
+        if let Some(ref ua) = ctx_headers.user_agent {
+            if let Ok(hv) = HeaderValue::from_str(ua) {
+                builder = builder.header(http::header::USER_AGENT, hv);
+            }
+        }
+        if let Some(ref rf) = ctx_headers.referer {
+            if let Ok(hv) = HeaderValue::from_str(rf) {
+                builder = builder.header(http::header::REFERER, hv);
+            }
+        }
+        if let Some(ref ck) = ctx_headers.cookie {
+            if let Ok(hv) = HeaderValue::from_str(ck) {
+                builder = builder.header(http::header::COOKIE, hv);
+            }
+        }
+        if let Some(ref orig) = ctx_headers.origin {
+            if let Ok(hv) = HeaderValue::from_str(orig) {
+                builder = builder.header(http::header::ORIGIN, hv);
+            }
+        }
+        if let Some(r) = range_hdr {
+            builder = builder.header(http::header::RANGE, HeaderValue::from_str(r)?);
+        }
+
+        let resp = if socks_upstream.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            let pq = match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_string(),
+            };
+            let host_hdr = if port == default_port {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+            let req = builder
+                .uri(pq)
+                .header(http::header::HOST, host_hdr)
+                .body(empty_body())?;
+            send_via_socks_direct(scheme, &host, port, socks_upstream, req)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?
+        } else {
+            let uri: Uri = cur_url.parse()?;
+            let req = builder.uri(uri).body(empty_body())?;
+            shared_pool_client()?.request(req).await?
+        };
+
+        let status = resp.status();
+        if status.is_redirection() {
+            if let Some(loc) = resp
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                cur_url = parsed.join(loc)?.to_string();
+                continue;
+            }
+        }
+
+        let cors = extract_cors_headers(resp.headers());
+        let content_type = resp
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let content_range = resp
+            .headers()
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let body = resp.into_body().collect().await?.to_bytes();
+
+        return Ok(SimpleUpstreamResponse {
+            status: status.as_u16(),
+            content_type,
+            content_range,
+            cors,
+            body,
+        });
+    }
+    anyhow::bail!("Too many redirects for {raw_url}")
+}
+
+fn header_str(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+}
+
+fn extract_cors_headers(headers: &HeaderMap) -> CachedCorsHeaders {
+    CachedCorsHeaders {
+        allow_origin: header_str(headers, &http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        allow_credentials: header_str(headers, &http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+        expose_headers: header_str(headers, &http::header::ACCESS_CONTROL_EXPOSE_HEADERS),
+        vary: header_str(headers, &http::header::VARY),
+        etag: header_str(headers, &http::header::ETAG),
+        last_modified: header_str(headers, &http::header::LAST_MODIFIED),
+    }
+}
+
+fn apply_cached_cors_headers(
+    mut builder: http::response::Builder,
+    cors: &CachedCorsHeaders,
+) -> http::response::Builder {
+    let pairs: [(HeaderName, &Option<String>); 6] = [
+        (http::header::ACCESS_CONTROL_ALLOW_ORIGIN, &cors.allow_origin),
+        (http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS, &cors.allow_credentials),
+        (http::header::ACCESS_CONTROL_EXPOSE_HEADERS, &cors.expose_headers),
+        (http::header::VARY, &cors.vary),
+        (http::header::ETAG, &cors.etag),
+        (http::header::LAST_MODIFIED, &cors.last_modified),
+    ];
+    for (name, val_opt) in pairs {
+        if let Some(val) = val_opt {
+            if let Ok(hv) = HeaderValue::from_str(val) {
+                builder = builder.header(name, hv);
+            }
+        }
+    }
+    builder
+}
+
+fn extract_ctx_headers(headers: &HeaderMap) -> RequestContextHeaders {
+    RequestContextHeaders {
+        user_agent: headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string),
+        referer: headers
+            .get(http::header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string),
+        cookie: join_cookie_headers(headers)
+            .and_then(|v| v.to_str().ok().map(ToString::to_string)),
+        origin: headers
+            .get(http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string),
+    }
+}
+
+fn record_block_stat(state: &AppState, kind: BlockKind, host: &str, detail: &str) {
+    state.counters.blocked_total.fetch_add(1, Ordering::Relaxed);
+    let event_kind = match kind {
+        BlockKind::Ad => {
+            state.counters.ads_blocked.fetch_add(1, Ordering::Relaxed);
+            "ad_block"
+        }
+        BlockKind::Tracker => {
+            state.counters.trackers_blocked.fetch_add(1, Ordering::Relaxed);
+            "tracker_block"
+        }
+        BlockKind::Threat => {
+            state.counters.ads_blocked.fetch_add(1, Ordering::Relaxed);
+            "threat_block"
+        }
+    };
+    state.push_event(event_kind, host, detail);
+}
+
+fn blocked_subresource_or_page(req: &Request<Incoming>, full_url: &str) -> Response<ProxyBody> {
+    let lower = full_url.to_ascii_lowercase();
+    let dest = req
+        .headers()
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_pixel_or_img = dest == "image"
+        || lower.contains("/pixel")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg");
+    if is_pixel_or_img {
+        Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(http::header::CACHE_CONTROL, "no-store")
+            .body(empty_body())
+            .unwrap()
+    } else {
+        simple_response(
+            StatusCode::FORBIDDEN,
+            "text/plain; charset=utf-8",
+            "Blocked by Edgia Shield",
+        )
+    }
+}
+
+fn should_check_nrd(state: &AppState, host: &str, headers: Option<&HeaderMap>) -> bool {
+    if let Some(hdrs) = headers {
+        if is_top_level_navigation(hdrs) {
+            return true;
+        }
+    }
+    if state.quarantine.has_cached_rdap(host) {
+        return true;
+    }
+    std::env::var("EDGIER_RDAP_BASE_URL")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+        || std::env::var("EDGIER_TEST_NRD_HOSTS")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+}
+
+fn is_top_level_navigation(headers: &HeaderMap) -> bool {
+    if let Some(mode) = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) {
+        if mode.eq_ignore_ascii_case("navigate") {
+            return true;
+        }
+    }
+    if let Some(dest) = headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) {
+        if dest.eq_ignore_ascii_case("document") {
+            return true;
+        }
+    }
+    headers
+        .get(http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false)
+}
+
+fn join_cookie_headers(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut combined: Vec<u8> = Vec::new();
+    for val in headers.get_all(http::header::COOKIE) {
+        let trimmed = val.as_bytes().trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !combined.is_empty() {
+            combined.extend_from_slice(b"; ");
+        }
+        combined.extend_from_slice(trimmed);
+    }
+    if combined.is_empty() {
+        None
+    } else {
+        HeaderValue::from_bytes(&combined).ok()
+    }
+}
+
+fn normalize_http1_cookies(headers: &mut HeaderMap) {
+    if headers.get_all(http::header::COOKIE).iter().count() > 1 {
+        if let Some(joined) = join_cookie_headers(headers) {
+            headers.insert(http::header::COOKIE, joined);
+        }
+    }
+}
+
+fn strip_unsupported_encodings(headers: &mut HeaderMap) {
+    let Some(raw_str) = headers
+        .get(http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return;
+    };
+    let filtered: Vec<&str> = raw_str
+        .split(',')
+        .map(str::trim)
+        .filter(|tok| {
+            let name = tok.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            !name.is_empty() && name != "zstd" && name != "dcb" && name != "dcz"
+        })
+        .collect();
+    if filtered.is_empty() {
+        headers.remove(http::header::ACCEPT_ENCODING);
+    } else if let Ok(hv) = HeaderValue::from_str(&filtered.join(", ")) {
+        headers.insert(http::header::ACCEPT_ENCODING, hv);
+    }
+}
+
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    for name in [
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "connection",
+        "keep-alive",
+        "transfer-encoding",
+        "te",
+        "trailers",
+        "upgrade",
+    ] {
+        if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(hn);
+        }
+    }
+}
+
+fn header_contains_token_ascii(headers: &HeaderMap, name: HeaderName, token: &str) -> bool {
+    headers.get_all(name).iter().any(|val| {
+        val.to_str()
+            .ok()
+            .map(|s| s.split(',').any(|part| part.trim().eq_ignore_ascii_case(token)))
+            .unwrap_or(false)
+    })
+}
+
+/// Returns true for HTTP/1.1 WebSocket upgrade requests (`GET` + `Upgrade: websocket`).
+fn is_websocket_upgrade(method: &Method, headers: &HeaderMap) -> bool {
+    method == Method::GET
+        && header_contains_token_ascii(headers, http::header::UPGRADE, "websocket")
+        && (header_contains_token_ascii(headers, http::header::CONNECTION, "upgrade")
+            || headers.contains_key("sec-websocket-key"))
+}
+
+/// Strips proxy hop-by-hop headers while preserving `Connection`, `Upgrade`, and `Sec-WebSocket-*`.
+fn strip_ws_proxy_headers(headers: &mut HeaderMap) {
+    for name in [
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "keep-alive",
+        "transfer-encoding",
+        "te",
+        "trailers",
+    ] {
+        if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(hn);
+        }
+    }
+}
+
+/// Relays an RFC 6455 WebSocket upgrade over dedicated upstream HTTP/1.1 + bidirectional tunnel.
+async fn handle_websocket_upgrade(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    req: Request<Incoming>,
+    cfg: &EdgierConfig,
+) -> Response<ProxyBody> {
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let mut forward_pq = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    if forward_pq.is_empty() {
+        forward_pq = "/".to_string();
+    }
+
+    let mut headers = req.headers().clone();
+    strip_ws_proxy_headers(&mut headers);
+    normalize_http1_cookies(&mut headers);
+    if !headers.contains_key(http::header::HOST) {
+        let host_val = if port == default_port {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        if let Ok(hv) = HeaderValue::from_str(&host_val) {
+            headers.insert(http::header::HOST, hv);
+        }
+    }
+
+    let mut out_req_builder = Request::builder().method(Method::GET).uri(&forward_pq);
+    for (k, v) in headers.iter() {
+        out_req_builder = out_req_builder.header(k, v);
+    }
+    let Ok(out_req) = out_req_builder.body(empty_body()) else {
+        return simple_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            "Failed building upstream WebSocket request",
+        );
+    };
+
+    let tcp = match connect_upstream_tcp(host, port, cfg.socks_upstream.as_deref()).await {
+        Ok(s) => s,
+        Err(err) => {
+            return simple_response(
+                StatusCode::BAD_GATEWAY,
+                "text/plain",
+                &format!("Upstream WS connect failed for {host}:{port}: {err}"),
+            );
+        }
+    };
+
+    let stream = if scheme == "https" {
+        let tls_cfg = match build_upstream_tls_config_http1() {
+            Ok(c) => c,
+            Err(err) => {
+                return simple_response(
+                    StatusCode::BAD_GATEWAY,
+                    "text/plain",
+                    &format!("Upstream WS TLS config failed: {err}"),
+                );
+            }
+        };
+        let connector = TlsConnector::from(tls_cfg);
+        let Ok(server_name) = ServerName::try_from(host.to_string()) else {
+            return simple_response(StatusCode::BAD_GATEWAY, "text/plain", "Invalid upstream host");
+        };
+        match connector.connect(server_name, tcp).await {
+            Ok(s) => UpstreamStream::Tls(Box::new(s)),
+            Err(err) => {
+                return simple_response(
+                    StatusCode::BAD_GATEWAY,
+                    "text/plain",
+                    &format!("Upstream WS TLS handshake failed for {host}:{port}: {err}"),
+                );
+            }
+        }
+    } else {
+        UpstreamStream::Plain(tcp)
+    };
+
+    let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .handshake(TokioIo::new(stream))
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return simple_response(
+                StatusCode::BAD_GATEWAY,
+                "text/plain",
+                &format!("Upstream WS HTTP/1.1 handshake failed: {err}"),
+            );
+        }
+    };
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    let upstream_resp = match sender.send_request(out_req).await {
+        Ok(r) => r,
+        Err(err) => {
+            return simple_response(
+                StatusCode::BAD_GATEWAY,
+                "text/plain",
+                &format!("Upstream WS upgrade request failed: {err}"),
+            );
+        }
+    };
+
+    let status = upstream_resp.status();
+    let mut resp_headers = upstream_resp.headers().clone();
+
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        strip_ws_proxy_headers(&mut resp_headers);
+        let client_upgrade = hyper::upgrade::on(req);
+        let upstream_upgrade = hyper::upgrade::on(upstream_resp);
+        tokio::spawn(async move {
+            match tokio::try_join!(client_upgrade, upstream_upgrade) {
+                Ok((client_io, upstream_io)) => {
+                    let mut c = TokioIo::new(client_io);
+                    let mut u = TokioIo::new(upstream_io);
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                }
+                Err(err) => tracing::debug!("WebSocket upgrade tunnel error: {err}"),
+            }
+        });
+
+        let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+        for (k, v) in resp_headers.iter() {
+            builder = builder.header(k, v);
+        }
+        return builder.body(empty_body()).unwrap();
+    }
+
+    strip_hop_by_hop_headers(&mut resp_headers);
+    let mut builder = Response::builder().status(status);
+    for (k, v) in resp_headers.iter() {
+        builder = builder.header(k, v);
+    }
+    builder.body(upstream_resp.into_body().boxed()).unwrap()
+}
+
+fn simple_response(status: StatusCode, content_type: &str, msg: &str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, content_type)
+        .body(full_body(msg.as_bytes().to_vec()))
+        .unwrap()
+}
+
+fn extract_host_port(uri: &Uri, headers: &HeaderMap, default_port: u16) -> (String, u16) {
+    if let Some(auth) = uri.authority() {
+        return split_host_port(auth.as_str(), default_port);
+    }
+    if let Some(host_hdr) = headers.get(http::header::HOST).and_then(|v| v.to_str().ok()) {
+        return split_host_port(host_hdr, default_port);
+    }
+    (String::new(), default_port)
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return (host.to_ascii_lowercase(), port);
+        }
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.to_ascii_lowercase(), port);
+        }
+    }
+    (trimmed.to_ascii_lowercase(), default_port)
+}
+
+async fn connect_upstream_tcp(
+    host: &str,
+    port: u16,
+    socks_upstream: Option<&str>,
+) -> anyhow::Result<TcpStream> {
+    let (resolved_host, resolved_port, has_test_override) = resolve_test_host_override(host, port);
+    let is_loopback = matches!(resolved_host.as_str(), "127.0.0.1" | "localhost" | "::1");
+
+    if let Some(socks) = socks_upstream.filter(|s| !s.trim().is_empty()) {
+        if !is_loopback {
+            let socks_addr = socks
+                .trim()
+                .trim_start_matches("socks5h://")
+                .trim_start_matches("socks5://");
+            let stream = Socks5Stream::connect(socks_addr, (resolved_host.as_str(), resolved_port))
+                .await?
+                .into_inner();
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
+    }
+
+    if !has_test_override && !is_loopback {
+        let key = (resolved_host.to_ascii_lowercase(), resolved_port);
+        let cache = dns_cache();
+        let addrs = if let Some(cached) = cache.get(&key).await {
+            cached
+        } else {
+            let mut list: Vec<SocketAddr> =
+                tokio::net::lookup_host((resolved_host.as_str(), resolved_port))
+                    .await?
+                    .collect();
+            // Prefer IPv4 first to eliminate dual-stack IPv6 SYN timeout stalls on Windows.
+            list.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+            if !list.is_empty() {
+                cache.insert(key.clone(), list.clone()).await;
+            }
+            list
+        };
+        if !addrs.is_empty() {
+            match TcpStream::connect(&addrs[..]).await {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(_) => {
+                    cache.invalidate(&key).await;
+                }
+            }
+        }
+    }
+
+    let stream = TcpStream::connect((resolved_host.as_str(), resolved_port)).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+fn resolve_test_host_override(host: &str, port: u16) -> (String, u16, bool) {
+    if let Ok(raw) = std::env::var("EDGIER_TEST_HOST_MAP") {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+            let key = host.to_ascii_lowercase();
+            if let Some(target) = map.get(&key) {
+                let (h, p) = split_host_port(target, port);
+                return (h, p, true);
+            }
+        }
+    }
+    (host.to_string(), port, false)
+}
+
+fn is_streaming_app_host(host: &str) -> bool {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "mail.google.com"
+            | "calendar.google.com"
+            | "docs.google.com"
+            | "drive.google.com"
+            | "sheets.google.com"
+            | "slides.google.com"
+            | "chat.google.com"
+            | "gemini.google.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "studio.youtube.com"
+            | "x.com"
+            | "twitter.com"
+            | "chatgpt.com"
+            | "claude.ai"
+            | "www.example.com"
+            | "example.com"
+            | "github.com"
+            | "notion.so"
+            | "www.notion.so"
+            | "figma.com"
+            | "www.figma.com"
+            | "linear.app"
+            | "discord.com"
+            | "slack.com"
+            | "app.slack.com"
+    )
+}
+
+fn is_html_document_dest(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(dest) => {
+            dest.eq_ignore_ascii_case("document") || dest.eq_ignore_ascii_case("iframe")
+        }
+    }
+}
+
+fn is_microsoft_edge_ntp_url(host: &str, path: &str) -> bool {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let is_ntp_host = matches!(norm.as_str(), "ntp.msn.com" | "ntp.msn.cn");
+    is_ntp_host && path.to_ascii_lowercase().starts_with("/edge/ntp")
+}
+
+fn render_edgier_newtab_html() -> &'static str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>New Tab</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #181818;
+      color: #f3f3f3;
+      color-scheme: dark;
+      font: 14px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    main {
+      min-height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    form {
+      width: 100%;
+      max-width: 560px;
+    }
+    #q {
+      width: 100%;
+      padding: 13px 16px;
+      border-radius: 8px;
+      border: 1.5px solid #6e6e6e;
+      border-bottom: 2px solid #8a8a8a;
+      background: #2e2e2e;
+      color: #f5f5f5;
+      caret-color: #4cc2ff;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+      font: 14.5px/1.35 inherit;
+      outline: none;
+      transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+    }
+    #q::placeholder { color: #b4b4b4; opacity: 1; }
+    #q:focus {
+      background: #353535;
+      border-color: #4cc2ff;
+      border-bottom-color: #4cc2ff;
+      box-shadow: 0 0 0 2px rgba(76, 194, 255, 0.25);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <form id="f" autocomplete="off">
+      <input id="q" type="text" placeholder="Search DuckDuckGo or enter URL" autofocus spellcheck="false">
+    </form>
+  </main>
+  <script>
+    (() => {
+      const f = document.getElementById('f');
+      const q = document.getElementById('q');
+      function toTarget(raw) {
+        const s = raw.trim();
+        if (!s) return null;
+        if (/^(https?|edge|chrome|file):\/\//i.test(s)) return s;
+        if (/^localhost(:\d+)?(\/|$)/i.test(s)) return 'http://' + s;
+        if (!/\s/.test(s) && /^[^\s]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(s)) return 'https://' + s;
+        return 'https://duckduckgo.com/?q=' + encodeURIComponent(s);
+      }
+      function navigateTop(dest) {
+        try {
+          if (window.top && window.top !== window) {
+            window.top.location.href = dest;
+            return;
+          }
+        } catch (_) {
+          try {
+            window.open(dest, '_top');
+            return;
+          } catch (__) {}
+        }
+        location.href = dest;
+      }
+      f.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const dest = toTarget(q.value);
+        if (dest) navigateTop(dest);
+      });
+    })();
+  </script>
+</body>
+</html>"#
+}
+
+fn build_upstream_tls_config_with_alpn(
+    alpn_protocols: Vec<Vec<u8>>,
+) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    if let Ok(ca_path) = std::env::var("EDGIER_TEST_UPSTREAM_CA") {
+        let trimmed = ca_path.trim();
+        if !trimmed.is_empty() {
+            let pem_bytes = fs::read(trimmed)?;
+            let mut reader = std::io::Cursor::new(pem_bytes);
+            for cert in rustls_pemfile::certs(&mut reader) {
+                root_store.add(cert?)?;
+            }
+        }
+    }
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(Arc::new(cfg))
+}
+
+fn build_upstream_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    build_upstream_tls_config_with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+}
+
+fn build_upstream_tls_config_http1() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    build_upstream_tls_config_with_alpn(vec![b"http/1.1".to_vec()])
+}
+
+/// Extracts lowercase origin/page hostname from `Origin` header, falling back to `Referer`.
+fn extract_page_host(headers: &HeaderMap) -> Option<String> {
+    for hdr_name in [http::header::ORIGIN, http::header::REFERER] {
+        let Some(raw) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        if let Ok(parsed) = Url::parse(trimmed) {
+            if let Some(h) = parsed.host_str() {
+                let norm = h
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if !norm.is_empty() {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn registrable_root(host: &str) -> String {
+    let norm = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let labels: Vec<&str> = norm.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let take_n = if matches!(
+        last2.as_str(),
+        "co.uk" | "org.uk" | "gov.uk" | "ac.uk" | "com.au" | "net.au" | "co.jp" | "com.br" | "co.nz"
+    ) && labels.len() >= 3
+    {
+        3
+    } else {
+        2
+    };
+    labels[labels.len() - take_n..].join(".")
+}
+
+fn is_same_site_host(host_a: &str, host_b: &str) -> bool {
+    let a = registrable_root(host_a);
+    let b = registrable_root(host_b);
+    !a.is_empty() && a == b
+}
+
+fn effective_site_level(
+    host: &str,
+    page_host: Option<&str>,
+    profiles: &HashMap<String, SiteProtectionLevel>,
+) -> SiteProtectionLevel {
+    let h_lvl = resolve_site_level(host, profiles);
+    let p_lvl = page_host
+        .map(|p| resolve_site_level(p, profiles))
+        .unwrap_or(SiteProtectionLevel::Aggressive);
+    if p_lvl.relax_rank() > h_lvl.relax_rank() {
+        p_lvl
+    } else {
+        h_lvl
+    }
+}

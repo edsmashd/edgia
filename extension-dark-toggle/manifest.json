@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Edgia Day / Night",
+  "version": "0.1.0",
+  "description": "1-click toolbar toggle to switch sites between dark and light mode inside Edgia.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArISZDlmM5qkuoh6XXpqNqb/X/8bh8Txku3SSGh7LG6S4L4UuynkMJisyEgZHLJoWqLoZF/lPATO2vSdPdPsYOUaDcMan7cDkPfSE3viMHgpNio40Y/V0SbJWYkIrzrjihjK6jIYqvH5tPiu6R0kEZ7CFoa4Q4VuM/Nu7LJE7zVQERvm4l+DiTV/0fUPkZZgTcZkKQU2UK3Dv6+5e71cRW1ejGrGUsRwCIdxRDEdRlRaYiAyz480N+kwoaflcX9qUuiQ3IbxAXbJ4i2D6lyt85yJGx4meql4cJCGq1DmNJ8ha3MoCFttonHsOnsmepfbmgOqgU56CddCyWZJ9RW/yHwIDAQAB",
+  "incognito": "spanning",
+  "icons": {
+    "16": "icons/moon16.png",
+    "48": "icons/moon48.png"
+  },
+  "action": {
+    "default_title": "Day / Night Mode (Click to toggle site light/dark)",
+    "default_icon": {
+      "16": "icons/moon16.png",
+      "48": "icons/moon48.png"
+    }
+  },
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "externally_connectable": {
+    "ids": ["ednpmdiblmigkopkilpfnmmokcdpeiin"]
+  }
+}

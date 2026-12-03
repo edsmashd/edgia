@@ -1,0 +1,1132 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import {
+  normalizeSiteKey,
+  resolveSiteLevel,
+  siteCapabilities
+} from '../shared/site-profile.js';
+import {
+  SEARCH_ENGINES,
+  TEXTURE_PRESETS,
+  DEFAULT_NEWTAB_SETTINGS,
+  normalizeHexColor,
+  isSafeHttpUrl,
+  isSafeImageSource,
+  normalizeNewTabSettings,
+  computeHexLuminance,
+  isLightColor,
+  getSearchPlaceholder,
+  resolveSearchTarget,
+  buildBackgroundStyles
+} from '../shared/newtab-settings.js';
+import {
+  computeGoogleAuthUserRedirect,
+  computeMissingStartupPinnedUrls,
+  shouldAutoPersistPinnedSet,
+  isGoogleMeetCallUrl,
+  isTrackerCookie,
+  evaluateBackgroundInPrivateTab
+} from '../background/service-worker.js';
+
+const require = createRequire(import.meta.url);
+const {
+  compileSelector,
+  isVolatileClass,
+  isVolatileId,
+  buildHeuristicZapRule
+} = require('../content/zap-picker.js');
+const {
+  pickBestQualityHeight,
+  pickBestYouTubeQuality,
+  parseHeightHint,
+  pickBestLevelIndex,
+  findBufferedGapJumpTarget
+} = require('../content/video-quality-main.js');
+const { evaluateNavAction } = require('../content/nav-guard-main.js');
+const { buildOnlyLightCss, buildVideoPlayerControlsFixCss, hostMatchesPattern, isProtectedControlSelector } = require('../content/dark-exclude.js');
+const {
+  parseCssColor,
+  rgbToOklch,
+  oklchToRgb,
+  contrastRatio,
+  blendRgbaOverBg,
+  ensureReadableForeground,
+  isColorAlreadyDark,
+  isChromaticGradient,
+  isDarkNeutralInk,
+  transformSurfaceColor,
+  transformForegroundColor,
+  transformBorderColor,
+  transformShadowValue,
+  transformCssValue,
+  inferCustomPropRole
+} = require('../content/dark-color-engine.js');
+const { hasCmpClassOrId, isOnlyAdLabelText } = require('../content/cosmetic-and-cookies.js');
+import {
+  shouldCloseOnActionClick,
+  selectOtherUnpinnedTabs,
+  selectTabsBelowUnpinned,
+  selectAllUnpinnedTabs
+} from '../../extension-close-tab/background.js';
+const {
+  classifyGesture,
+  stripTrackingParams,
+  getSelectedText,
+  extractTargetCopyText
+} = require('../content/gestures-and-menu.js');
+const { pruneYouTubeAds } = require('../content/youtube-adblock-main.js');
+const {
+  normalizeWhitespace,
+  isConsequentialLabel,
+  sanitizeElementValue,
+  inferSemanticRole,
+  buildFormManifestFromDescriptors
+} = require('../content/agent-dom.js');
+
+const BASE_GOOGLE_CFG = {
+  enabled: true,
+  defaultEmail: 'personal@gmail.com',
+  services: {
+    'mail.google.com': 'work@company.com',
+    'drive.google.com': ''
+  },
+  customHosts: {
+    'mock-google.test.local': 'test@edgier.local',
+    '127.0.0.1:19876': ''
+  }
+};
+
+test('Google Pinner: rewrites bare Google URLs and preserves params & hash', () => {
+  const mail = computeGoogleAuthUserRedirect('https://mail.google.com/mail/#inbox', BASE_GOOGLE_CFG);
+  assert.equal(mail, 'https://mail.google.com/mail/?authuser=work%40company.com#inbox');
+
+  const drive = computeGoogleAuthUserRedirect('https://drive.google.com/drive/my-drive?usp=sharing#top', BASE_GOOGLE_CFG);
+  assert.equal(drive, 'https://drive.google.com/drive/my-drive?usp=sharing&authuser=personal%40gmail.com#top');
+
+  const yt = computeGoogleAuthUserRedirect('https://www.youtube.com/watch?v=dQw4w9WgXcQ', BASE_GOOGLE_CFG);
+  assert.equal(yt, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&authuser=personal%40gmail.com');
+
+  const custom = computeGoogleAuthUserRedirect('http://mock-google.test.local/inbox?tab=1', BASE_GOOGLE_CFG);
+  assert.equal(custom, 'http://mock-google.test.local/inbox?tab=1&authuser=test%40edgier.local');
+
+  const customPort = computeGoogleAuthUserRedirect('http://127.0.0.1:19876/app', BASE_GOOGLE_CFG);
+  assert.equal(customPort, 'http://127.0.0.1:19876/app?authuser=personal%40gmail.com');
+});
+
+test('Google Pinner: loop-guard skips authuser=, /u/N/, accounts.google.com, and auth flows', () => {
+  const skipUrls = [
+    'https://mail.google.com/mail/?authuser=work@company.com',
+    'https://mail.google.com/mail/u/0/#inbox',
+    'https://drive.google.com/drive/u/2/my-drive',
+    'https://accounts.google.com/ServiceLogin?continue=https://mail.google.com/',
+    'https://mail.google.com/AccountChooser?continue=https://mail.google.com/',
+    'https://www.google.com/o/oauth2/v2/auth?client_id=123',
+    'https://mail.google.com/ServiceLogin',
+    'https://mail.google.com/Logout',
+    'https://www.youtube.com/signin?action_handle_signin=true',
+    'https://www.youtube.com/channel_switcher',
+    'https://accounts.youtube.com/accounts/SetSID',
+    'https://consent.youtube.com/m',
+    'https://example.com/path',
+    'chrome://settings'
+  ];
+
+  for (const url of skipUrls) {
+    assert.equal(
+      computeGoogleAuthUserRedirect(url, BASE_GOOGLE_CFG),
+      null,
+      `Expected null (skip) for ${url}`
+    );
+  }
+
+  assert.equal(
+    computeGoogleAuthUserRedirect('https://mail.google.com/', { ...BASE_GOOGLE_CFG, enabled: false }),
+    null
+  );
+});
+
+test('Cookie Hybrid: drops only non-httpOnly tracker/consent cookies and preserves auth cookies', () => {
+  assert.equal(isTrackerCookie({ name: 'OptanonConsent', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: 'CookieConsent', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: 'euconsent-v2', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: '_ga', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: '_gid', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: '_fbp', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: '__utma', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: '_clck', httpOnly: false }), true);
+  assert.equal(isTrackerCookie({ name: '_clsk', httpOnly: false }), true);
+
+  // Safety checks: never remove httpOnly or auth/session cookies
+  assert.equal(isTrackerCookie({ name: '_ga', httpOnly: true }), false);
+  assert.equal(isTrackerCookie({ name: 'session_auth', httpOnly: false }), false);
+  assert.equal(isTrackerCookie({ name: 'SID', httpOnly: false }), false);
+  assert.equal(isTrackerCookie({ name: 'HSID', httpOnly: true }), false);
+  assert.equal(isTrackerCookie({ name: 'SSID', httpOnly: true }), false);
+  assert.equal(isTrackerCookie({ name: 'sessionid', httpOnly: false }), false);
+  assert.equal(isTrackerCookie({ name: 'token', httpOnly: false }), false);
+});
+
+test('Zap Picker: strips volatile CSS-in-JS hashes and builds durable selectors', () => {
+  assert.equal(isVolatileClass('css-1x9abc'), true);
+  assert.equal(isVolatileClass('sc-bdVaJa'), true);
+  assert.equal(isVolatileClass('card_9f8e7d'), true);
+  assert.equal(isVolatileClass('_a1b2c3'), true);
+  assert.equal(isVolatileClass('newsletter-modal'), false);
+
+  assert.equal(isVolatileId('css-12345'), true);
+  assert.equal(isVolatileId(':r0:'), true);
+  assert.equal(isVolatileId('promo-overlay'), false);
+
+  const s1 = compileSelector({
+    tag: 'div',
+    id: 'promo-overlay',
+    classes: ['css-1a2b3c', 'sc-xyz123']
+  });
+  assert.equal(s1, '#promo-overlay');
+
+  const s2 = compileSelector({
+    tag: 'aside',
+    id: 'css-volatile99',
+    classes: ['newsletter-modal', 'css-9k8j7h', 'sc-bdVaJa', 'banner_deadbe'],
+    attrs: { 'data-testid': 'signup-drawer' }
+  });
+  assert.equal(s2, 'aside.newsletter-modal[data-testid="signup-drawer"]');
+
+  const s3 = compileSelector({
+    tag: 'div',
+    classes: ['_abc123def'],
+    parent: {
+      tag: 'section',
+      id: 'feed-rail'
+    }
+  });
+  assert.equal(s3, '#feed-rail > div');
+
+  const rule = buildHeuristicZapRule({
+    tag: 'div',
+    classes: ['sponsored-card', 'css-887766']
+  }, 'News.Example.com');
+  assert.deepEqual(rule, {
+    domain: 'news.example.com',
+    selector: 'div.sponsored-card',
+    rule_type: 'css',
+    source: 'heuristic',
+    enabled: true
+  });
+});
+
+test('Video Quality: defaults to 1080p, falls back cleanly, and honors 0=Auto', () => {
+  assert.equal(pickBestQualityHeight([2160, 1440, 1080, 720, 480], 1080), 1080);
+  assert.equal(pickBestQualityHeight([720, 480, 360], 1080), 720);
+  assert.equal(pickBestQualityHeight([2160, 1440], 1080), 1440);
+  assert.equal(pickBestQualityHeight([2160, 1080, 720], 0), null);
+
+  assert.equal(
+    pickBestYouTubeQuality(['hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'auto'], 1080),
+    'hd1080'
+  );
+  assert.equal(
+    pickBestYouTubeQuality(['hd720', 'large', 'medium', 'auto'], 1080),
+    'hd720'
+  );
+  assert.equal(pickBestYouTubeQuality(['hd1080', 'hd720'], 0), null);
+
+  assert.equal(parseHeightHint('https://cdn.example.com/clip-1080p.mp4'), 1080);
+  assert.equal(parseHeightHint('720p HD'), 720);
+
+  // Generic hls.js / video.js / JWPlayer level index selection (1080p + bandwidth tie-break + hints)
+  assert.equal(
+    pickBestLevelIndex(
+      [
+        { height: 480, bitrate: 800000 },
+        { height: 1080, bitrate: 4000000 },
+        { height: 1080, bitrate: 6500000 },
+        { height: 2160, bitrate: 14000000 }
+      ],
+      1080
+    ),
+    2
+  );
+  assert.equal(
+    pickBestLevelIndex(
+      [
+        { label: 'Auto' },
+        { label: '720p HD', url: ['https://cdn.example/720p.m3u8'] },
+        { name: '1080p', bandwidth: 5000000 }
+      ],
+      1080
+    ),
+    2
+  );
+  assert.equal(
+    pickBestLevelIndex([{ url: 'https://cdn.example/360p/v.m3u8' }, { url: 'https://cdn.example/720p/v.m3u8' }], 1080),
+    1
+  );
+  assert.equal(pickBestLevelIndex([], 1080), -1);
+
+  // Micro-gap stall recovery helper
+  assert.equal(findBufferedGapJumpTarget(10.0, [[0, 10.01], [10.4, 35.0]]), 10.42);
+  assert.equal(findBufferedGapJumpTarget(10.0, [[0, 10.0], [10.02, 25.0]]), 10.04);
+  assert.equal(findBufferedGapJumpTarget(10.0, [[0, 25.0]]), null);
+  assert.equal(findBufferedGapJumpTarget(10.0, [[15.0, 40.0]]), null);
+  assert.equal(findBufferedGapJumpTarget(10.0, [[10.5, 10.7]]), null);
+});
+
+test('Meet QoS: detects active Google Meet call URLs and skips idle landing page', () => {
+  assert.equal(isGoogleMeetCallUrl('https://meet.google.com/abc-defg-hij'), true);
+  assert.equal(isGoogleMeetCallUrl('https://meet.google.com/abc-defg-hij?authuser=1'), true);
+  assert.equal(isGoogleMeetCallUrl('https://meet.google.com/lookup/daily-standup'), true);
+  assert.equal(isGoogleMeetCallUrl('https://meet.google.com/_meet/whoops'), true);
+
+  assert.equal(isGoogleMeetCallUrl('https://meet.google.com/'), false);
+  assert.equal(isGoogleMeetCallUrl('https://meet.google.com/landing'), false);
+  assert.equal(isGoogleMeetCallUrl('https://calendar.google.com/calendar/u/0/r'), false);
+  assert.equal(isGoogleMeetCallUrl('chrome://extensions'), false);
+});
+
+test('Navigation Guard: allows trusted apps, prompts InPrivate user clicks, and enforces allowlist/denylist', () => {
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://external.example.org/out',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: [],
+      denylist: []
+    }),
+    'prompt'
+  );
+
+  // Unsolicited background popup in InPrivate still blocks
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://adnetwork.evil/popup',
+      isNewTab: true,
+      isTrusted: false,
+      allowlist: [],
+      denylist: []
+    }),
+    'block'
+  );
+
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://redirect.evil/offer',
+      isNewTab: false,
+      isTrusted: false,
+      allowlist: [],
+      denylist: []
+    }),
+    'block'
+  );
+
+  // Unsolicited popup on untrusted site prompts in Normal mode
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://adnetwork.evil/popup',
+      isNewTab: true,
+      isTrusted: false,
+      allowlist: [],
+      denylist: []
+    }),
+    'prompt'
+  );
+
+  // Intentional user click on _blank link allowed in Normal mode
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://external.example.org/out',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: [],
+      denylist: []
+    }),
+    'allow'
+  );
+
+  // Google Calendar -> Join with Google Meet allowed in both Normal and InPrivate
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://calendar.google.com/calendar/u/0/r/week',
+      targetUrl: 'https://meet.google.com/abc-defg-hij',
+      isNewTab: true,
+      isTrusted: false,
+      allowlist: [],
+      denylist: []
+    }),
+    'allow'
+  );
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://calendar.google.com/calendar/u/0/r/week',
+      targetUrl: 'https://meet.google.com/abc-defg-hij',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: [],
+      denylist: []
+    }),
+    'allow'
+  );
+
+  // Explicit Deny Always overrides even built-in trusted domains
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://calendar.google.com/calendar/u/0/r/week',
+      targetUrl: 'https://meet.google.com/abc-defg-hij',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: [],
+      denylist: ['calendar.google.com']
+    }),
+    'block'
+  );
+
+  // Trusted workspace apps (Google Calendar, Meet, Zoom, etc.) allowed freely
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://calendar.google.com/calendar/u/0/r/week',
+      targetUrl: 'https://external.example.org/meeting-link',
+      isNewTab: true,
+      isTrusted: false,
+      allowlist: []
+    }),
+    'allow'
+  );
+
+  // Trusted link redirectors / shorteners (t.co, youtu.be, etc.) allowed in Normal & InPrivate
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://x.com/user/status/1',
+      targetUrl: 'https://t.co/xyz',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: []
+    }),
+    'allow'
+  );
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://t.co/xyz',
+      targetUrl: 'https://external.example.org/article',
+      isNewTab: false,
+      isTrusted: false,
+      allowlist: []
+    }),
+    'allow'
+  );
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://news.example.com/post',
+      targetUrl: 'https://youtu.be/dQw4w9WgXcQ',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: []
+    }),
+    'allow'
+  );
+
+  // Same-origin links and popups always allowed cleanly
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://news.example.com/page-2',
+      isNewTab: true,
+      isTrusted: false,
+      allowlist: []
+    }),
+    'allow'
+  );
+
+  // Normal trusted same-tab link click allowed cleanly (e.g., search results)
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://duckduckgo.com/?q=test',
+      targetUrl: 'https://wikipedia.org/wiki/Test',
+      isNewTab: false,
+      isTrusted: true,
+      allowlist: []
+    }),
+    'allow'
+  );
+
+  // Allowlisted current host or disabled guard bypasses
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://external.example.org/out',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: ['news.example.com']
+    }),
+    'allow'
+  );
+  assert.equal(
+    evaluateNavAction({
+      enabled: false,
+      isPrivate: true,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://adnetwork.evil/popup',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: []
+    }),
+    'allow'
+  );
+
+  // Trusted Google/YouTube SSO bounces are allowed even on programmatic redirects
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://www.youtube.com/',
+      targetUrl: 'https://accounts.google.com/ServiceLogin?service=youtube',
+      isNewTab: true,
+      isTrusted: false,
+      allowlist: []
+    }),
+    'allow'
+  );
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://accounts.youtube.com/accounts/SetSID',
+      targetUrl: 'https://www.youtube.com/',
+      isNewTab: true,
+      isTrusted: false,
+      allowlist: []
+    }),
+    'allow'
+  );
+
+  // Blank / about:blank / javascript: popups in InPrivate on untrusted sites are blocked
+  for (const blankTarget of ['', 'about:blank', 'javascript:void(0)']) {
+    assert.equal(
+      evaluateNavAction({
+        enabled: true,
+        isPrivate: true,
+        currentUrl: 'https://untrusted-stream.example/watch',
+        targetUrl: blankTarget,
+        isNewTab: true,
+        isTrusted: true,
+        allowlist: [],
+        denylist: []
+      }),
+      'block'
+    );
+  }
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://untrusted-stream.example/watch',
+      targetUrl: 'about:blank',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: ['untrusted-stream.example'],
+      denylist: []
+    }),
+    'allow'
+  );
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://calendar.google.com/calendar/u/0/r/week',
+      targetUrl: 'about:blank',
+      isNewTab: true,
+      isTrusted: true,
+      allowlist: [],
+      denylist: []
+    }),
+    'allow'
+  );
+});
+
+test('Background InPrivate Tab Guard: enforces hard-stop except internal/same-origin/trusted/allowlisted/permitted tabs', () => {
+  for (const internalUrl of ['edge://newtab/', 'chrome://settings', 'chrome-extension://abc/options.html', 'about:newtab']) {
+    assert.equal(
+      evaluateBackgroundInPrivateTab({
+        enabled: true,
+        isPrivate: true,
+        sourceUrl: 'https://untrusted.example/page',
+        targetUrl: internalUrl,
+        allowlist: [],
+        denylist: [],
+        hasPermit: false
+      }),
+      'allow'
+    );
+  }
+
+  assert.equal(
+    evaluateBackgroundInPrivateTab({
+      enabled: true,
+      isPrivate: true,
+      sourceUrl: 'https://untrusted.example/page',
+      targetUrl: 'https://untrusted.example/article2',
+      allowlist: [],
+      denylist: [],
+      hasPermit: false
+    }),
+    'allow'
+  );
+
+  assert.equal(
+    evaluateBackgroundInPrivateTab({
+      enabled: true,
+      isPrivate: true,
+      sourceUrl: 'https://calendar.google.com/calendar/u/0/r',
+      targetUrl: 'https://meet.google.com/abc-defg-hij',
+      allowlist: [],
+      denylist: [],
+      hasPermit: false
+    }),
+    'allow'
+  );
+
+  assert.equal(
+    evaluateBackgroundInPrivateTab({
+      enabled: true,
+      isPrivate: true,
+      sourceUrl: 'https://untrusted.example/page',
+      targetUrl: 'https://partner.example/login',
+      allowlist: ['untrusted.example'],
+      denylist: [],
+      hasPermit: false
+    }),
+    'allow'
+  );
+
+  assert.equal(
+    evaluateBackgroundInPrivateTab({
+      enabled: true,
+      isPrivate: true,
+      sourceUrl: 'https://untrusted.example/page',
+      targetUrl: 'https://external.example/doc',
+      allowlist: [],
+      denylist: [],
+      hasPermit: true
+    }),
+    'allow'
+  );
+
+  assert.equal(
+    evaluateBackgroundInPrivateTab({
+      enabled: true,
+      isPrivate: true,
+      sourceUrl: 'https://untrusted.example/page',
+      targetUrl: 'https://external.example/doc',
+      allowlist: [],
+      denylist: ['untrusted.example'],
+      hasPermit: true
+    }),
+    'block_silent'
+  );
+
+  assert.equal(
+    evaluateBackgroundInPrivateTab({
+      enabled: true,
+      isPrivate: true,
+      sourceUrl: 'https://untrusted.example/page',
+      targetUrl: 'https://adnetwork.evil/landing',
+      allowlist: [],
+      denylist: [],
+      hasPermit: false
+    }),
+    'block_and_prompt'
+  );
+
+  assert.equal(
+    evaluateBackgroundInPrivateTab({
+      enabled: true,
+      isPrivate: true,
+      sourceUrl: 'https://untrusted.example/page',
+      targetUrl: 'about:blank',
+      allowlist: [],
+      denylist: [],
+      hasPermit: false
+    }),
+    'block_blank_watch'
+  );
+});
+
+test('Startup Pinned: preloads missing tabs and deduplicates navigated app shells', () => {
+  const startup = [
+    'https://calendar.google.com/calendar/u/0/r/week',
+    'https://mail.google.com/mail/u/0/#inbox',
+    'https://chatgpt.com/',
+    'https://www.example.org/workspace'
+  ];
+  const existing = [
+    { url: 'https://mail.google.com/mail/u/0/#sent' },
+    { url: 'https://chatgpt.com/c/abc-123' },
+    { url: 'https://example.org/workspace' }
+  ];
+  const missing = computeMissingStartupPinnedUrls(existing, startup);
+  assert.deepEqual(missing, ['https://calendar.google.com/calendar/u/0/r/week']);
+  assert.equal(shouldAutoPersistPinnedSet(existing, startup), true);
+  assert.equal(shouldAutoPersistPinnedSet([], startup), false);
+  assert.equal(shouldAutoPersistPinnedSet(existing, []), false);
+});
+
+test('Dark Override: emits native color-scheme only light without CSS invert or hue-rotate', () => {
+  const css = buildOnlyLightCss();
+  assert.match(css, /color-scheme:\s*only light\s*!important/i);
+  assert.doesNotMatch(css, /invert\s*\(|hue-rotate\s*\(/i);
+
+  const playerCss = buildVideoPlayerControlsFixCss();
+  assert.match(playerCss, /\.ytp-volume-slider-handle/);
+  assert.match(playerCss, /\.ytp-load-progress/);
+  assert.match(playerCss, /\.ytp-progress-list/);
+  assert.match(playerCss, /#808080/i);
+  assert.match(playerCss, /brightness\(2\.5\)/);
+  assert.doesNotMatch(playerCss, /invert\s*\(/i);
+  assert.doesNotMatch(playerCss, /(^|[\s{]):root|body\s*\{/i);
+
+  assert.equal(hostMatchesPattern('www.example.com', 'www.example.com'), true);
+  assert.equal(hostMatchesPattern('sub.example.com', 'example.com'), true);
+  assert.equal(hostMatchesPattern('example.com', 'www.example.com'), false);
+  assert.equal(hostMatchesPattern('sub.example.com', '*.example.com'), true);
+});
+
+test('Cookie Hybrid: ignores Tailwind arbitrary CSS-var classes like x.com cookie-banner clearance', () => {
+  assert.equal(
+    hasCmpClassOrId(
+      '',
+      'mx-auto flex min-h-(--x-page-height) w-full pb-[max(0px,calc(var(--x-cookie-banner-clearance)-var(--safe-area-bottom)))]'
+    ),
+    false
+  );
+  assert.equal(hasCmpClassOrId('stubborn-cookie-modal', 'cmp-box cookie-consent-overlay'), true);
+  assert.equal(hasCmpClassOrId('', 'cookie-banner'), true);
+});
+
+test('Close Tab Toolbar: protects pinned tabs and selects cleanup targets accurately', () => {
+  const tabs = [
+    { id: 1, index: 0, pinned: true },
+    { id: 2, index: 1, pinned: true },
+    { id: 3, index: 2, pinned: false },
+    { id: 4, index: 3, pinned: false },
+    { id: 5, index: 4, pinned: false }
+  ];
+  assert.equal(shouldCloseOnActionClick(tabs[0]), false);
+  assert.equal(shouldCloseOnActionClick(tabs[2]), true);
+  assert.equal(shouldCloseOnActionClick(null), false);
+
+  assert.deepEqual(selectOtherUnpinnedTabs(tabs, 4), [3, 5]);
+  assert.deepEqual(selectTabsBelowUnpinned(tabs, tabs[2]), [4, 5]);
+  assert.deepEqual(selectTabsBelowUnpinned(tabs, tabs[0]), [3, 4, 5]);
+  assert.deepEqual(selectAllUnpinnedTabs(tabs), [3, 4, 5]);
+});
+
+test('Mouse Gestures: classifies Down-Right, Up-Left, Left, Right and ignores jitter', () => {
+  // Diagonal Down-Right -> close_tab
+  assert.equal(classifyGesture([{ x: 100, y: 100 }, { x: 145, y: 145 }]), 'close_tab');
+  // L-shaped Down then Right -> close_tab
+  assert.equal(classifyGesture([{ x: 100, y: 100 }, { x: 102, y: 160 }, { x: 170, y: 162 }]), 'close_tab');
+  // Diagonal Up-Left -> reopen_tab
+  assert.equal(classifyGesture([{ x: 200, y: 200 }, { x: 155, y: 155 }]), 'reopen_tab');
+  // L-shaped Up then Left -> reopen_tab
+  assert.equal(classifyGesture([{ x: 200, y: 200 }, { x: 198, y: 140 }, { x: 130, y: 138 }]), 'reopen_tab');
+  // Horizontal Left -> back
+  assert.equal(classifyGesture([{ x: 300, y: 200 }, { x: 240, y: 204 }]), 'back');
+  // Horizontal Right -> forward
+  assert.equal(classifyGesture([{ x: 200, y: 200 }, { x: 265, y: 203 }]), 'forward');
+  // Tiny jitter -> null
+  assert.equal(classifyGesture([{ x: 100, y: 100 }, { x: 108, y: 105 }]), null);
+});
+
+test('Minimal Context Menu: strips tracking params and keeps meaningful params & hash', () => {
+  const dirty = 'https://example.com/article?id=42&utm_source=x&utm_medium=social&fbclid=abc123&gclid=xyz&si=999#section';
+  assert.equal(stripTrackingParams(dirty), 'https://example.com/article?id=42#section');
+  assert.equal(stripTrackingParams('https://example.com/clean?q=edgier'), 'https://example.com/clean?q=edgier');
+});
+
+test('YouTube Adblock: prunes player ad payloads and ad panels while keeping video and comments intact', () => {
+  const payload = {
+    responseContext: { visitorData: 'abc' },
+    playabilityStatus: { status: 'OK' },
+    streamingData: { formats: [{ itag: 22, url: 'https://rr1.googlevideo.com/v' }] },
+    videoDetails: { videoId: '5C_HPTJg5ek', title: 'Rust in 100 Seconds' },
+    adPlacements: [{ adPlacementRenderer: { config: {} } }],
+    playerAds: [{ playerLegacyDesktopWatchAdsRenderer: {} }],
+    adSlots: [{ adSlotRenderer: {} }],
+    adBreakParams: 'foo',
+    playerResponse: {
+      streamingData: { expiresInSeconds: '21540' },
+      adPlacements: [{ x: 1 }],
+      playerAds: [{ y: 2 }],
+      adSlots: [{ z: 3 }]
+    },
+    auxiliaryUi: {
+      messageRenderers: {
+        bkaEnforcementMessageViewModel: { title: 'Ad blockers violate' },
+        otherRenderer: { keep: true }
+      }
+    },
+    engagementPanels: [
+      { engagementPanelSectionListRenderer: { targetId: 'engagement-panel-comments-section' } },
+      { engagementPanelSectionListRenderer: { targetId: 'engagement-panel-ads' } },
+      { engagementPanelSectionListRenderer: { targetId: 'engagement-panel-searchable-transcript' } }
+    ]
+  };
+
+  const pruned = pruneYouTubeAds(payload);
+  assert.equal('adPlacements' in pruned, false);
+  assert.equal('playerAds' in pruned, false);
+  assert.equal('adSlots' in pruned, false);
+  assert.equal('adBreakParams' in pruned, false);
+  assert.equal('adPlacements' in pruned.playerResponse, false);
+  assert.equal('playerAds' in pruned.playerResponse, false);
+  assert.equal('adSlots' in pruned.playerResponse, false);
+  assert.equal('bkaEnforcementMessageViewModel' in pruned.auxiliaryUi.messageRenderers, false);
+
+  assert.equal(pruned.playabilityStatus.status, 'OK');
+  assert.equal(pruned.videoDetails.title, 'Rust in 100 Seconds');
+  assert.equal(pruned.streamingData.formats.length, 1);
+  assert.equal(pruned.playerResponse.streamingData.expiresInSeconds, '21540');
+  assert.equal(pruned.auxiliaryUi.messageRenderers.otherRenderer.keep, true);
+  assert.deepEqual(
+    pruned.engagementPanels.map((p) => p.engagementPanelSectionListRenderer.targetId),
+    ['engagement-panel-comments-section', 'engagement-panel-searchable-transcript']
+  );
+});
+
+test('Site Profiles: normalizes keys, resolves parent subdomains, and maps 4-tier capabilities', () => {
+  assert.equal(normalizeSiteKey('www.Example.com.'), 'example.com');
+  assert.equal(normalizeSiteKey('*.meet.google.com'), 'meet.google.com');
+  assert.equal(normalizeSiteKey('www.com'), 'www.com');
+
+  const profiles = {
+    'example.com': 'lighter',
+    'google.com': 'normal',
+    'meet.google.com': 'native',
+    'legacy.example.org': 'native'
+  };
+  assert.equal(resolveSiteLevel('www.example.com', profiles), 'lighter');
+  assert.equal(resolveSiteLevel('api2.example.com', profiles), 'lighter');
+  assert.equal(resolveSiteLevel('meet.google.com', profiles), 'native');
+  assert.equal(resolveSiteLevel('docs.google.com', profiles), 'normal');
+  assert.equal(resolveSiteLevel('app.legacy.example.org', profiles), 'native');
+  assert.equal(resolveSiteLevel('unlisted.site', profiles), 'aggressive');
+
+  const agg = siteCapabilities('aggressive');
+  assert.equal(agg.networkBlocking, 'all');
+  assert.equal(agg.htmlScrub, true);
+  assert.equal(agg.cookieHybrid, true);
+  assert.equal(agg.popupGuard, true);
+
+  const lighter = siteCapabilities('lighter');
+  assert.equal(lighter.networkBlocking, 'third_party_all');
+  assert.equal(lighter.htmlScrub, false);
+  assert.equal(lighter.cookieHybrid, false);
+  assert.equal(lighter.popupGuard, true);
+
+  const normal = siteCapabilities('normal');
+  assert.equal(normal.networkBlocking, 'third_party_ads');
+  assert.equal(normal.cosmeticZap, true);
+  assert.equal(normal.popupGuard, false);
+
+  const nat = siteCapabilities('native');
+  assert.equal(nat.networkBlocking, 'none');
+  assert.equal(nat.cosmeticZap, false);
+  assert.equal(nat.ytAdblock, false);
+  assert.equal(nat.forceLight, true);
+  assert.equal(nat.forceQualityAuto, true);
+  assert.equal(nat.customContextMenu, false);
+});
+
+test('Minimal Context Menu Copy Helpers: extracts selected input text, window selection, and concise target text', () => {
+  const inputTarget = { tagName: 'INPUT', type: 'text', value: 'hello world', selectionStart: 0, selectionEnd: 5 };
+  assert.equal(getSelectedText(inputTarget, { getSelection: () => ({ toString: () => '' }) }), 'hello');
+
+  const divTarget = { nodeType: 1, tagName: 'P', children: [], innerText: '  Important paragraph  ' };
+  assert.equal(getSelectedText(divTarget, { getSelection: () => ({ toString: () => 'Selected phrase' }) }), 'Selected phrase');
+  assert.equal(extractTargetCopyText(divTarget), 'Important paragraph');
+
+  const giantBody = { nodeType: 1, tagName: 'BODY', children: [1, 2, 3, 4], innerText: 'Whole page' };
+  assert.equal(extractTargetCopyText(giantBody), '');
+  const hugeWrapper = { nodeType: 1, tagName: 'DIV', children: [1, 2, 3, 4], innerText: 'Many children wrapper' };
+  assert.equal(extractTargetCopyText(hugeWrapper), '');
+});
+
+
+function circularHueDeltaDeg(h1, h2) {
+  const diff = Math.abs(h1 - h2) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
+test('Perceptual OKLCH Dark Engine: color parsing and round-trip fidelity', () => {
+  assert.deepEqual(parseCssColor('#fff'), { r: 255, g: 255, b: 255, a: 1 });
+  assert.deepEqual(parseCssColor('rgba(37, 99, 235, 0.5)'), { r: 37, g: 99, b: 235, a: 0.5 });
+  assert.deepEqual(parseCssColor('rgb(255 0 0 / 50%)'), { r: 255, g: 0, b: 0, a: 0.5 });
+  assert.equal(parseCssColor('rebeccapurple').r, 102);
+  assert.equal(parseCssColor('var(--brand-bg)'), null);
+
+  const blue = rgbToOklch(37, 99, 235);
+  const back = oklchToRgb(blue.L, blue.C, blue.h);
+  assert.ok(Math.abs(back.r - 37) <= 2 && Math.abs(back.g - 99) <= 2 && Math.abs(back.b - 235) <= 2);
+});
+
+test('Perceptual OKLCH Dark Engine: preserves vivid brand accents, elevates surfaces, and guards text contrast', () => {
+  const accents = ['#2563eb', '#10b981', '#dc2626', '#f59e0b', '#7c3aed'];
+  for (const hex of accents) {
+    const orig = parseCssColor(hex);
+    const origOklch = rgbToOklch(orig.r, orig.g, orig.b);
+    const outStr = transformSurfaceColor(hex);
+    const out = parseCssColor(outStr);
+    const outOklch = rgbToOklch(out.r, out.g, out.b);
+    const dHue = circularHueDeltaDeg(origOklch.h, outOklch.h);
+    assert.ok(dHue < 12, `${hex} hue drifted by ${dHue.toFixed(1)}deg -> ${outStr}`);
+    assert.ok(outOklch.C >= 0.08, `${hex} lost saturation -> ${outStr} (C=${outOklch.C.toFixed(3)})`);
+  }
+
+  // Surface elevation hierarchy: white canvas < shaded card < panel
+  const baseCanvas = parseCssColor(transformSurfaceColor('#ffffff'));
+  const cardSurface = parseCssColor(transformSurfaceColor('#f1f5f9'));
+  const panelSurface = parseCssColor(transformSurfaceColor('#e2e8f0'));
+  const lBase = rgbToOklch(baseCanvas.r, baseCanvas.g, baseCanvas.b).L;
+  const lCard = rgbToOklch(cardSurface.r, cardSurface.g, cardSurface.b).L;
+  const lPanel = rgbToOklch(panelSurface.r, panelSurface.g, panelSurface.b).L;
+  assert.ok(lBase >= 0.18 && lBase <= 0.23, `Unexpected base L=${lBase}`);
+  assert.ok(lCard > lBase && lPanel > lCard, `Surface elevation failed: ${lBase} -> ${lCard} -> ${lPanel}`);
+
+  // Readable off-white & muted ink on dark surfaces (>= 4.5:1 WCAG AA)
+  const primaryText = parseCssColor(transformForegroundColor('#111827'));
+  const mutedText = parseCssColor(transformForegroundColor('#6b7280'));
+  assert.ok(contrastRatio(primaryText, baseCanvas) >= 10, 'Primary text contrast too low');
+  assert.ok(contrastRatio(mutedText, cardSurface) >= 4.5, 'Muted text contrast on elevated card below 4.5:1');
+
+  // Visible subtle borders (not invisible black or glaring white)
+  const hairline = parseCssColor(transformBorderColor('#e5e7eb'));
+  const lBorder = rgbToOklch(hairline.r, hairline.g, hairline.b).L;
+  assert.ok(lBorder >= 0.34 && lBorder <= 0.48, `Border lightness out of range: ${lBorder}`);
+});
+
+test('Perceptual OKLCH Dark Engine: gradients, urls, vars, shadows, custom props, and native-dark detection', () => {
+  // Protects url(...) while rewriting colors and preserves gradient transitions
+  const bgUrl = transformCssValue('#ffffff url("https://cdn.example.com/white-box.png") no-repeat', 'surface');
+  assert.match(bgUrl, /url\("https:\/\/cdn\.example\.com\/white-box\.png"\)/);
+  assert.doesNotMatch(bgUrl, /^#ffffff/i);
+
+  const grad = transformCssValue('linear-gradient(180deg, #ffffff, #f3f4f6)', 'surface');
+  assert.match(grad, /^linear-gradient\(/i);
+  assert.doesNotMatch(grad, /#ffffff/i);
+
+  const varPreserved = transformCssValue('var(--surface-bg, #ffffff)', 'surface');
+  assert.match(varPreserved, /^var\(--surface-bg,/);
+  assert.doesNotMatch(varPreserved, /#ffffff/);
+
+  const shadow = transformShadowValue('0 4px 12px rgba(0, 0, 0, 0.08)');
+  assert.match(shadow, /rgba\(4, 6, 11,/);
+
+  assert.equal(inferCustomPropRole('--card-bg-color'), 'surface');
+  assert.equal(inferCustomPropRole('--border-subtle'), 'border');
+  assert.equal(inferCustomPropRole('--text-muted'), 'foreground');
+  assert.equal(inferCustomPropRole('--elevation-shadow'), 'shadow');
+
+  assert.equal(isColorAlreadyDark(parseCssColor('#0f172a')), true);
+  assert.equal(isColorAlreadyDark(parseCssColor('#ffffff')), false);
+});
+
+
+test('NewTab Settings: search engine resolution, placeholders, custom URLs, and direct URL passthrough', () => {
+  assert.equal(getSearchPlaceholder(DEFAULT_NEWTAB_SETTINGS), 'Search DuckDuckGo or enter URL');
+  assert.equal(getSearchPlaceholder({ searchEngine: 'google' }), 'Search Google or enter URL');
+  assert.equal(getSearchPlaceholder({ searchEngine: 'perplexity' }), 'Ask Perplexity or enter URL');
+  assert.equal(
+    getSearchPlaceholder({ searchEngine: 'custom', customSearchUrl: 'https://www.mojeek.com/search?q=%s' }),
+    'Search mojeek.com or enter URL'
+  );
+
+  for (const eng of SEARCH_ENGINES.filter((e) => e.id !== 'custom')) {
+    const dest = resolveSearchTarget('oklch dark mode', { searchEngine: eng.id });
+    assert.equal(dest, eng.template.replace('%s', 'oklch%20dark%20mode'));
+  }
+
+  assert.equal(
+    resolveSearchTarget('hello world', { searchEngine: 'custom', customSearchUrl: 'https://kagi.com/search?q=%s' }),
+    'https://kagi.com/search?q=hello%20world'
+  );
+  assert.equal(
+    resolveSearchTarget('hello', { searchEngine: 'custom', customSearchUrl: 'https://kagi.com/search?q=' }),
+    'https://kagi.com/search?q=hello'
+  );
+  assert.equal(
+    resolveSearchTarget('hello', { searchEngine: 'custom', customSearchUrl: 'javascript:alert(1)' }),
+    'https://duckduckgo.com/?q=hello'
+  );
+
+  // Direct URLs bypass search engines
+  assert.equal(resolveSearchTarget('https://example.com/feed', { searchEngine: 'google' }), 'https://example.com/feed');
+  assert.equal(resolveSearchTarget('localhost:3000/test', { searchEngine: 'google' }), 'http://localhost:3000/test');
+  assert.equal(resolveSearchTarget('github.com/openai', { searchEngine: 'google' }), 'https://github.com/openai');
+  assert.equal(resolveSearchTarget('   ', { searchEngine: 'google' }), null);
+});
+
+test('NewTab Settings: normalization, safe URLs, textures, uploaded image, and adaptive tone', () => {
+  assert.equal(normalizeHexColor('#abc'), '#aabbcc');
+  assert.equal(normalizeHexColor('invalid', '#181818'), '#181818');
+  assert.equal(isSafeHttpUrl('https://example.com/?q=%s'), true);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeImageSource('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(isSafeImageSource('data:text/html;base64,PGI+'), false);
+
+  const norm = normalizeNewTabSettings({
+    searchEngine: 'unknown',
+    customSearchUrl: 'javascript:evil()',
+    bgType: 'texture',
+    bgColor: '#FFF',
+    bgTexture: 'mesh',
+    bgOverlayOpacity: 5,
+    bgBlur: 99
+  });
+  assert.equal(norm.searchEngine, 'duckduckgo');
+  assert.equal(norm.customSearchUrl, '');
+  assert.equal(norm.bgColor, '#ffffff');
+  assert.equal(norm.bgOverlayOpacity, 0.75);
+  assert.equal(norm.bgBlur, 20);
+
+  assert.equal(isLightColor('#f4f4f5'), true);
+  assert.equal(isLightColor('#181818'), false);
+  assert.ok(computeHexLuminance('#ffffff') > 0.99);
+
+  // Light solid colour switches tone to light
+  const lightSolid = buildBackgroundStyles({ bgType: 'color', bgColor: '#f4f4f5' });
+  assert.equal(lightSolid.tone, 'light');
+  assert.equal(lightSolid.backgroundImage, 'none');
+
+  // All 7 texture presets produce valid non-empty layers
+  for (const tex of TEXTURE_PRESETS) {
+    const styled = buildBackgroundStyles({ bgType: 'texture', bgColor: '#0f172a', bgTexture: tex.id });
+    assert.equal(styled.tone, 'dark');
+    assert.notEqual(styled.backgroundImage, 'none');
+  }
+
+  // Image mode honors cover/contain/tile, overlay opacity, blur, and uploaded data URI
+  const imgTile = buildBackgroundStyles(
+    { bgType: 'image', bgImageFit: 'tile', bgOverlayOpacity: 0.4, bgBlur: 6 },
+    'data:image/png;base64,AAAA'
+  );
+  assert.equal(imgTile.hasImage, true);
+  assert.equal(imgTile.backgroundRepeat, 'repeat');
+  assert.equal(imgTile.backgroundSize, 'auto');
+  assert.equal(imgTile.overlayOpacity, 0.4);
+  assert.equal(imgTile.blurPx, 6);
+  assert.equal(imgTile.tone, 'dark');
+});
+
+
+test('Agent DOM Core: classifies consequential actions, redacts secrets, and builds form manifests', () => {
+  assert.equal(normalizeWhitespace('  Deploy   Production \n  Build '), 'Deploy Production Build');
+
+  assert.equal(isConsequentialLabel('Delete Account'), true);
+  assert.equal(isConsequentialLabel('Proceed to Checkout'), true);
+  assert.equal(isConsequentialLabel('Save Draft'), false);
+
+  assert.equal(sanitizeElementValue('password', 'password', 'super-secret'), '[REDACTED]');
+  assert.equal(sanitizeElementValue('textbox', 'text', 'user@example.com'), 'user@example.com');
+  assert.equal(sanitizeElementValue('textbox', 'text', 'val', 'credit-card-cvv'), '[REDACTED]');
+
+  assert.equal(inferSemanticRole({ tagName: 'a', href: 'https://example.com' }), 'link');
+  assert.equal(inferSemanticRole({ tagName: 'input', type: 'search' }), 'searchbox');
+  assert.equal(inferSemanticRole({ tagName: 'input', type: 'password' }), 'password');
+  assert.equal(inferSemanticRole({ tagName: 'select' }), 'combobox');
+  assert.equal(inferSemanticRole({ tagName: 'div', role: 'button' }), 'button');
+
+  const manifest = buildFormManifestFromDescriptors([
+    {
+      id: 'login',
+      action: '/session',
+      method: 'post',
+      fields: [{ ref: 'e1', name: 'email', role: 'textbox', required: true }],
+      submitRef: 'e3'
+    }
+  ]);
+  assert.equal(manifest.length, 1);
+  assert.equal(manifest[0].method, 'POST');
+  assert.equal(manifest[0].submitRef, 'e3');
+});
+
+
+test('Ad Collapse & Dark Mode Polish: ad labels, protected knobs, chromatic gradients, and SVG ink', () => {
+  assert.equal(isOnlyAdLabelText(''), true);
+  assert.equal(isOnlyAdLabelText('Advertisement'), true);
+  assert.equal(isOnlyAdLabelText('  Sponsored '), true);
+  assert.equal(isOnlyAdLabelText('Real article paragraph content explaining browser architecture.'), false);
+
+  assert.equal(isProtectedControlSelector('.ytp-volume-slider-handle'), true);
+  assert.equal(isProtectedControlSelector('input[type="range"]::-webkit-slider-thumb'), true);
+  assert.equal(isProtectedControlSelector('.toggle-thumb'), true);
+  assert.equal(isProtectedControlSelector('.article-card'), false);
+
+  const brandGrad = 'linear-gradient(135deg, #2563eb, #7c3aed)';
+  assert.equal(isChromaticGradient(brandGrad), true);
+  assert.equal(transformCssValue(brandGrad, 'surface'), brandGrad);
+
+  assert.equal(isDarkNeutralInk('#111111'), true);
+  assert.equal(isDarkNeutralInk('#ffffff'), false);
+  assert.equal(isDarkNeutralInk('#2563eb'), false);
+});
+
+
+test('Perceptual OKLCH Dark Mode WCAG AA Rescue: handles washed-out opacity and chromatic text contrast', () => {
+  const darkCard = { r: 30, g: 34, b: 42, a: 1 };
+  const fadedText = { r: 160, g: 168, b: 180, a: 1 };
+  const blended = blendRgbaOverBg(fadedText, darkCard, 0.35);
+  assert.ok(contrastRatio(blended, darkCard) < 3.0);
+
+  // Dark chromatic blue link inside elevated dark card lifts along exact hue to >= 4.6:1
+  const dimBlue = { r: 37, g: 99, b: 235, a: 1 };
+  const rescuedHex = ensureReadableForeground(dimBlue, darkCard, 4.6);
+  assert.ok(rescuedHex, 'Expected lifted hex for dim blue link on dark card');
+  const rescuedRgb = parseCssColor(rescuedHex);
+  assert.ok(contrastRatio(rescuedRgb, darkCard) >= 4.6);
+  const h1 = rgbToOklch(dimBlue.r, dimBlue.g, dimBlue.b).h;
+  const h2 = rgbToOklch(rescuedRgb.r, rescuedRgb.g, rescuedRgb.b).h;
+  const dH = Math.abs(h1 - h2) % 360;
+  assert.ok((dH > 180 ? 360 - dH : dH) < 10, `Rescued link drifted hue by ${dH}`);
+
+  // Neutral dark text on bright amber background flips to obsidian dark ink
+  const amber = { r: 245, g: 196, b: 16, a: 1 };
+  const lightOnAmber = { r: 228, g: 231, b: 236, a: 1 };
+  const rescuedDarkHex = ensureReadableForeground(lightOnAmber, amber, 4.6);
+  assert.equal(rescuedDarkHex, '#14161a');
+  assert.ok(contrastRatio(parseCssColor(rescuedDarkHex), amber) >= 9.0);
+});

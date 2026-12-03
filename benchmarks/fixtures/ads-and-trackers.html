@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Edgier Fixture — Ads &amp; Trackers</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 32px;
+    }
+    .card {
+      max-width: 720px;
+      margin: 0 auto;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 24px;
+    }
+    .ad-banner {
+      margin: 16px 0;
+      padding: 16px;
+      background: #7f1d1d;
+      border: 2px dashed #f87171;
+      border-radius: 8px;
+      color: #fecaca;
+      font-weight: 700;
+    }
+    a.track-link {
+      display: inline-block;
+      margin-top: 12px;
+      padding: 10px 16px;
+      background: #0284c7;
+      color: #fff;
+      text-decoration: none;
+      border-radius: 8px;
+      font-weight: 600;
+    }
+    #status {
+      margin-top: 16px;
+      padding: 12px;
+      background: #0b1120;
+      border-radius: 8px;
+      font-family: ui-monospace, monospace;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Ads, Trackers &amp; Shadow-HTML Benchmark</h1>
+    <p>This fixture exercises network ad/pixel blocking, CNAME uncloaking, Shadow-HTML inline script stripping, cosmetic hiding, and query param stripping.</p>
+
+    <!-- Cosmetic ad slot -->
+    <div class="ad-banner" id="cosmetic-ad-box" data-edgier-ad-banner="1">
+      VISIBLE AD BANNER — Should be hidden by Edgier cosmetic rules
+    </div>
+
+    <!-- External ad script (should be blocked by ||ads.test.local^) -->
+    <script id="ext-ad-script" src="https://ads.test.local:__PORT__/ad.js"></script>
+
+    <!-- 1x1 tracking pixel (should be blocked by ||pixel.test.local^ and scrub_html) -->
+    <img id="tracking-pixel" src="https://pixel.test.local:__PORT__/p.gif" width="1" height="1" alt="" />
+
+    <!-- Inline Shadow-HTML ad script (should be stripped in scrub mode, executed in passthrough/stock) -->
+    <script data-edgier-ad>
+      window.__AD_EXECUTED = true;
+    </script>
+
+    <!-- CNAME-cloaked script (metrics.test.local -> tracker.evil.local) -->
+    <script id="cname-script" src="https://metrics.test.local:__PORT__/collect.js"></script>
+
+    <div>
+      <a id="tracked-nav-link" class="track-link" href="https://app.test.local:__PORT__/landing?utm_source=evil&fbclid=12345&real=keep">
+        Navigate with Tracking Query Params
+      </a>
+    </div>
+
+    <pre id="status">Loading telemetry...</pre>
+  </main>
+
+  <script>
+    window.addEventListener('DOMContentLoaded', () => {
+      const status = {
+        extAdLoaded: Boolean(window.__EXT_AD_LOADED),
+        inlineAdExecuted: Boolean(window.__AD_EXECUTED),
+        cnameLoaded: Boolean(window.__CNAME_LOADED)
+      };
+      document.getElementById('status').textContent = JSON.stringify(status, null, 2);
+    });
+  </script>
+</body>
+</html>

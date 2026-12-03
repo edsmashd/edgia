@@ -1,0 +1,1184 @@
+use crate::auth::{constant_time_eq, DecisionTokenError};
+use crate::protocol::{
+    extension_identity, ConfigPatch, HealthPayload, QuarantineAction, QuarantineDecision,
+    QuarantineReason, VaultEntryInput, VaultQueryRequest, ZapRuleInput, PROTOCOL_VERSION,
+};
+use crate::state::AppState;
+use crate::vault::{hash_pin, verify_pin, VaultError};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let ext = extension_identity();
+    let allowed_origin = format!("chrome-extension://{}", ext.extension_id);
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::exact(
+            HeaderValue::from_str(&allowed_origin).expect("valid extension origin header"),
+        ))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+
+    let public_routes = Router::new()
+        .route("/health", get(get_health))
+        .route("/v1/quarantine/decide", post(post_quarantine_decide));
+
+    let sse_routes = Router::new()
+        .route("/v1/stats/stream", get(get_stats_stream))
+        .route("/v1/agent/commands/stream", get(get_agent_commands_stream));
+
+    let protected_routes = Router::new()
+        .route("/v1/stats", get(get_stats))
+        .route("/v1/config", get(get_config).patch(patch_config))
+        .route("/v1/rules/zap", get(get_zap_rules).post(post_zap_rule))
+        .route("/v1/rules/zap/{id}", delete(delete_zap_rule))
+        .route("/v1/pin/set", post(post_pin_set))
+        .route("/v1/pin/verify", post(post_pin_verify))
+        .route("/v1/vault/status", get(get_vault_status))
+        .route("/v1/vault/init", post(post_vault_init))
+        .route("/v1/vault/unlock", post(post_vault_unlock))
+        .route("/v1/vault/lock", post(post_vault_lock))
+        .route("/v1/vault/query", post(post_vault_query))
+        .route("/v1/vault/entry", post(post_vault_entry))
+        .route("/v1/vault/entry/{id}", delete(delete_vault_entry))
+        .route("/v1/vault/import", post(post_vault_import))
+        .route("/v1/vault/export", get(get_vault_export))
+        .route("/v1/media/detected", get(get_media_detected))
+        .route("/v1/media/download", post(post_media_download))
+        .route("/v1/media/downloads", get(get_media_downloads))
+        .route("/v1/qos/meet", post(post_qos_meet))
+        .route("/v1/preconnect", post(post_preconnect))
+        .route("/v1/system/startup", get(get_system_startup).patch(patch_system_startup))
+        .route("/v1/agent/capabilities", get(get_agent_capabilities))
+        .route("/v1/agent/fetch", post(post_agent_fetch))
+        .route("/v1/agent/tabs", get(get_agent_tabs))
+        .route("/v1/agent/snapshot", post(post_agent_snapshot))
+        .route("/v1/agent/act", post(post_agent_act))
+        .route("/v1/agent/commands/{id}/result", post(post_agent_command_result))
+        .route("/v1/agent/mcp", post(post_agent_mcp))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_bearer_auth,
+        ));
+
+    Router::new()
+        .merge(public_routes)
+        .merge(sse_routes)
+        .merge(protected_routes)
+        .layer(cors)
+        .with_state(state)
+}
+
+pub async fn bind_api(
+    state: Arc<AppState>,
+    addr: SocketAddr,
+) -> anyhow::Result<(SocketAddr, Pin<Box<dyn Future<Output = ()> + Send>>)> {
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    let app = build_router(state);
+    let fut = Box::pin(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            tracing::error!("Control API server error: {err}");
+        }
+    });
+    Ok((local_addr, fut))
+}
+
+async fn require_bearer_auth(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    if extract_bearer_token(req.headers())
+        .map(|tok| constant_time_eq(tok, &state.auth_token))
+        .unwrap_or(false)
+    {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        )
+            .into_response()
+    }
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = raw.strip_prefix("Bearer ")?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+async fn get_health(State(state): State<Arc<AppState>>) -> Json<HealthPayload> {
+    let cfg = state.config.read().expect("config lock poisoned");
+    Json(HealthPayload {
+        ok: true,
+        version: PROTOCOL_VERSION.to_string(),
+        proxy_port: state.proxy_port,
+        proxy_mode: cfg.proxy_mode,
+        vault_locked: state.vault.is_locked(),
+        desktop_name: crate::win_taskbar::current_desktop_name(),
+    })
+}
+
+async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.stats_snapshot())
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    token: Option<String>,
+}
+
+async fn get_stats_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<StreamQuery>,
+) -> Response {
+    let authorized = extract_bearer_token(&headers)
+        .map(|t| constant_time_eq(t, &state.auth_token))
+        .or_else(|| {
+            query
+                .token
+                .as_deref()
+                .map(|t| constant_time_eq(t.trim(), &state.auth_token))
+        })
+        .unwrap_or(false);
+
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+
+    let initial_payload = serde_json::to_string(&state.stats_snapshot()).unwrap_or_default();
+    let initial = tokio_stream::once(Ok::<Event, Infallible>(
+        Event::default().data(initial_payload),
+    ));
+
+    let rx = state.stats_tx.subscribe();
+    let updates = BroadcastStream::new(rx).filter_map(|res| match res {
+        Ok(payload) => serde_json::to_string(&payload)
+            .ok()
+            .map(|data| Ok::<Event, Infallible>(Event::default().data(data))),
+        Err(_) => None,
+    });
+
+    let stream = initial.chain(updates);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response()
+}
+
+async fn get_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = Arc::clone(&*state.config.read().expect("config lock poisoned"));
+    Json((*cfg).clone())
+}
+
+async fn patch_config(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<ConfigPatch>,
+) -> Response {
+    match state.patch_config(patch) {
+        Ok(updated) => Json(updated).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_zap_rules(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let rules = Arc::clone(&*state.zap_rules.read().expect("zap_rules lock poisoned"));
+    Json(json!({ "rules": *rules }))
+}
+
+async fn post_zap_rule(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<ZapRuleInput>,
+) -> Response {
+    match state.upsert_zap_rule(input) {
+        Ok(rule) => Json(rule).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_zap_rule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.delete_zap_rule(&id) {
+        Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "rule not found" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QuarantineDecisionForm {
+    token: String,
+    host: String,
+    #[serde(default)]
+    canonical_host: Option<String>,
+    reason: QuarantineReason,
+    #[serde(default)]
+    domain_age_days: Option<String>,
+    action: QuarantineAction,
+    #[serde(default)]
+    target_url: Option<String>,
+}
+
+async fn post_quarantine_decide(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let is_form = ct.contains("application/x-www-form-urlencoded");
+    let decision: QuarantineDecision = if is_form {
+        let Ok(form) = serde_json::from_value::<QuarantineDecisionForm>(
+            form_urlencoded_to_json(&body),
+        ) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid form payload" })),
+            )
+                .into_response();
+        };
+        QuarantineDecision {
+            token: form.token,
+            host: form.host,
+            canonical_host: form.canonical_host.filter(|s| !s.trim().is_empty()),
+            reason: form.reason,
+            domain_age_days: form
+                .domain_age_days
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok()),
+            action: form.action,
+            target_url: form.target_url.filter(|s| !s.trim().is_empty()),
+        }
+    } else {
+        match serde_json::from_slice::<QuarantineDecision>(&body) {
+            Ok(d) => d,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid json payload: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let record = match state
+        .decision_tokens
+        .verify_and_consume(&decision.token, &decision.host)
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let status = match err {
+                DecisionTokenError::InvalidOrUsed
+                | DecisionTokenError::Expired
+                | DecisionTokenError::HostMismatch => StatusCode::FORBIDDEN,
+            };
+            return (status, Json(json!({ "ok": false, "error": err.to_string() }))).into_response();
+        }
+    };
+
+    let redirect_url = if record.target_url.is_empty() {
+        format!("https://{}/", record.host)
+    } else {
+        record.target_url.clone()
+    };
+
+    match decision.action {
+        QuarantineAction::BlockForever => {
+            state.quarantine.clear_proceed_once(&record.host);
+            if let Err(err) =
+                state.add_block_forever(&record.host, record.canonical_host.as_deref())
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+            state.push_event(
+                "quarantine_block_forever",
+                &record.host,
+                "Added domain to block_forever",
+            );
+            if is_form {
+                Html(format!(
+                    "<!doctype html><html><body style='background:#0b0e14;color:#e6edf3;font-family:sans-serif;padding:40px'><h2>Blocked Forever</h2><p><code>{}</code> has been permanently blocked by Edgier Shield.</p></body></html>",
+                    record.host
+                ))
+                .into_response()
+            } else {
+                Json(json!({
+                    "ok": true,
+                    "action": "block_forever",
+                    "redirect_url": redirect_url
+                }))
+                .into_response()
+            }
+        }
+        QuarantineAction::ProceedOnce => {
+            state
+                .quarantine
+                .allow_proceed_once(&record.host, Duration::from_secs(900));
+            state.push_event(
+                "quarantine_proceed_once",
+                &record.host,
+                "Temporary proceed_once granted",
+            );
+            if is_form {
+                Redirect::to(&redirect_url).into_response()
+            } else {
+                Json(json!({
+                    "ok": true,
+                    "action": "proceed_once",
+                    "redirect_url": redirect_url
+                }))
+                .into_response()
+            }
+        }
+    }
+}
+
+fn form_urlencoded_to_json(body: &[u8]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (k, v) in url::form_urlencoded::parse(body) {
+        map.insert(k.into_owned(), serde_json::Value::String(v.into_owned()));
+    }
+    serde_json::Value::Object(map)
+}
+
+#[derive(Deserialize)]
+struct PinPayload {
+    pin: String,
+}
+
+async fn post_pin_set(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PinPayload>,
+) -> Response {
+    if payload.pin.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "pin cannot be empty" })),
+        )
+            .into_response();
+    }
+    match hash_pin(&payload.pin).and_then(|phc| state.set_pin_hash(phc)) {
+        Ok(()) => Json(json!({ "ok": true, "configured": true })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_pin_verify(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PinPayload>,
+) -> Response {
+    let phc = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .pin_hash_phc
+        .clone();
+    let valid = phc
+        .as_deref()
+        .map(|hash| verify_pin(&payload.pin, hash))
+        .unwrap_or(false);
+    Json(json!({ "ok": true, "valid": valid })).into_response()
+}
+
+async fn get_vault_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.vault.status())
+}
+
+#[derive(Deserialize)]
+struct VaultPasswordPayload {
+    master_password: String,
+}
+
+async fn post_vault_init(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<VaultPasswordPayload>,
+) -> Response {
+    match state.vault.init(&payload.master_password) {
+        Ok(()) => {
+            state.notify_stats();
+            Json(json!({ "ok": true, "locked": false })).into_response()
+        }
+        Err(err) => map_vault_error(err),
+    }
+}
+
+async fn post_vault_unlock(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<VaultPasswordPayload>,
+) -> Response {
+    match state.vault.unlock(&payload.master_password) {
+        Ok(count) => {
+            state.notify_stats();
+            Json(json!({ "ok": true, "locked": false, "count": count })).into_response()
+        }
+        Err(err) => map_vault_error(err),
+    }
+}
+
+async fn post_vault_lock(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.vault.lock();
+    state.notify_stats();
+    Json(json!({ "ok": true, "locked": true }))
+}
+
+async fn post_vault_query(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<VaultQueryRequest>,
+) -> Response {
+    match state.vault.query(&payload.origin, payload.include_secret) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => map_vault_error(err),
+    }
+}
+
+async fn post_vault_entry(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<VaultEntryInput>,
+) -> Response {
+    match state.vault.upsert(payload) {
+        Ok(entry) => Json(json!({ "ok": true, "entry": entry })).into_response(),
+        Err(err) => map_vault_error(err),
+    }
+}
+
+async fn delete_vault_entry(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.vault.delete(&id) {
+        Ok(()) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Err(err) => map_vault_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct VaultImportPayload {
+    format: String,
+    data: String,
+}
+
+async fn post_vault_import(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<VaultImportPayload>,
+) -> Response {
+    match state.vault.import_data(&payload.format, &payload.data) {
+        Ok(imported) => Json(json!({ "ok": true, "imported": imported })).into_response(),
+        Err(err) => map_vault_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct VaultExportQuery {
+    #[serde(default = "default_export_fmt")]
+    format: String,
+}
+
+fn default_export_fmt() -> String {
+    "json".to_string()
+}
+
+async fn get_vault_export(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<VaultExportQuery>,
+) -> Response {
+    match state.vault.export_data(&query.format) {
+        Ok(data) => Json(json!({ "format": query.format, "data": data })).into_response(),
+        Err(err) => map_vault_error(err),
+    }
+}
+
+fn map_vault_error(err: VaultError) -> Response {
+    let status = match &err {
+        VaultError::NotInitialized => StatusCode::PRECONDITION_FAILED,
+        VaultError::AlreadyInitialized => StatusCode::CONFLICT,
+        VaultError::Locked => StatusCode::LOCKED,
+        VaultError::InvalidPasswordOrCorrupt => StatusCode::FORBIDDEN,
+        VaultError::InvalidOrigin(_) | VaultError::Format(_) => StatusCode::BAD_REQUEST,
+        VaultError::NotFound(_) => StatusCode::NOT_FOUND,
+        VaultError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(json!({ "ok": false, "error": err.to_string() })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct MediaDetectedQuery {
+    host: Option<String>,
+}
+
+async fn get_media_detected(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MediaDetectedQuery>,
+) -> Response {
+    let items = state.media_dl.list_detected(query.host.as_deref());
+    Json(json!({
+        "items": items,
+        "downloads_dir": state.media_dl.downloads_dir().to_string_lossy()
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct MediaDownloadRequest {
+    media_id: Option<String>,
+    url: Option<String>,
+    filename: Option<String>,
+    referer: Option<String>,
+    kind: Option<String>,
+}
+
+async fn post_media_download(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MediaDownloadRequest>,
+) -> Response {
+    let socks = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .socks_upstream
+        .clone();
+    match state.media_dl.start_download(
+        payload.media_id.as_deref(),
+        payload.url.as_deref(),
+        payload.filename.as_deref(),
+        payload.referer.as_deref(),
+        payload.kind.as_deref(),
+        socks,
+    ) {
+        Ok(job) => Json(json!({ "ok": true, "job": job })).into_response(),
+        Err((status, msg)) => (status, Json(json!({ "ok": false, "error": msg }))).into_response(),
+    }
+}
+
+async fn get_media_downloads(State(state): State<Arc<AppState>>) -> Response {
+    let jobs = state.media_dl.list_jobs();
+    Json(json!({
+        "jobs": jobs,
+        "downloads_dir": state.media_dl.downloads_dir().to_string_lossy()
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct MeetQosPayload {
+    active: bool,
+}
+
+async fn post_qos_meet(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MeetQosPayload>,
+) -> Response {
+    let prev = state
+        .meet_priority_active
+        .swap(payload.active, std::sync::atomic::Ordering::Relaxed);
+    if prev != payload.active {
+        state.push_event(
+            "meet_qos",
+            "meet.google.com",
+            if payload.active {
+                "Google Meet priority active (prefetch paused, Edge priority boosted)"
+            } else {
+                "Google Meet priority cleared (normal mode)"
+            },
+        );
+        state.notify_stats();
+    }
+
+    let is_isolated_test = std::env::var("EDGIER_DATA_DIR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !is_isolated_test {
+        let active = payload.active;
+        tokio::spawn(async move {
+            boost_edgier_browser_priority(active).await;
+        });
+    }
+
+    Json(json!({
+        "ok": true,
+        "meet_priority_active": payload.active
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PreconnectPayload {
+    urls: Vec<String>,
+}
+
+async fn post_preconnect(Json(payload): Json<PreconnectPayload>) -> Response {
+    let count = crate::proxy::spawn_preconnect_urls(payload.urls);
+    Json(json!({
+        "ok": true,
+        "count": count
+    }))
+    .into_response()
+}
+
+#[cfg(windows)]
+async fn boost_edgier_browser_priority(active: bool) {
+    let prio_val = if active { "AboveNormal" } else { "Normal" };
+    let script = format!(
+        "$procs = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*Edgier*profile*' }}; foreach ($p in $procs) {{ try {{ (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue).PriorityClass = '{prio_val}' }} catch {{}} }}"
+    );
+    let _ = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .output()
+        .await;
+}
+
+#[cfg(not(windows))]
+async fn boost_edgier_browser_priority(_active: bool) {}
+
+fn is_system_registry_allowed(state: &AppState) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let no_env_override = std::env::var("EDGIER_DATA_DIR")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true);
+    no_env_override && state.paths.root == crate::paths::EdgierPaths::resolve().root
+}
+
+fn find_launch_script() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for ancestor in exe.ancestors() {
+        let candidate = ancestor.join("launcher").join("edgier-launch.ps1");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct SystemStartupPatch {
+    startup_boost_enabled: Option<bool>,
+    background_mode_enabled: Option<bool>,
+    startup_pinned_urls: Option<Vec<String>>,
+}
+
+async fn get_system_startup(State(state): State<Arc<AppState>>) -> Response {
+    let cfg = state.config.read().expect("config lock poisoned").clone();
+    let registry_backed = is_system_registry_allowed(&state);
+    let launch_script = find_launch_script();
+    let mut startup_boost = cfg.startup_boost_enabled;
+    let mut background_mode = cfg.background_mode_enabled;
+
+    if registry_backed {
+        if let Some(hkcu_bg) = read_hkcu_background_mode() {
+            background_mode = hkcu_bg;
+        }
+        if let Some(hkcu_sb) = read_hkcu_startup_boost() {
+            startup_boost = hkcu_sb;
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "startup_boost_enabled": startup_boost,
+        "background_mode_enabled": background_mode,
+        "startup_pinned_urls": cfg.startup_pinned_urls,
+        "launch_script_found": launch_script.is_some(),
+        "registry_backed": registry_backed
+    }))
+    .into_response()
+}
+
+async fn patch_system_startup(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<SystemStartupPatch>,
+) -> Response {
+    let registry_backed = is_system_registry_allowed(&state);
+    let launch_script = find_launch_script();
+
+    if registry_backed {
+        if let Some(bg) = payload.background_mode_enabled {
+            if let Err(err) = write_hkcu_background_mode(bg) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(sb) = payload.startup_boost_enabled {
+            if sb {
+                let Some(ref script_path) = launch_script else {
+                    return (
+                        StatusCode::PRECONDITION_FAILED,
+                        Json(json!({ "ok": false, "error": "edgier-launch.ps1 not found near executable" })),
+                    )
+                        .into_response();
+                };
+                if let Err(err) = write_hkcu_startup_boost(true, script_path) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": err.to_string() })),
+                    )
+                        .into_response();
+                }
+            } else {
+                let dummy = std::path::Path::new("edgier-launch.ps1");
+                if let Err(err) = write_hkcu_startup_boost(false, dummy) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": err.to_string() })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    let urls_updated = payload.startup_pinned_urls.is_some();
+    let trigger_prewarm = urls_updated || payload.startup_boost_enabled == Some(true);
+
+    let patch = ConfigPatch {
+        startup_boost_enabled: payload.startup_boost_enabled,
+        background_mode_enabled: payload.background_mode_enabled,
+        startup_pinned_urls: payload.startup_pinned_urls,
+        ..ConfigPatch::default()
+    };
+
+    let updated = match state.patch_config(patch) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if registry_backed && urls_updated {
+        sync_hkcu_sleeping_tabs_blocked_urls(&updated.startup_pinned_urls);
+    }
+    if trigger_prewarm && !updated.startup_pinned_urls.is_empty() {
+        let _ = crate::proxy::spawn_preconnect_urls(updated.startup_pinned_urls.clone());
+    }
+
+    Json(json!({
+        "ok": true,
+        "startup_boost_enabled": updated.startup_boost_enabled,
+        "background_mode_enabled": updated.background_mode_enabled,
+        "startup_pinned_urls": updated.startup_pinned_urls,
+        "launch_script_found": launch_script.is_some(),
+        "registry_backed": registry_backed
+    }))
+    .into_response()
+}
+
+#[cfg(windows)]
+const EDGE_POLICIES_REG_KEY: &str = r"HKCU\SOFTWARE\Policies\Microsoft\Edge";
+#[cfg(windows)]
+const EDGE_SLEEPING_BLOCKED_REG_KEY: &str =
+    r"HKCU\SOFTWARE\Policies\Microsoft\Edge\SleepingTabsBlockedForUrls";
+#[cfg(windows)]
+const WIN_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const STARTUP_BOOST_VALUE_NAME: &str = "EdgierStartupBoost";
+
+#[cfg(windows)]
+fn reg_command(args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    std::process::Command::new("reg.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+#[cfg(windows)]
+fn read_hkcu_background_mode() -> Option<bool> {
+    let out = reg_command(&["query", EDGE_POLICIES_REG_KEY, "/v", "BackgroundModeEnabled"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("BackgroundModeEnabled") {
+            let trimmed = line.trim().to_ascii_lowercase();
+            if trimmed.ends_with("0x1") || trimmed.ends_with(" 1") {
+                return Some(true);
+            }
+            if trimmed.ends_with("0x0") || trimmed.ends_with(" 0") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn write_hkcu_background_mode(enabled: bool) -> anyhow::Result<()> {
+    let val = if enabled { "1" } else { "0" };
+    let out = reg_command(&[
+        "add",
+        EDGE_POLICIES_REG_KEY,
+        "/v",
+        "BackgroundModeEnabled",
+        "/t",
+        "REG_DWORD",
+        "/d",
+        val,
+        "/f",
+    ])?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "reg add BackgroundModeEnabled failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_hkcu_startup_boost() -> Option<bool> {
+    let out = reg_command(&["query", WIN_RUN_REG_KEY, "/v", STARTUP_BOOST_VALUE_NAME]).ok()?;
+    Some(out.status.success())
+}
+
+#[cfg(windows)]
+fn resolve_pwsh_path() -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    if let Ok(out) = std::process::Command::new("where.exe")
+        .arg("pwsh.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                let t = first.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    "powershell.exe".to_string()
+}
+
+#[cfg(windows)]
+fn remove_stock_edge_autolaunch() {
+    if let Ok(out) = reg_command(&["query", WIN_RUN_REG_KEY]) {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                if let Some(name) = trimmed.split_whitespace().next() {
+                    if name.starts_with("MicrosoftEdgeAutoLaunch_") {
+                        let _ = reg_command(&["delete", WIN_RUN_REG_KEY, "/v", name, "/f"]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_hkcu_startup_boost(enabled: bool, launch_script: &std::path::Path) -> anyhow::Result<()> {
+    if enabled {
+        let (launcher_exe, _) = crate::win_taskbar::find_launcher_assets();
+        let cmd_str = if let Some(exe) = launcher_exe {
+            format!("\"{}\" -StartupBoost", exe.display())
+        } else {
+            let pwsh = resolve_pwsh_path();
+            format!(
+                "\"{}\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -StartupBoost",
+                pwsh,
+                launch_script.display()
+            )
+        };
+        let out = reg_command(&[
+            "add",
+            WIN_RUN_REG_KEY,
+            "/v",
+            STARTUP_BOOST_VALUE_NAME,
+            "/t",
+            "REG_SZ",
+            "/d",
+            &cmd_str,
+            "/f",
+        ])?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "reg add EdgierStartupBoost failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        remove_stock_edge_autolaunch();
+    } else {
+        let out = reg_command(&[
+            "delete",
+            WIN_RUN_REG_KEY,
+            "/v",
+            STARTUP_BOOST_VALUE_NAME,
+            "/f",
+        ])?;
+        // Exit code 1 can mean value did not exist; check stderr/status cleanly.
+        if !out.status.success() {
+            let exists = read_hkcu_startup_boost().unwrap_or(false);
+            if exists {
+                anyhow::bail!(
+                    "reg delete EdgierStartupBoost failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn sync_hkcu_sleeping_tabs_blocked_urls(urls: &[String]) {
+    let mut hosts = vec!["meet.google.com".to_string()];
+    for raw in urls {
+        if let Ok(parsed) = url::Url::parse(raw.trim()) {
+            if let Some(h) = parsed.host_str() {
+                let clean = h.trim().to_ascii_lowercase();
+                if !clean.is_empty() && !hosts.iter().any(|x| x == &clean) {
+                    hosts.push(clean);
+                }
+            }
+        }
+    }
+    let _ = reg_command(&["delete", EDGE_SLEEPING_BLOCKED_REG_KEY, "/f"]);
+    for (idx, host) in hosts.iter().enumerate() {
+        let name = (idx + 1).to_string();
+        let _ = reg_command(&[
+            "add",
+            EDGE_SLEEPING_BLOCKED_REG_KEY,
+            "/v",
+            &name,
+            "/t",
+            "REG_SZ",
+            "/d",
+            host,
+            "/f",
+        ]);
+    }
+}
+
+#[cfg(not(windows))]
+fn read_hkcu_background_mode() -> Option<bool> {
+    None
+}
+#[cfg(not(windows))]
+fn write_hkcu_background_mode(_enabled: bool) -> anyhow::Result<()> {
+    Ok(())
+}
+#[cfg(not(windows))]
+fn read_hkcu_startup_boost() -> Option<bool> {
+    None
+}
+#[cfg(not(windows))]
+fn write_hkcu_startup_boost(_enabled: bool, _launch_script: &std::path::Path) -> anyhow::Result<()> {
+    Ok(())
+}
+#[cfg(not(windows))]
+fn sync_hkcu_sleeping_tabs_blocked_urls(_urls: &[String]) {}
+
+// --- Agent Optimization Endpoints & MCP Server ---
+
+#[derive(Deserialize)]
+struct AgentFetchPayload {
+    url: String,
+    max_chars: Option<usize>,
+}
+
+async fn get_agent_capabilities(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(crate::agent::build_capabilities_manifest(&state))
+}
+
+async fn post_agent_fetch(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AgentFetchPayload>,
+) -> Response {
+    let max_chars = payload.max_chars.unwrap_or(12_000);
+    match crate::agent::fetch_and_distill_url(Arc::clone(&state), &payload.url, max_chars).await {
+        Ok(page) => Json(json!({ "ok": true, "page": page })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_agent_tabs(State(state): State<Arc<AppState>>) -> Response {
+    match state
+        .agent
+        .dispatch("tabs.list", json!({}), Duration::from_secs(8))
+        .await
+    {
+        Ok(res) => Json(json!({ "ok": res.ok, "data": res.data, "error": res.error })).into_response(),
+        Err((status, msg)) => (status, Json(json!({ "ok": false, "error": msg }))).into_response(),
+    }
+}
+
+async fn post_agent_snapshot(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    match state
+        .agent
+        .dispatch("tab.snapshot", payload, Duration::from_secs(12))
+        .await
+    {
+        Ok(res) => Json(json!({ "ok": res.ok, "data": res.data, "error": res.error })).into_response(),
+        Err((status, msg)) => (status, Json(json!({ "ok": false, "error": msg }))).into_response(),
+    }
+}
+
+async fn post_agent_act(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    match state
+        .agent
+        .dispatch("tab.act", payload, Duration::from_secs(12))
+        .await
+    {
+        Ok(res) => Json(json!({ "ok": res.ok, "data": res.data, "error": res.error })).into_response(),
+        Err((status, msg)) => (status, Json(json!({ "ok": false, "error": msg }))).into_response(),
+    }
+}
+
+async fn get_agent_commands_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<StreamQuery>,
+) -> Response {
+    let authorized = extract_bearer_token(&headers)
+        .map(|t| constant_time_eq(t, &state.auth_token))
+        .or_else(|| {
+            query
+                .token
+                .as_deref()
+                .map(|t| constant_time_eq(t.trim(), &state.auth_token))
+        })
+        .unwrap_or(false);
+
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+
+    state.agent.touch_heartbeat();
+    let ready_payload = json!({ "type": "ready", "protocol": "edgia-agent/v1" }).to_string();
+    let initial = tokio_stream::once(Ok::<Event, Infallible>(
+        Event::default().data(ready_payload),
+    ));
+    let rx = state.agent.cmd_tx.subscribe();
+    let updates = BroadcastStream::new(rx).filter_map(|res| match res {
+        Ok(cmd) => serde_json::to_string(&cmd)
+            .ok()
+            .map(|data| Ok::<Event, Infallible>(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Sse::new(initial.chain(updates))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+        .into_response()
+}
+
+async fn post_agent_command_result(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(result): Json<crate::agent::AgentCommandResult>,
+) -> Response {
+    let matched = state.agent.resolve(&id, result);
+    if matched {
+        Json(json!({ "ok": true, "id": id })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "command request not pending" })),
+        )
+            .into_response()
+    }
+}
+
+async fn post_agent_mcp(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::agent::McpRequest>,
+) -> impl IntoResponse {
+    Json(crate::agent::handle_mcp_request(state, req).await)
+}

@@ -1,0 +1,369 @@
+{
+  "schema_version": 1,
+  "target_browser": "Microsoft Edge v158+",
+  "registry_subkey": "SOFTWARE\\Policies\\Microsoft\\Edge",
+  "policies": [
+    {
+      "name": "HubsSidebarEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable the Edge Hubs sidebar."
+    },
+    {
+      "name": "StandaloneHubsSidebarEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable the standalone Edge sidebar."
+    },
+    {
+      "name": "Microsoft365CopilotChatIconEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Hide the Microsoft 365 Copilot Chat icon from the Edge toolbar."
+    },
+    {
+      "name": "EdgeEntraCopilotPageContext",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Prevent Microsoft Entra Copilot from accessing page context."
+    },
+    {
+      "name": "CopilotPageContext",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Prevent Copilot in Edge from reading open webpage context."
+    },
+    {
+      "name": "ComposeInlineEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable inline Rewrite with Copilot writing assistance in text fields."
+    },
+    {
+      "name": "VisualSearchEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable Bing Visual Search hover icon and sidebar lookups."
+    },
+    {
+      "name": "NewTabPageContentEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ntp_bloat",
+      "description": "Disable news feed and content cards on the New Tab Page."
+    },
+    {
+      "name": "NewTabPageAllowedBackgroundTypes",
+      "type": "DWord",
+      "value": 3,
+      "category": "ntp_bloat",
+      "description": "Restrict New Tab Page background to plain/minimal mode (disable sponsored/dynamic backgrounds)."
+    },
+    {
+      "name": "NewTabPageHideDefaultTopSites",
+      "type": "DWord",
+      "value": 1,
+      "category": "ntp_bloat",
+      "description": "Hide default sponsored top sites on the New Tab Page."
+    },
+    {
+      "name": "EdgeShoppingAssistantEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "shopping_rewards",
+      "description": "Disable Edge Shopping assistant, coupons, and price tracking."
+    },
+    {
+      "name": "ShowMicrosoftRewards",
+      "type": "DWord",
+      "value": 0,
+      "category": "shopping_rewards",
+      "description": "Disable Microsoft Rewards integration and prompts in Edge."
+    },
+    {
+      "name": "ShowRecommendationsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "recommendations",
+      "description": "Disable Edgia feature and content recommendations."
+    },
+    {
+      "name": "SpotlightExperiencesAndRecommendationsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "recommendations",
+      "description": "Disable Edge Spotlight experiences and recommendations."
+    },
+    {
+      "name": "PromotionalTabsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "recommendations",
+      "description": "Disable promotional first-run and update tabs."
+    },
+    {
+      "name": "DiagnosticData",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable Edge diagnostic data collection."
+    },
+    {
+      "name": "PersonalizationReportingEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable browsing history reporting for ad and personalization profiling."
+    },
+    {
+      "name": "UserFeedbackAllowed",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable built-in Edge user feedback submission."
+    },
+    {
+      "name": "BackgroundModeEnabled",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Keep Edgia running in the background when windows close for instant relaunch and Startup Boost (toggleable in Edgia Settings)."
+    },
+    {
+      "name": "StartupBoostEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "performance",
+      "description": "Disable Edge Startup Boost pre-launch background processes."
+    },
+    {
+      "name": "SleepingTabsEnabled",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Enable Sleeping Tabs to reclaim memory and CPU from inactive tabs."
+    },
+    {
+      "name": "SleepingTabsTimeout",
+      "type": "DWord",
+      "value": 300,
+      "category": "performance",
+      "description": "Put inactive tabs to sleep after 300 seconds (5 minutes)."
+    },
+    {
+      "name": "EfficiencyModeEnabled",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Enable Edge Efficiency Mode for power and resource savings."
+    },
+    {
+      "name": "TrackingPrevention",
+      "type": "DWord",
+      "value": 2,
+      "category": "privacy_security",
+      "description": "Set Edge Tracking Prevention to Balanced (2) so cross-domain Google/YouTube SSO stays intact while Rust Shield blocks ads and trackers."
+    },
+    {
+      "name": "WebRtcLocalhostIpHandling",
+      "type": "String",
+      "value": "default",
+      "category": "privacy_security",
+      "description": "Allow full WebRTC ICE candidate gathering across network interfaces for stable Google Meet / low-latency video calls."
+    },
+    {
+      "name": "HttpsOnlyMode",
+      "type": "String",
+      "value": "force_balanced_enabled",
+      "category": "privacy_security",
+      "description": "Enable balanced HTTPS-First / Automatic HTTPS upgrades."
+    },
+    {
+      "name": "HideFirstRunExperience",
+      "type": "DWord",
+      "value": 1,
+      "category": "recommendations",
+      "description": "Hide the first-run welcome and onboarding tour."
+    },
+    {
+      "name": "ShowAcrobatSubscriptionButton",
+      "type": "DWord",
+      "value": 0,
+      "category": "recommendations",
+      "description": "Hide the Adobe Acrobat subscription upsell button in the PDF viewer."
+    },
+    {
+      "name": "ShowPDFDefaultRecommendationsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "recommendations",
+      "description": "Disable prompts recommending Edgia as the default PDF handler."
+    },
+    {
+      "name": "DefaultBrowserSettingEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "recommendations",
+      "description": "Disable set-as-default browser prompts and checks."
+    },
+    {
+      "name": "EdgeWorkspacesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "more_tools",
+      "description": "Disable Workspaces collaboration UI and menu entry."
+    },
+    {
+      "name": "EdgeEDropEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "more_tools",
+      "description": "Disable the Drop cross-device file/note tray."
+    },
+    {
+      "name": "AIGenThemesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable AI-generated browser theme creation."
+    },
+    {
+      "name": "EdgeHistoryAISearchEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable AI-powered browser history indexing and search."
+    },
+    {
+      "name": "SearchInSidebarEnabled",
+      "type": "DWord",
+      "value": 2,
+      "category": "ai_copilot",
+      "description": "Force Search in Sidebar completely off (2)."
+    },
+    {
+      "name": "TextPredictionEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable cloud-backed inline writing text predictions."
+    },
+    {
+      "name": "QuickSearchShowMiniMenu",
+      "type": "DWord",
+      "value": 0,
+      "category": "more_tools",
+      "description": "Disable the text-selection mini popup menu."
+    },
+    {
+      "name": "WebCaptureEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "more_tools",
+      "description": "Disable built-in Web Capture / Screenshot UI in favor of Edgia tools."
+    },
+    {
+      "name": "AlternateErrorPagesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable sending failed navigation URLs to Microsoft suggestion web services."
+    },
+    {
+      "name": "TabServicesEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable cloud Tab Services."
+    },
+    {
+      "name": "Edge3PSerpTelemetryEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable third-party search engine results page (SERP) telemetry."
+    },
+    {
+      "name": "ConfigureShare",
+      "type": "DWord",
+      "value": 1,
+      "category": "more_tools",
+      "description": "Hide the built-in Share toolbar/menu UI (1 = Disallowed)."
+    },
+    {
+      "name": "EdgeAssetDeliveryServiceEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable background downloads of Microsoft CDN promo and UI asset bundles."
+    },
+    {
+      "name": "ExperimentationAndConfigurationServiceControl",
+      "type": "DWord",
+      "value": 0,
+      "category": "telemetry",
+      "description": "Disable Microsoft Experimentation and Configuration Service (ECS) remote flights and dynamic setting overrides."
+    },
+    {
+      "name": "ExtensionDeveloperModeSettings",
+      "type": "DWord",
+      "value": 0,
+      "category": "extensions",
+      "description": "Allow Developer Mode on the extensions page so local unpacked Edgia extensions remain permitted."
+    },
+    {
+      "name": "ExtensionInstallAllowlist",
+      "type": "StringList",
+      "value": [
+        "ednpmdiblmigkopkilpfnmmokcdpeiin",
+        "pijldokhmiahkjjkamcikbjacejpeaan",
+        "hiifmojjgnjlohnojnlmjpecnejhdkgp",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "category": "extensions",
+      "description": "Explicitly allowlist the three unpacked Edgia extension IDs plus third-party note-taker."
+    },
+    {
+      "name": "NewTabPageQuickLinksEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ntp_bloat",
+      "description": "Disable sponsored and default quick links on the fallback Microsoft New Tab Page."
+    },
+    {
+      "name": "NewTabPageAppLauncherEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ntp_bloat",
+      "description": "Disable the Microsoft 365 app launcher waffle icon on the fallback New Tab Page."
+    },
+    {
+      "name": "NewTabPageBingChatEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ai_copilot",
+      "description": "Disable Bing Chat / Copilot search box integration on the fallback New Tab Page."
+    },
+    {
+      "name": "NewTabPagePrerenderEnabled",
+      "type": "DWord",
+      "value": 0,
+      "category": "ntp_bloat",
+      "description": "Disable background pre-rendering of Microsoft's New Tab Page so custom NTP overrides apply reliably."
+    },
+    {
+      "name": "ShowDownloadsToolbarButton",
+      "type": "DWord",
+      "value": 1,
+      "category": "ui_ux",
+      "description": "Always show the Downloads button on the Edge toolbar next to the profile icon by default."
+    }
+  ]
+}

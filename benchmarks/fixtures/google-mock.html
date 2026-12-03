@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Edgier Fixture — Google Account Pinner Mock</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 32px;
+    }
+    .panel {
+      max-width: 680px;
+      margin: 0 auto;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 24px;
+    }
+    .links { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+    a {
+      padding: 8px 14px;
+      background: #0284c7;
+      color: #fff;
+      border-radius: 8px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    pre {
+      background: #0b1120;
+      padding: 12px;
+      border-radius: 8px;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <h1>Google Preferred Default Account Pinner Mock</h1>
+    <pre id="url-info"></pre>
+    <div class="links">
+      <a id="link-bare" href="/google-mock.html">Bare Service URL</a>
+      <a id="link-u1" href="/u/1/">Indexed /u/1/ (No Loop)</a>
+      <a id="link-chooser" href="/AccountChooser">AccountChooser (No Loop)</a>
+    </div>
+  </main>
+  <script>
+    const u = new URL(window.location.href);
+    document.getElementById('url-info').textContent = JSON.stringify({
+      href: u.href,
+      pathname: u.pathname,
+      authuser: u.searchParams.get('authuser')
+    }, null, 2);
+  </script>
+</body>
+</html>

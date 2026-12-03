@@ -1,0 +1,693 @@
+use bytes::{Bytes, BytesMut};
+use dashmap::{DashMap, DashSet};
+use moka::sync::Cache;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use url::Url;
+
+pub const PREFETCH_CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB aligned chunks
+pub const MAX_CACHED_CHUNKS: u64 = 32; // 128 MiB bounded ceiling
+pub const MAX_HLS_SEGMENTS: u64 = 32;
+pub const MAX_HLS_SEGMENT_BYTES: usize = 12 * 1024 * 1024;
+pub const PREFETCH_AHEAD_CHUNKS: u64 = 3;
+pub const HLS_PREFETCH_AHEAD: usize = 6;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CachedCorsHeaders {
+    pub allow_origin: Option<String>,
+    pub allow_credentials: Option<String>,
+    pub expose_headers: Option<String>,
+    pub vary: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl CachedCorsHeaders {
+    pub fn has_any(&self) -> bool {
+        self.allow_origin.is_some()
+            || self.allow_credentials.is_some()
+            || self.expose_headers.is_some()
+            || self.vary.is_some()
+            || self.etag.is_some()
+            || self.last_modified.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaMeta {
+    pub total_bytes: u64,
+    pub content_type: String,
+    pub cors: CachedCorsHeaders,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedHlsSegment {
+    pub content_type: String,
+    pub cors: CachedCorsHeaders,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestContextHeaders {
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+    pub origin: Option<String>,
+}
+
+pub struct MediaAccelerator {
+    pub chunks: Cache<(String, u64), Bytes>,
+    pub meta: Cache<String, MediaMeta>,
+    pub hls_segments: Cache<String, CachedHlsSegment>,
+    pub hls_next_segments: Cache<String, Vec<String>>,
+    pub latest_chunk_per_url: DashMap<String, u64>,
+    pub in_flight_chunks: DashSet<(String, u64)>,
+    pub in_flight_hls: DashSet<String>,
+    pub range_prefetch_sem: Arc<Semaphore>,
+    pub hls_prefetch_sem: Arc<Semaphore>,
+}
+
+impl MediaAccelerator {
+    pub fn new() -> Self {
+        Self {
+            chunks: Cache::builder()
+                .max_capacity(MAX_CACHED_CHUNKS)
+                .time_to_live(Duration::from_secs(180))
+                .build(),
+            meta: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            hls_segments: Cache::builder()
+                .max_capacity(MAX_HLS_SEGMENTS)
+                .time_to_live(Duration::from_secs(180))
+                .build(),
+            hls_next_segments: Cache::builder()
+                .max_capacity(4096)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            latest_chunk_per_url: DashMap::new(),
+            in_flight_chunks: DashSet::new(),
+            in_flight_hls: DashSet::new(),
+            range_prefetch_sem: Arc::new(Semaphore::new(2)),
+            hls_prefetch_sem: Arc::new(Semaphore::new(4)),
+        }
+    }
+
+    pub fn note_active_chunk(&self, url: &str, chunk_idx: u64) {
+        self.latest_chunk_per_url.insert(url.to_string(), chunk_idx);
+    }
+
+    pub fn record_hls_playlist_order(&self, segments: &[String]) {
+        for (i, seg) in segments.iter().enumerate() {
+            let next: Vec<String> = segments
+                .iter()
+                .skip(i + 1)
+                .take(HLS_PREFETCH_AHEAD)
+                .cloned()
+                .collect();
+            if !next.is_empty() {
+                self.hls_next_segments.insert(seg.clone(), next);
+            }
+        }
+    }
+
+    pub fn next_hls_segments(&self, seg_url: &str) -> Vec<String> {
+        self.hls_next_segments.get(seg_url).unwrap_or_default()
+    }
+
+    /// Serves a byte range straight from the local 4 MiB chunk cache.
+    /// Closed requests that cross a chunk boundary are stitched only if every
+    /// required chunk is warm (never silently truncated).
+    pub fn try_serve_cached_range(
+        &self,
+        url: &str,
+        req_start: u64,
+        req_end: Option<u64>,
+    ) -> Option<(Bytes, u64, u64, u64, String, CachedCorsHeaders)> {
+        let meta = self.meta.get(url)?;
+        if meta.total_bytes == 0 || req_start >= meta.total_bytes {
+            return None;
+        }
+
+        if let Some(raw_end) = req_end {
+            let desired_end = raw_end.min(meta.total_bytes - 1);
+            if desired_end < req_start {
+                return None;
+            }
+            let total_wanted = desired_end - req_start + 1;
+            if total_wanted > 16 * 1024 * 1024 {
+                return None;
+            }
+
+            let start_chunk = req_start / PREFETCH_CHUNK_SIZE;
+            let end_chunk = desired_end / PREFETCH_CHUNK_SIZE;
+
+            if start_chunk == end_chunk {
+                let chunk_bytes = self.chunks.get(&(url.to_string(), start_chunk))?;
+                let chunk_base = start_chunk * PREFETCH_CHUNK_SIZE;
+                let offset_in_chunk = (req_start - chunk_base) as usize;
+                let end_in_chunk = (desired_end - chunk_base) as usize;
+                if end_in_chunk >= chunk_bytes.len() || offset_in_chunk > end_in_chunk {
+                    return None;
+                }
+                let slice = chunk_bytes.slice(offset_in_chunk..=end_in_chunk);
+                return Some((
+                    slice,
+                    req_start,
+                    desired_end,
+                    meta.total_bytes,
+                    meta.content_type,
+                    meta.cors,
+                ));
+            }
+
+            let mut out = BytesMut::with_capacity(total_wanted as usize);
+            for idx in start_chunk..=end_chunk {
+                let chunk_bytes = self.chunks.get(&(url.to_string(), idx))?;
+                let chunk_base = idx * PREFETCH_CHUNK_SIZE;
+                if chunk_bytes.is_empty() {
+                    return None;
+                }
+                let chunk_end_abs = chunk_base + chunk_bytes.len() as u64 - 1;
+                let part_start = req_start.max(chunk_base);
+                let part_end = desired_end.min(chunk_end_abs);
+                if idx < end_chunk && chunk_end_abs < (idx + 1) * PREFETCH_CHUNK_SIZE - 1 {
+                    return None;
+                }
+                if idx == end_chunk && chunk_end_abs < desired_end {
+                    return None;
+                }
+                let slice_start = (part_start - chunk_base) as usize;
+                let slice_end = (part_end - chunk_base) as usize;
+                if slice_end >= chunk_bytes.len() || slice_start > slice_end {
+                    return None;
+                }
+                out.extend_from_slice(&chunk_bytes[slice_start..=slice_end]);
+            }
+
+            if out.len() as u64 != total_wanted {
+                return None;
+            }
+            return Some((
+                out.freeze(),
+                req_start,
+                desired_end,
+                meta.total_bytes,
+                meta.content_type,
+                meta.cors,
+            ));
+        }
+
+        // Open-ended range request: serve current chunk and stitch next chunk if warm (up to 8 MiB).
+        let start_chunk = req_start / PREFETCH_CHUNK_SIZE;
+        let first_chunk = self.chunks.get(&(url.to_string(), start_chunk))?;
+        let chunk_base = start_chunk * PREFETCH_CHUNK_SIZE;
+        let offset_in_chunk = (req_start - chunk_base) as usize;
+        if offset_in_chunk >= first_chunk.len() {
+            return None;
+        }
+        let first_end_abs = (chunk_base + first_chunk.len() as u64 - 1).min(meta.total_bytes - 1);
+        let first_avail = (first_end_abs - req_start) as usize + 1;
+
+        if first_chunk.len() as u64 == PREFETCH_CHUNK_SIZE && first_end_abs + 1 < meta.total_bytes {
+            if let Some(second_chunk) = self.chunks.get(&(url.to_string(), start_chunk + 1)) {
+                let second_base = (start_chunk + 1) * PREFETCH_CHUNK_SIZE;
+                let second_end_abs =
+                    (second_base + second_chunk.len() as u64 - 1).min(meta.total_bytes - 1);
+                if second_end_abs >= second_base {
+                    let second_avail = (second_end_abs - second_base) as usize + 1;
+                    if first_avail + second_avail <= 8 * 1024 * 1024 {
+                        let mut out = BytesMut::with_capacity(first_avail + second_avail);
+                        out.extend_from_slice(&first_chunk[offset_in_chunk..offset_in_chunk + first_avail]);
+                        out.extend_from_slice(&second_chunk[..second_avail]);
+                        return Some((
+                            out.freeze(),
+                            req_start,
+                            second_end_abs,
+                            meta.total_bytes,
+                            meta.content_type,
+                            meta.cors,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let slice = first_chunk.slice(offset_in_chunk..offset_in_chunk + first_avail);
+        Some((
+            slice,
+            req_start,
+            first_end_abs,
+            meta.total_bytes,
+            meta.content_type,
+            meta.cors,
+        ))
+    }
+
+    pub fn try_get_hls_segment(&self, url: &str) -> Option<CachedHlsSegment> {
+        self.hls_segments.get(url)
+    }
+
+    pub fn record_meta(&self, url: &str, total_bytes: u64, content_type: &str) {
+        self.record_meta_with_cors(url, total_bytes, content_type, CachedCorsHeaders::default());
+    }
+
+    pub fn record_meta_with_cors(
+        &self,
+        url: &str,
+        total_bytes: u64,
+        content_type: &str,
+        cors: CachedCorsHeaders,
+    ) {
+        if total_bytes < PREFETCH_CHUNK_SIZE {
+            return;
+        }
+        let merged_cors = if cors.has_any() {
+            cors
+        } else if let Some(prev) = self.meta.get(url) {
+            prev.cors
+        } else {
+            cors
+        };
+        self.meta.insert(
+            url.to_string(),
+            MediaMeta {
+                total_bytes,
+                content_type: content_type.to_string(),
+                cors: merged_cors,
+            },
+        );
+    }
+
+    pub fn cache_chunk(&self, url: &str, chunk_idx: u64, data: Bytes) {
+        if !data.is_empty() && data.len() as u64 <= PREFETCH_CHUNK_SIZE {
+            self.chunks.insert((url.to_string(), chunk_idx), data);
+        }
+    }
+
+    pub fn cache_hls_segment(&self, url: &str, seg: CachedHlsSegment) {
+        if !seg.data.is_empty() && seg.data.len() <= MAX_HLS_SEGMENT_BYTES {
+            self.hls_segments.insert(url.to_string(), seg);
+        }
+    }
+}
+
+impl Default for MediaAccelerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn parse_range_header(raw: &str) -> Option<(u64, Option<u64>)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("bytes=")?;
+    // Ignore multi-range specs like "0-10,20-30"
+    if rest.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = rest.split_once('-')?;
+    if start_s.trim().is_empty() {
+        return None;
+    }
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = if end_s.trim().is_empty() {
+        None
+    } else {
+        Some(end_s.trim().parse::<u64>().ok()?)
+    };
+    if let Some(e) = end {
+        if e < start {
+            return None;
+        }
+    }
+    Some((start, end))
+}
+
+pub fn parse_content_range(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    if total_part.trim() == "*" {
+        return None;
+    }
+    let total = total_part.trim().parse::<u64>().ok()?;
+    let (s, e) = range_part.split_once('-')?;
+    let start = s.trim().parse::<u64>().ok()?;
+    let end = e.trim().parse::<u64>().ok()?;
+    Some((start, end, total))
+}
+
+pub fn is_media_url(raw_url: &str) -> bool {
+    let path = Url::parse(raw_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| raw_url.to_ascii_lowercase());
+    path.ends_with(".mp4")
+        || path.ends_with(".webm")
+        || path.ends_with(".m4v")
+        || path.ends_with(".m4s")
+        || path.ends_with(".ts")
+        || path.ends_with(".m3u8")
+        || path.ends_with(".mkv")
+}
+
+pub fn is_video_content_type(ct: &str) -> bool {
+    let lower = ct.to_ascii_lowercase();
+    lower.starts_with("video/")
+        || lower.contains("application/vnd.apple.mpegurl")
+        || lower.contains("application/x-mpegurl")
+}
+
+pub fn is_hls_playlist(raw_url: &str, ct: &str) -> bool {
+    let lower_ct = ct.to_ascii_lowercase();
+    let path = Url::parse(raw_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    lower_ct.contains("mpegurl") || path.ends_with(".m3u8")
+}
+
+pub fn detect_drm_in_m3u8(body: &str) -> bool {
+    let upper = body.to_ascii_uppercase();
+    upper.contains("METHOD=SAMPLE-AES")
+        || upper.contains("METHOD=SAMPLE-AES-CTR")
+        || upper.contains("METHOD=SAMPLE-AES-CENC")
+        || upper.contains("EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED") // Widevine
+        || upper.contains("9A04F079-9840-4286-AB92-E65BE0885F95") // PlayReady
+        || upper.contains("SKD://") // FairPlay
+}
+
+pub fn extract_hls_segment_urls(base_url: &str, m3u8_text: &str, limit: usize) -> Vec<String> {
+    let Ok(base) = Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in m3u8_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Only prefetch media segments, skip sub-playlists (.m3u8)
+        if let Ok(resolved) = base.join(trimmed) {
+            let p = resolved.path().to_ascii_lowercase();
+            if !p.ends_with(".m3u8") {
+                out.push(resolved.to_string());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn is_hls_segment_url(raw_url: &str) -> bool {
+    let path = Url::parse(raw_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    path.ends_with(".ts") || path.ends_with(".m4s")
+}
+
+/// Reorders an HLS master playlist so the variant matching (or closest below) `target_height`
+/// sits first, while keeping all other quality levels available in the player menu.
+pub fn reorder_hls_master_for_height(m3u8_text: &str, target_height: u32) -> Option<String> {
+    if target_height == 0 || !m3u8_text.contains("#EXT-X-STREAM-INF") {
+        return None;
+    }
+
+    let lines: Vec<&str> = m3u8_text.lines().collect();
+    let mut prefix: Vec<String> = Vec::new();
+    let mut suffix: Vec<String> = Vec::new();
+
+    struct VariantBlock {
+        height: Option<u32>,
+        bandwidth: u64,
+        lines: Vec<String>,
+    }
+
+    let mut variants: Vec<VariantBlock> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("#EXT-X-STREAM-INF:") {
+            let stream_inf_line = trimmed;
+            let mut block_lines = vec![lines[i].to_string()];
+            i += 1;
+            let mut uri_line = "";
+            while i < lines.len() {
+                let next_trim = lines[i].trim();
+                block_lines.push(lines[i].to_string());
+                i += 1;
+                if !next_trim.is_empty() && !next_trim.starts_with('#') {
+                    uri_line = next_trim;
+                    break;
+                }
+            }
+            let (height, bandwidth) = parse_stream_inf_attrs(stream_inf_line, uri_line);
+            variants.push(VariantBlock {
+                height,
+                bandwidth,
+                lines: block_lines,
+            });
+        } else if variants.is_empty() {
+            prefix.push(lines[i].to_string());
+            i += 1;
+        } else {
+            suffix.push(lines[i].to_string());
+            i += 1;
+        }
+    }
+
+    if variants.len() < 2 {
+        return None;
+    }
+
+    let best_idx = variants
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| variant_rank(v.height, v.bandwidth, target_height))
+        .map(|(idx, _)| idx)?;
+
+    if best_idx == 0 {
+        return None;
+    }
+
+    let winner = variants.remove(best_idx);
+    variants.insert(0, winner);
+
+    let mut out = Vec::new();
+    out.extend(prefix);
+    for v in variants {
+        out.extend(v.lines);
+    }
+    out.extend(suffix);
+    let mut joined = out.join("\n");
+    if m3u8_text.ends_with('\n') {
+        joined.push('\n');
+    }
+    Some(joined)
+}
+
+fn variant_rank(height: Option<u32>, bandwidth: u64, target: u32) -> (u8, u32, std::cmp::Reverse<u64>) {
+    match height {
+        Some(h) if h == target => (0, 0, std::cmp::Reverse(bandwidth)),
+        Some(h) if h < target => (1, target - h, std::cmp::Reverse(bandwidth)),
+        Some(h) => (2, h - target, std::cmp::Reverse(bandwidth)),
+        None => (3, u32::MAX, std::cmp::Reverse(bandwidth)),
+    }
+}
+
+fn parse_height_hint(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    for &h in &[2160u32, 1440, 1080, 720, 540, 480, 360, 240] {
+        let needle = h.to_string();
+        let nb = needle.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = text[search_from..].find(&needle) {
+            let pos = search_from + rel;
+            let prev_is_digit = pos > 0 && bytes[pos - 1].is_ascii_digit();
+            let after = pos + nb.len();
+            let next_is_digit = after < bytes.len() && bytes[after].is_ascii_digit();
+            if !prev_is_digit && !next_is_digit {
+                return Some(h);
+            }
+            search_from = pos + nb.len();
+        }
+    }
+    None
+}
+
+fn parse_stream_inf_attrs(line: &str, uri_line: &str) -> (Option<u32>, u64) {
+    let upper = line.to_ascii_uppercase();
+    let mut height = None;
+    if let Some(pos) = upper.find("RESOLUTION=") {
+        let rest = &upper[pos + "RESOLUTION=".len()..];
+        let token = rest.split([',', ' ', '\t']).next().unwrap_or("");
+        if let Some((_, h_str)) = token.split_once('X') {
+            height = h_str.trim().parse::<u32>().ok();
+        }
+    }
+    if height.is_none() {
+        if let Some(pos) = upper.find("NAME=") {
+            let rest = &upper[pos + "NAME=".len()..];
+            let token = rest.split(',').next().unwrap_or("").trim();
+            height = parse_height_hint(token);
+        }
+    }
+    if height.is_none() && !uri_line.is_empty() {
+        height = parse_height_hint(uri_line);
+    }
+    let mut bandwidth = 0u64;
+    if let Some(pos) = upper.find("BANDWIDTH=") {
+        let rest = &upper[pos + "BANDWIDTH=".len()..];
+        let token = rest.split([',', ' ', '\t']).next().unwrap_or("");
+        bandwidth = token.trim().parse::<u64>().unwrap_or(0);
+    }
+    (height, bandwidth)
+}
+
+pub fn spawn_range_prefetch(
+    accel: Arc<MediaAccelerator>,
+    url: String,
+    start_chunk_idx: u64,
+    total_bytes: u64,
+    headers: RequestContextHeaders,
+    socks_upstream: Option<String>,
+) {
+    let max_chunk_idx = (total_bytes.saturating_sub(1)) / PREFETCH_CHUNK_SIZE;
+    for offset in 1..=PREFETCH_AHEAD_CHUNKS {
+        let idx = start_chunk_idx + offset;
+        if idx > max_chunk_idx {
+            break;
+        }
+        let key = (url.clone(), idx);
+        if accel.chunks.get(&key).is_some() || !accel.in_flight_chunks.insert(key.clone()) {
+            continue;
+        }
+        let accel_c = Arc::clone(&accel);
+        let url_c = url.clone();
+        let hdrs_c = headers.clone();
+        let socks_c = socks_upstream.clone();
+        tokio::spawn(async move {
+            if let Ok(_permit) = accel_c.range_prefetch_sem.acquire().await {
+                let stale = accel_c
+                    .latest_chunk_per_url
+                    .get(&url_c)
+                    .map(|cur| idx <= *cur || idx > *cur + PREFETCH_AHEAD_CHUNKS)
+                    .unwrap_or(false);
+                if !stale {
+                    let byte_start = idx * PREFETCH_CHUNK_SIZE;
+                    let byte_end = ((idx + 1) * PREFETCH_CHUNK_SIZE - 1).min(total_bytes - 1);
+                    let expected_len = byte_end - byte_start + 1;
+                    let range_val = format!("bytes={byte_start}-{byte_end}");
+                    if let Ok(resp) = crate::proxy::fetch_upstream_simple(
+                        "GET",
+                        &url_c,
+                        Some(&range_val),
+                        &hdrs_c,
+                        socks_c.as_deref(),
+                    )
+                    .await
+                    {
+                        if resp.status == 206 {
+                            if let Some((cs, ce, ct_total)) =
+                                resp.content_range.as_deref().and_then(parse_content_range)
+                            {
+                                if cs == byte_start
+                                    && ce >= cs
+                                    && (ce - cs + 1) == expected_len
+                                    && resp.body.len() as u64 == expected_len
+                                {
+                                    accel_c.cache_chunk(&url_c, idx, resp.body);
+                                    if resp.cors.has_any() {
+                                        let ct = resp
+                                            .content_type
+                                            .unwrap_or_else(|| "video/mp4".to_string());
+                                        accel_c.record_meta_with_cors(
+                                            &url_c,
+                                            ct_total,
+                                            &ct,
+                                            resp.cors,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            accel_c.in_flight_chunks.remove(&(url_c, idx));
+        });
+    }
+}
+
+pub fn spawn_hls_prefetch(
+    accel: Arc<MediaAccelerator>,
+    segment_urls: Vec<String>,
+    headers: RequestContextHeaders,
+    socks_upstream: Option<String>,
+) {
+    for seg_url in segment_urls {
+        if accel.hls_segments.get(&seg_url).is_some()
+            || !accel.in_flight_hls.insert(seg_url.clone())
+        {
+            continue;
+        }
+        let accel_c = Arc::clone(&accel);
+        let hdrs_c = headers.clone();
+        let socks_c = socks_upstream.clone();
+        tokio::spawn(async move {
+            if let Ok(_permit) = accel_c.hls_prefetch_sem.acquire().await {
+                if let Ok(resp) = crate::proxy::fetch_upstream_simple(
+                    "GET",
+                    &seg_url,
+                    None,
+                    &hdrs_c,
+                    socks_c.as_deref(),
+                )
+                .await
+                {
+                    if resp.status == 200 && resp.body.len() <= MAX_HLS_SEGMENT_BYTES {
+                        let ct = resp
+                            .content_type
+                            .unwrap_or_else(|| "video/mp2t".to_string());
+                        accel_c.cache_hls_segment(
+                            &seg_url,
+                            CachedHlsSegment {
+                                content_type: ct,
+                                cors: resp.cors,
+                                data: resp.body,
+                            },
+                        );
+                    }
+                }
+            }
+            accel_c.in_flight_hls.remove(&seg_url);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_hls_master_for_height;
+
+    #[test]
+    fn hls_master_reorders_1080p_using_name_or_uri_when_resolution_missing() {
+        let m3u8 = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=800000,NAME=\"480p\"\n",
+            "low/index.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000\n",
+            "streams/1080p/index.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,NAME=\"720p\"\n",
+            "mid/index.m3u8\n"
+        );
+        let reordered = reorder_hls_master_for_height(m3u8, 1080).expect("should reorder 1080p first");
+        let first_uri = reordered
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+            .unwrap();
+        assert_eq!(first_uri, "streams/1080p/index.m3u8");
+    }
+}

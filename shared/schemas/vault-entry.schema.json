@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VaultEntry",
+  "type": "object",
+  "required": ["id", "origin", "username", "password", "created_at", "updated_at"],
+  "properties": {
+    "id": { "type": "string" },
+    "origin": { "type": "string", "pattern": "^https?://[^/]+$" },
+    "username": { "type": "string" },
+    "password": { "type": "string" },
+    "totp_secret": { "type": ["string", "null"] },
+    "notes": { "type": ["string", "null"] },
+    "created_at": { "type": "string" },
+    "updated_at": { "type": "string" }
+  }
+}
