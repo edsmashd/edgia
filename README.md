@@ -7,11 +7,11 @@
 **A fast, debloated, agent-optimized Windows 11 browser powered by a local Rust privacy shield, perceptual OKLCH dark mode, zero-gap cosmetic ad collapsing, and an encrypted local vault.**
 
 <p align="center">
-  <a href="https://github.com/edsmashd/edgia/releases/tag/v0.1.0">
+  <a href="https://github.com/edsmashd/edgia/releases/latest">
     <img src="docs/launch-poster.jpg" alt="Watch the Edgia Launch Video (Zero ads. Content shunts up.)" width="760">
   </a>
   <br>
-  <em><a href="https://github.com/edsmashd/edgia/releases/tag/v0.1.0">Watch the 1080p 60fps Launch Video &amp; Download Release Assets (v0.1.0)</a></em>
+  <em><a href="https://github.com/edsmashd/edgia/releases/latest">Watch the 1080p 60fps Launch Video &amp; Download Pre-Built Windows 11 Bundle (v0.1.1)</a></em>
 </p>
 
 Edgia hardens Microsoft Edge (`msedge.exe`) on Windows 11 without maintaining a custom Chromium fork or breaking web/call compatibility.
@@ -43,7 +43,10 @@ Edgia hardens Microsoft Edge (`msedge.exe`) on Windows 11 without maintaining a 
    - **Customizable New Tab Page**: Built-in search engine selector (DuckDuckGo, Google, Brave, Kagi, Perplexity, Bing, Startpage, Ecosia, or Custom `%s`), solid colour swatches, 7 offline procedural textures, and compressed local/URL wallpapers with scrim dim and blur.
    - **Minimal Fluent Right-Click Menu & Flick Gestures**: Clean dark context menu with clean link copying (tracking parameters stripped), `Copy image`, `Copy`, plus quick right-click mouse gestures (`↘` close tab, `↖` reopen tab, `←/→` back/forward; hold `Shift + Right-click` anytime for the full Edge menu).
    - **Encrypted Local Vault & Private-Session PIN**: Argon2id + AES-256-GCM credential storage (`vault.enc`), `Zeroizing` RAM buffers, idle auto-lock, and Private/Incognito curtain lock.
-   - **State-Separate Multi-Account Windows**: Dragging a tab into a new window prompts whether to **Keep sign-ins**, move into a persistent **state-separate Edge profile window** (`--profile-directory` via Shield's `/v1/accounts/open`), or open a signed-out **InPrivate** window, with 1-click switching in Control Center → Privacy.
+   - **State-Separate Multi-Account Windows**: Dragging a tab into a new window prompts whether to **Keep sign-ins**, move into a persistent **state-separate Edge profile window** (`--profile-directory` via Shield's `/v1/accounts/open`), or open a signed-out **InPrivate** window, with 1-click switching in Control Center → Privacy and full Create/Rename/Delete management in Settings.
+   - **Live Filter List Auto-Updater & Settings Backup**: Update community DNS/ad/tracker blocklists (`peter-lowe`, `hagezi-light`, `adguard-dns`) from Settings with zero browser restart, and export/import all non-secret settings + Zap rules as JSON (passwords, vault, PINs, API keys, and tokens are never exported).
+   - **Keyboard Shortcuts**: `Alt+Shift+A` (open in separate isolated account window), `Alt+Shift+D` (toggle dark/daylight for current site), `Alt+Shift+Z` (start Zap & Learn picker), `Alt+Shift+L` (lock all Private/Incognito windows).
+   - **Quick-Confirm Pinned Tab Close**: Clicking the toolbar `X` or using the `↘` close gesture on a pinned tab shows a fast 1-click confirmation instead of silently failing or accidentally closing it.
    - **Meet QoS Priority**: Detects active Google Meet calls and pauses background prefetch while boosting browser priority.
 
 ---
@@ -63,12 +66,32 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for full schemas and isolated environme
 
 ## Human Quick Start (Windows 11)
 
-### Prerequisites
+### Option A: 1-Click Magic Installer (Recommended — Zero Rust, Git, or Admin Required)
+
+Open PowerShell on Windows 11 and run:
+
+```powershell
+irm https://raw.githubusercontent.com/edsmashd/edgia/main/install.ps1 | iex
+```
+
+This downloads the pre-built `edgia-win64.zip` from GitHub Releases, verifies its SHA-256 checksum against `checksums.txt`, installs to `%LOCALAPPDATA%\Edgia`, configures CurrentUser policies/CA/shortcuts, and launches Edgia automatically.
+
+Or download **`edgia-win64.zip`** directly from [GitHub Releases](https://github.com/edsmashd/edgia/releases/latest), unzip it, and double-click **`Install-Edgia.cmd`**.
+
+To uninstall cleanly at any time:
+
+```powershell
+& "$env:LOCALAPPDATA\Edgia\install.ps1" -Uninstall
+```
+
+### Option B: Build from Source
+
+#### Prerequisites
 - Windows 11 with Microsoft Edge installed
 - PowerShell 7+ (`pwsh`) or Windows PowerShell 5.1
 - Rust toolchain (`cargo`) with MSVC build tools (for building `shield/`)
 
-### 1. Clone & Build Shield
+#### 1. Clone & Build Shield
 
 ```powershell
 git clone https://github.com/edsmashd/edgia.git
@@ -76,15 +99,10 @@ cd edgia
 cargo build --release --manifest-path shield\Cargo.toml
 ```
 
-### 2. Preview Setup (`-DryRun`)
+#### 2. Preview & Run Guided Setup
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\edgier-setup.ps1 -DryRun
-```
-
-### 3. Run Guided Setup
-
-```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\edgier-setup.ps1 -IncludeAgentShortcut
 ```
 
@@ -92,7 +110,7 @@ Optional flags: `-Scope LocalMachine`, `-SkipPolicies`, `-SkipCA`, `-SkipShortcu
 
 > **InPrivate Note:** To enable Edgia in InPrivate windows, open `edge://extensions`, click **Details** on **Edgia Companion**, and toggle **Allow in InPrivate**.
 
-### 4. Launch Edgia
+#### 3. Launch Edgia
 
 Use the **Edgia** Desktop shortcut, `launcher\edgier.cmd`, or PowerShell:
 

@@ -338,6 +338,45 @@
       </div>
     </section>
 
+    <!-- 5b. Isolated Account Windows -->
+    <section class="card">
+      <h2>Isolated Account Windows</h2>
+      <p class="hint">Run separate state-isolated browser windows (independent cookies, sign-ins, and storage) while sharing Edgia's Shield, extensions, and dark mode.</p>
+      <label class="check">
+        <input id="acct-prompt-toggle" type="checkbox" checked>
+        <span>Ask whether to keep sign-ins or isolate when pulling a tab out into a new window</span>
+      </label>
+      <div class="inline">
+        <input id="acct-new-label" type="text" placeholder="New account label (e.g. Work, Client, Alt)" maxlength="40">
+        <button id="acct-create-btn" class="btn primary">Create &amp; Open Window</button>
+      </div>
+      <div id="acct-list" class="list"></div>
+      <span id="acct-msg" class="msg"></span>
+    </section>
+
+    <!-- 5c. Filter Lists Auto-Updater -->
+    <section class="card">
+      <h2>Shield Filter Lists</h2>
+      <p class="hint">Local DNS/ad/tracker blocklists loaded into Edgia Shield. Update live with zero browser restart.</p>
+      <div id="filter-lists-status" class="list"></div>
+      <div class="actions">
+        <button id="update-filter-lists-btn" class="btn primary">Update Filter Lists Now</button>
+        <span id="filter-lists-msg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- 5d. Backup & Restore Settings -->
+    <section class="card">
+      <h2>Backup &amp; Restore Settings</h2>
+      <p class="hint">Export or restore your site profiles, dark mode exclusions, MITM bypass hosts, New Tab customization, Popup Guard lists, and Zap rules. Passwords, vault entries, PINs, API keys, and auth tokens are never included.</p>
+      <div class="actions">
+        <button id="export-settings-btn" class="btn primary">Export Settings JSON</button>
+        <input id="import-settings-file" type="file" accept=".json">
+        <button id="import-settings-btn" class="btn">Import Settings JSON</button>
+        <span id="backup-msg" class="msg"></span>
+      </div>
+    </section>
+
     <!-- 6. Control API & Test Override -->
     <section class="card">
       <h2>Control API &amp; Test Harness Override</h2>

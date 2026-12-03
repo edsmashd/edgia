@@ -1171,6 +1171,63 @@ function scheduleAutoSyncPinnedTabs() {
       }
     });
   }
+  if (chrome.commands?.onCommand) {
+    chrome.commands.onCommand.addListener(async (command) => {
+      try {
+        if (command === 'lock-private-windows') {
+          await lockAllPrivateWindows();
+          return;
+        }
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!activeTab?.id) return;
+
+        if (command === 'open-separate-account') {
+          const cleanUrl = sanitizeHttpUrlForNewWindow(activeTab.url || activeTab.pendingUrl || '');
+          const ctx = await fetchIsolatedAccountsContext();
+          const payload = {
+            type: 'EDGIER_SHOW_WINDOW_ISOLATE_PROMPT',
+            tabId: activeTab.id,
+            url: cleanUrl || '',
+            accounts: ctx.accounts,
+            currentAccount: ctx.currentAccount,
+            bounds: null
+          };
+          const delivered = await chrome.tabs.sendMessage(activeTab.id, payload).then(() => true).catch(() => false);
+          if (!delivered && chrome.scripting?.executeScript && /^https?:/i.test(String(activeTab.url || ''))) {
+            await chrome.scripting.executeScript({
+              target: { tabId: activeTab.id },
+              files: ['content/window-isolate-prompt.js']
+            }).catch(() => {});
+            await chrome.tabs.sendMessage(activeTab.id, payload).catch(() => {});
+          }
+          return;
+        }
+
+        if (command === 'toggle-site-dark') {
+          let host = '';
+          try {
+            const u = new URL(activeTab.url || '');
+            if (u.protocol === 'http:' || u.protocol === 'https:') host = u.hostname.toLowerCase();
+          } catch {}
+          if (!host) return;
+          const cur = await getDarkExcludedHosts();
+          const isLight = !cur.includes(host);
+          const next = isLight ? [...cur, host] : cur.filter((h) => h !== host);
+          await chrome.storage.local.set({ darkExcludedDomains: next, edgier_dark_excluded: next });
+          apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: next } }).catch(() => {});
+          chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_DARK_REAPPLY' }).catch(() => {});
+          return;
+        }
+
+        if (command === 'start-zap-picker') {
+          chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_START_ZAP' }).catch(() => {});
+        }
+      } catch {
+        // Ignore command errors on privileged tabs
+      }
+    });
+  }
+
   setInterval(() => refreshActionBadge(), 20000);
 
   chrome.storage.onChanged.addListener((changes, areaName) => {

@@ -1180,3 +1180,60 @@ test('Window Isolation Trigger: prompts only for newly torn-out single-tab non-I
   assert.equal(shouldPromptWindowIsolation({ ...base, now: 15_000 }), false);
   assert.equal(shouldPromptWindowIsolation({ ...base, url: 'edge://settings' }), false);
 });
+
+import {
+  BACKUP_FORMAT,
+  BACKUP_VERSION,
+  buildSettingsBackupPayload,
+  validateSettingsBackupPayload
+} from '../shared/settings-backup.js';
+
+test('Settings Backup: round-trips non-secret settings and strips secrets/API keys', () => {
+  const exported = buildSettingsBackupPayload({
+    storageLocal: {
+      edgier_site_profiles: { 'meet.google.com': 'native', 'example.com': 'aggressive' },
+      darkExcludedDomains: ['Docs.Example.com'],
+      edgier_bypass_mitm: ['accounts.google.com'],
+      edgier_nav_guard_enabled: true,
+      edgier_nav_guard_allowlist: ['calendar.google.com'],
+      edgier_nav_guard_denylist: ['bad-ads.example'],
+      edgier_window_isolate_prompt: true,
+      edgier_llm_config: {
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        endpoint: 'https://api.openai.com',
+        apiKey: 'sk-SUPER-SECRET-KEY-12345'
+      },
+      auth_token: 'deadbeef',
+      master_password: 'hunter2',
+      edgier_pin_hash: 'secret-hash'
+    },
+    shieldConfig: {
+      proxy_mode: 'scrub',
+      nrd_threshold_days: 45,
+      preferred_video_height: 1080,
+      startup_pinned_urls: ['https://mail.google.com/', 'javascript:alert(1)']
+    },
+    zapRules: [{ host: 'news.example.com', selector: '.paywall-banner' }]
+  });
+
+  assert.equal(exported.format, BACKUP_FORMAT);
+  assert.equal(exported.version, BACKUP_VERSION);
+  const rawJson = JSON.stringify(exported);
+  assert.equal(rawJson.includes('sk-SUPER-SECRET-KEY-12345'), false);
+  assert.equal(rawJson.includes('deadbeef'), false);
+  assert.equal(rawJson.includes('hunter2'), false);
+  assert.equal(rawJson.includes('secret-hash'), false);
+  assert.deepEqual(exported.shield.startup_pinned_urls, ['https://mail.google.com/']);
+  assert.deepEqual(exported.settings.site_profiles, { 'meet.google.com': 'native' });
+
+  const validated = validateSettingsBackupPayload(rawJson);
+  assert.equal(validated.ok, true);
+  assert.deepEqual(validated.localPatch.darkExcludedDomains, ['docs.example.com']);
+  assert.equal(validated.localPatch.edgier_llm_config.apiKey, '');
+  assert.equal(validated.shieldPatch.nrd_threshold_days, 45);
+  assert.equal(validated.zapRules.length, 1);
+
+  assert.equal(validateSettingsBackupPayload('{bad json').ok, false);
+  assert.equal(validateSettingsBackupPayload({ format: 'wrong', version: 1, settings: {} }).ok, false);
+});

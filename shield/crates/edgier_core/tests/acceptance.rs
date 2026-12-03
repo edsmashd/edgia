@@ -2621,6 +2621,40 @@ async fn isolated_account_profiles_api_lifecycle() {
     let json_who: serde_json::Value = serde_json::from_slice(&body_who).unwrap();
     assert_eq!(json_who["account"]["id"], acct_id);
 
+    // 4b. Rename account via PATCH and verify Preferences updated
+    let (st_bad_rename, _) = send_api(
+        api_addr,
+        Method::PATCH,
+        &format!("/v1/accounts/{acct_id}"),
+        Some(&token),
+        Some(serde_json::json!({ "label": "   " }).to_string()),
+    )
+    .await;
+    assert_eq!(st_bad_rename, StatusCode::BAD_REQUEST);
+
+    let (st_rename, body_rename) = send_api(
+        api_addr,
+        Method::PATCH,
+        &format!("/v1/accounts/{acct_id}"),
+        Some(&token),
+        Some(serde_json::json!({ "label": "Work Studio" }).to_string()),
+    )
+    .await;
+    assert_eq!(st_rename, StatusCode::OK);
+    let json_rename: serde_json::Value = serde_json::from_slice(&body_rename).unwrap();
+    assert_eq!(json_rename["account"]["label"], "Work Studio");
+    let pref_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            dir.path()
+                .join("profile")
+                .join("EdgiaAccount-work")
+                .join("Preferences"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pref_json["profile"]["name"], "Work Studio");
+
     // 5. Delete account cleanly
     let (st_del, _) = send_api(
         api_addr,
@@ -2640,4 +2674,94 @@ async fn isolated_account_profiles_api_lifecycle() {
 
     std::env::remove_var("EDGIER_TEST_NO_SPAWN");
     api_task.abort();
+}
+
+#[tokio::test]
+async fn filter_lists_status_and_hot_reload_update() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = EdgierPaths::from_root(dir.path().to_path_buf());
+    let state = AppState::bootstrap(paths, 0, 0).unwrap();
+    let token = state.auth_token.clone();
+
+    let list_body: &'static [u8] = b"# test list\n||fresh-ad-network.example^\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<hyper::body::Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "text/plain; charset=utf-8")
+                            .body(Full::new(Bytes::from_static(list_body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let (api_addr, api_fut) = bind_api(Arc::clone(&state), SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let api_task = tokio::spawn(api_fut);
+
+    let overrides = edgier_core::protocol::BlocklistOverrides::default();
+    assert!(state
+        .filter_snapshot()
+        .is_blocked_host("fresh-ad-network.example", &overrides)
+        .is_none());
+
+    let (st0, body0) = send_api(
+        api_addr,
+        Method::GET,
+        "/v1/rules/lists/status",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st0, StatusCode::OK);
+    let json0: serde_json::Value = serde_json::from_slice(&body0).unwrap();
+    assert_eq!(json0["lists"].as_array().unwrap().len(), 0);
+
+    std::env::set_var(
+        "EDGIER_TEST_LIST_SOURCES",
+        serde_json::json!({
+            "test-live.txt": format!("http://{srv_addr}/list.txt")
+        })
+        .to_string(),
+    );
+
+    let (st1, body1) = send_api(
+        api_addr,
+        Method::POST,
+        "/v1/rules/lists/update",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let json1: serde_json::Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(json1["ok"], true);
+    assert_eq!(json1["updated"].as_array().unwrap().len(), 1);
+    assert_eq!(json1["lists"].as_array().unwrap().len(), 1);
+    assert_eq!(json1["lists"][0]["name"], "test-live.txt");
+
+    // Hot-reloaded filter immediately blocks the newly fetched host
+    assert!(state
+        .filter_snapshot()
+        .is_blocked_host("fresh-ad-network.example", &overrides)
+        .is_some());
+
+    std::env::remove_var("EDGIER_TEST_LIST_SOURCES");
+    api_task.abort();
+    srv_handle.abort();
 }

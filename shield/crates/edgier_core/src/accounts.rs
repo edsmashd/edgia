@@ -288,6 +288,50 @@ impl AccountManager {
         Ok(account)
     }
 
+    pub fn rename(
+        &self,
+        profile_root: &Path,
+        id: &str,
+        raw_label: &str,
+    ) -> anyhow::Result<Option<AccountProfile>> {
+        if raw_label.trim().is_empty() {
+            anyhow::bail!("Account name cannot be empty");
+        }
+        let final_label = sanitize_account_label(Some(raw_label), 2);
+        let updated = {
+            let mut guard = self.accounts.write().expect("accounts lock poisoned");
+            let Some(acct) = guard.iter_mut().find(|a| a.id == id) else {
+                return Ok(None);
+            };
+            acct.label = final_label.clone();
+            let cloned = acct.clone();
+            let bytes = serde_json::to_vec_pretty(&*guard)?;
+            atomic_write(&self.accounts_path, &bytes)?;
+            cloned
+        };
+
+        let pref_path = profile_root.join(&updated.profile_dir).join("Preferences");
+        if pref_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pref_path) {
+                if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(obj) = doc.as_object_mut() {
+                        let profile_obj = obj
+                            .entry("profile")
+                            .or_insert_with(|| json!({}));
+                        if let Some(p) = profile_obj.as_object_mut() {
+                            p.insert("name".to_string(), json!(updated.label));
+                            if let Ok(bytes) = serde_json::to_vec(&doc) {
+                                let _ = atomic_write(&pref_path, &bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Some(updated))
+    }
+
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
         let mut guard = self.accounts.write().expect("accounts lock poisoned");
         let before = guard.len();
