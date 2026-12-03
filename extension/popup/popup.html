@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Edgia Control Center</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <div class="brand-glyph" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+          <path d="M12 2.4L19.6 5.5V11.3C19.6 16.3 16.4 20.1 12 21.7C7.6 20.1 4.4 16.3 4.4 11.3V5.5Z" stroke="#E6E6E6" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M9.4 11.2V9.3A2.6 2.6 0 0 1 14.6 9.3V11.2" stroke="#E6E6E6" stroke-width="1.7" stroke-linecap="round"/>
+          <rect x="8" y="11" width="8" height="5.8" rx="1.4" fill="#4CC2FF"/>
+          <circle cx="12" cy="13.9" r="1" fill="#181818"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1 id="site-title">Edgia Control Center</h1>
+        <div class="status-line">
+          <span id="shield-dot" class="status-dot"></span>
+          <small id="shield-status">Checking shield...</small>
+        </div>
+      </div>
+    </div>
+    <button id="open-options" class="icon-btn" title="Extension settings" aria-label="Settings">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"/>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+      </svg>
+    </button>
+  </header>
+
+  <nav class="pivot" role="tablist" aria-label="Control Center Sections">
+    <button class="pivot-tab active" role="tab" aria-selected="true" data-tab="shield">Shield</button>
+    <button class="pivot-tab" role="tab" aria-selected="false" data-tab="media">Media</button>
+    <button class="pivot-tab" role="tab" aria-selected="false" data-tab="privacy">Privacy</button>
+  </nav>
+
+  <main id="tab-shield" class="tab-pane active" role="tabpanel">
+    <div id="inprivate-banner" class="inprivate-banner hidden" role="status">
+      <span class="inprivate-copy">InPrivate Guard &amp; 1080p default are off &mdash; Enable &ldquo;Allow in InPrivate&rdquo; in Edge</span>
+      <button id="enable-inprivate-btn" class="btn-xs primary" type="button">Enable</button>
+    </div>
+    <section class="group">
+      <div class="stats-strip">
+        <div class="stat"><strong id="s-blocked">0</strong><span>Blocked</span></div>
+        <div class="stat"><strong id="s-ads">0</strong><span>Ads</span></div>
+        <div class="stat"><strong id="s-trackers">0</strong><span>Trackers</span></div>
+        <div class="stat"><strong id="s-saved">0.0</strong><span>Saved KB</span></div>
+      </div>
+      <div class="stats-sub">
+        <span>Scrubbed <strong id="s-scrubbed">0</strong></span>
+        <span class="dot-sep">&middot;</span>
+        <span>CNAMEs <strong id="s-cnames">0</strong></span>
+        <span class="dot-sep">&middot;</span>
+        <span>Quarantined <strong id="s-quarantined">0</strong></span>
+      </div>
+    </section>
+
+    <section class="group" id="site-tuning-group">
+      <div class="group-hdr row-between">
+        <span>Site Protection</span>
+        <div class="site-tuning-actions">
+          <span id="site-key-pill" class="sub-tag">--</span>
+          <button id="site-reload-btn" class="btn-xs primary hidden" type="button">Reload</button>
+        </div>
+      </div>
+      <div class="site-tuning-body">
+        <div id="site-level-segment" class="segmented full-width" role="group" aria-label="Per-site protection level">
+          <button type="button" class="seg-btn active" data-level="aggressive">Aggressive</button>
+          <button type="button" class="seg-btn" data-level="lighter">Lighter</button>
+          <button type="button" class="seg-btn" data-level="normal">Normal</button>
+          <button type="button" class="seg-btn" data-level="native">Native</button>
+        </div>
+        <div id="site-level-desc" class="site-level-desc">Full Shield: ad/tracker blocking, HTML scrub, CNAME &amp; Cookie Hybrid</div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">HTML Scrubbing</span>
+          <span id="toggle-mode-sub" class="setting-sub">Strip tracking scripts and pixels</span>
+        </div>
+        <button id="toggle-mode" class="switch on" role="switch" aria-checked="true" aria-label="Toggle HTML Scrubbing"></button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Popup &amp; Redirect Guard</span>
+          <span id="nav-guard-sub" class="setting-sub">Blocks unsolicited popups; allows clicks &amp; trusted apps</span>
+        </div>
+        <button id="nav-guard-btn" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Popup Guard"></button>
+      </div>
+      <button id="manage-nav-perms" class="setting-row action-row">
+        <div class="setting-copy">
+          <span class="setting-name">Popup &amp; New-Tab Permissions</span>
+          <span id="nav-perms-summary" class="setting-sub">0 allowed &middot; 0 denied</span>
+        </div>
+        <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+      </button>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Google Meet Priority</span>
+          <span id="meet-qos-sub" class="setting-sub">Auto-boost active Meet calls</span>
+        </div>
+        <button id="meet-qos-btn" class="switch" role="switch" aria-checked="false" aria-label="Toggle Google Meet Priority"></button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Site Dark Mode</span>
+          <span id="dark-toggle-sub" class="setting-sub">Global dark active</span>
+        </div>
+        <button id="dark-toggle" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Site Dark Mode"></button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Right-Click Gestures</span>
+          <span id="gestures-sub" class="setting-sub">Flick &#x2198; close &middot; &#x2196; reopen &middot; &larr;/&rarr; nav</span>
+        </div>
+        <button id="gestures-toggle" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Right-Click Gestures"></button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Minimal Right-Click Menu</span>
+          <span id="minmenu-sub" class="setting-sub">Clean Fluent menu (Shift+click for Edge)</span>
+        </div>
+        <button id="minmenu-toggle" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Minimal Right-Click Menu"></button>
+      </div>
+      <button id="zap-btn" class="setting-row action-row">
+        <div class="setting-copy">
+          <span class="setting-name">Zap Page Element</span>
+          <span class="setting-sub">Click any clutter on this page to hide it</span>
+        </div>
+        <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+      </button>
+    </section>
+
+    <section class="group">
+      <div class="group-hdr">Recent Activity</div>
+      <ul id="events-list" class="list compact-list">
+        <li class="muted-row">No blocked activity in this session yet.</li>
+      </ul>
+    </section>
+  </main>
+
+  <main id="tab-media" class="tab-pane" role="tabpanel" hidden>
+    <section class="group">
+      <button id="pick-media-btn" class="setting-row action-row primary-action">
+        <span class="action-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="7"/>
+            <path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>
+          </svg>
+        </span>
+        <div class="setting-copy">
+          <span class="setting-name">Pick Video or Image on Page</span>
+          <span class="setting-sub">Click any player or photo to save for Scarlet</span>
+        </div>
+        <svg class="chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+      </button>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Default Video Quality</span>
+          <span class="setting-sub">Preferred playback and HLS stream resolution</span>
+        </div>
+        <div id="quality-segment" class="segmented" role="group" aria-label="Default video quality">
+          <button type="button" class="seg-btn active" data-height="1080">1080p</button>
+          <button type="button" class="seg-btn" data-height="2160">4K</button>
+          <button type="button" class="seg-btn" data-height="0">Auto</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-hdr">Capture &amp; Screen Recorder</div>
+      <div class="tool-grid">
+        <button id="shot-visible" class="tool-tile">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="12" cy="12" r="3"/></svg>
+          <span>Visible</span>
+        </button>
+        <button id="shot-area" class="tool-tile">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+          <span>Area</span>
+        </button>
+        <button id="shot-full" class="tool-tile">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg>
+          <span>Full Page</span>
+        </button>
+        <button id="open-recorder" class="tool-tile">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="#4CC2FF" stroke="none"/></svg>
+          <span>Record</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-hdr row-between">
+        <span>Detected Streams &amp; Queue</span>
+        <button id="media-refresh" class="link-btn">Refresh</button>
+      </div>
+      <ul id="media-list" class="list">
+        <li class="muted-row">No streams captured on recent tabs yet.</li>
+      </ul>
+      <ul id="downloads-list" class="list hidden"></ul>
+    </section>
+  </main>
+
+  <main id="tab-privacy" class="tab-pane" role="tabpanel" hidden>
+    <section class="group">
+      <div class="group-hdr">Connection &amp; Browser State</div>
+      <div class="diag-row">
+        <span class="diag-label">Connection</span>
+        <span id="page-proto" class="diag-val">--</span>
+      </div>
+      <div class="diag-row">
+        <span class="diag-label">Local Root CA</span>
+        <span id="ca-badge" class="diag-val">--</span>
+      </div>
+      <div class="diag-row">
+        <span class="diag-label">Agent Debug Port</span>
+        <span id="cdp-badge" class="diag-val">Off</span>
+      </div>
+      <div class="diag-row">
+        <span class="diag-label">Default Google</span>
+        <span id="google-email" class="diag-val val-trunc">Not set</span>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-hdr row-between">
+        <span>Default Startup Tabs</span>
+        <span id="startup-pinned-info" class="sub-tag">6 pinned · In memory</span>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Edgia Startup Boost</span>
+          <span id="startup-boost-sub" class="setting-sub">Pre-warm Edgia &amp; pinned apps at sign-in</span>
+        </div>
+        <button id="startup-boost-btn" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Edgia Startup Boost"></button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Background Mode</span>
+          <span id="bg-mode-sub" class="setting-sub">Stay warm when windows close</span>
+        </div>
+        <button id="bg-mode-btn" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Background Mode"></button>
+      </div>
+      <div class="btn-pair">
+        <button id="save-startup-pinned" class="btn">Save Current Pinned</button>
+        <button id="restore-startup-pinned" class="btn">Preload All Now</button>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-hdr row-between">
+        <span>Private Session Lock</span>
+        <span id="private-info" class="sub-tag">Normal window</span>
+      </div>
+      <div class="btn-pair">
+        <button id="mark-private" class="btn">Mark Window Private</button>
+        <button id="lock-private" class="btn">Lock Private Now</button>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-hdr row-between">
+        <span>Local Vault</span>
+        <button id="vault-lock-btn" class="link-btn hidden">Lock Vault</button>
+      </div>
+      <div class="vault-body">
+        <span id="vault-status-text" class="setting-sub">Checking vault...</span>
+        <form id="vault-unlock-form" class="unlock-row hidden">
+          <input id="vault-pw" type="password" placeholder="Master password" autocomplete="off">
+          <button type="submit" class="btn accent">Unlock</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer id="popup-msg" class="msg-bar" aria-live="polite"></footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StatsPayload",
+  "type": "object",
+  "required": [
+    "blocked_total",
+    "ads_blocked",
+    "trackers_blocked",
+    "cnames_uncloaked",
+    "params_stripped",
+    "shadow_scripts_stripped",
+    "quarantined_total",
+    "bytes_saved",
+    "proxy_mode",
+    "ca_trusted",
+    "vault_locked",
+    "recent_events"
+  ],
+  "properties": {
+    "blocked_total": { "type": "integer", "minimum": 0 },
+    "ads_blocked": { "type": "integer", "minimum": 0 },
+    "trackers_blocked": { "type": "integer", "minimum": 0 },
+    "cnames_uncloaked": { "type": "integer", "minimum": 0 },
+    "params_stripped": { "type": "integer", "minimum": 0 },
+    "shadow_scripts_stripped": { "type": "integer", "minimum": 0 },
+    "quarantined_total": { "type": "integer", "minimum": 0 },
+    "bytes_saved": { "type": "integer", "minimum": 0 },
+    "proxy_mode": { "type": "string", "enum": ["scrub", "passthrough"] },
+    "ca_trusted": { "type": "boolean" },
+    "vault_locked": { "type": "boolean" },
+    "socks_upstream": { "type": ["string", "null"] },
+    "recent_events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["ts_ms", "kind", "host", "detail"],
+        "properties": {
+          "ts_ms": { "type": "integer" },
+          "kind": { "type": "string" },
+          "host": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

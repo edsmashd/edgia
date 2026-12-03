@@ -1,0 +1,69 @@
+# Default MITM Passthrough Bypass List (one host or wildcard per line)
+# Loopback & Local Control
+127.0.0.1
+localhost
+::1
+
+# Microsoft / Windows Update / Auth
+*.microsoftonline.com
+login.live.com
+login.microsoft.com
+*.windowsupdate.com
+*.update.microsoft.com
+
+# Google OAuth, Identity, YouTube Media CDN & Real-Time Meet (HTTP/3 + WebRTC)
+*.googlevideo.com
+accounts.google.com
+accounts.youtube.com
+consent.youtube.com
+consent.google.com
+myaccount.google.com
+meet.google.com
+*.meet.google.com
+meetings.googleapis.com
+meet.googleapis.com
+realtime-pa.clients6.google.com
+meetings-pa.clients6.google.com
+chat-pa.clients6.google.com
+workspace-pa.clients6.google.com
+*.l.google.com
+*.1e100.net
+*.webrtc.org
+*.stun.l.google.com
+
+# Fathom AI Note Taker (Meet companion + auth/sync)
+fathom.video
+*.fathom.video
+fathom.us
+*.fathom.us
+fathomhq.com
+*.fathomhq.com
+
+# WAF / Anti-Bot TLS-Attestation Challenges
+*.awswaf.com
+challenges.cloudflare.com
+*.hcaptcha.com
+*.recaptcha.net
+
+# Cert-pinned / High-trust financial & OS examples
+*.apple.com
+*.icloud.com
+*.github.com
+api.github.com
+
+# Trusted Link Redirectors / Shorteners
+t.co
+youtu.be
+lnkd.in
+g.co
+goo.gl
+aka.ms
+redd.it
+out.reddit.com
+bit.ly
+tinyurl.com
+amzn.to
+l.instagram.com
+l.facebook.com
+lm.facebook.com
+l.threads.net

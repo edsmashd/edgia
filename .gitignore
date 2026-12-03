@@ -1,0 +1,23 @@
+# Rust build artifacts
+shield/target/
+**/*.rs.bk
+
+# Node / Playwright benchmarks
+benchmarks/node_modules/
+benchmarks/reports/
+
+# Extension indexer cache & local secrets
+extension/_metadata/
+
+# Local runtime state, secrets, certs, encrypted vaults, temp profiles
+*.enc
+*.key
+*.pem
+*.cer
+*.spki
+auth.token
+.tmp/
+profile/
+test-profile/
+temp-data/
+backups/

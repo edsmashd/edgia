@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en" data-ntp-tone="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>New Tab</title>
+  <link rel="stylesheet" href="newtab.css">
+</head>
+<body>
+  <div id="bg-layer" aria-hidden="true"></div>
+  <div id="bg-scrim" aria-hidden="true"></div>
+
+  <main>
+    <form id="f" autocomplete="off">
+      <input id="q" type="text" placeholder="Search DuckDuckGo or enter URL" autofocus spellcheck="false">
+    </form>
+  </main>
+
+  <button id="ntp-customize-btn" class="ntp-customize-btn" type="button" aria-expanded="false" aria-controls="ntp-drawer" title="Customize New Tab">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+    </svg>
+    <span>Customize</span>
+  </button>
+
+  <aside id="ntp-drawer" class="ntp-drawer" hidden aria-label="Customize New Tab">
+    <div class="drawer-hdr">
+      <h2>Customize New Tab</h2>
+      <button id="ntp-drawer-close" class="icon-close" type="button" aria-label="Close customize panel">&times;</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="drawer-section">
+        <label class="drawer-label" for="ntp-engine">Default Search Engine</label>
+        <select id="ntp-engine"></select>
+        <div id="ntp-custom-wrap" class="custom-url-wrap" hidden>
+          <input id="ntp-custom-url" type="url" placeholder="https://example.com/search?q=%s" spellcheck="false">
+          <small class="hint">Use <code>%s</code> where your search query goes.</small>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <span class="drawer-label">Background</span>
+        <div id="ntp-bg-type" class="segmented" role="group" aria-label="Background style">
+          <button type="button" class="seg-btn active" data-bg-type="color">Colour</button>
+          <button type="button" class="seg-btn" data-bg-type="texture">Texture</button>
+          <button type="button" class="seg-btn" data-bg-type="image">Image</button>
+        </div>
+      </div>
+
+      <div id="ntp-color-panel" class="drawer-section">
+        <span class="drawer-label">Base Colour</span>
+        <div class="color-row">
+          <input id="ntp-color-picker" type="color" value="#181818" aria-label="Pick background colour">
+          <input id="ntp-color-hex" type="text" value="#181818" maxlength="7" spellcheck="false" aria-label="Background hex colour">
+        </div>
+        <div id="ntp-swatches" class="swatch-row"></div>
+      </div>
+
+      <div id="ntp-texture-panel" class="drawer-section" hidden>
+        <span class="drawer-label">Texture Pattern</span>
+        <div id="ntp-texture-grid" class="texture-grid"></div>
+      </div>
+
+      <div id="ntp-image-panel" class="drawer-section" hidden>
+        <span class="drawer-label">Wallpaper Image</span>
+        <label class="file-btn">
+          <span>Upload Image&hellip;</span>
+          <input id="ntp-image-file" type="file" accept="image/*">
+        </label>
+        <input id="ntp-image-url" type="url" placeholder="Or paste https:// image URL..." spellcheck="false">
+        <div class="fit-row">
+          <label class="mini-field">
+            <span>Fit</span>
+            <select id="ntp-image-fit">
+              <option value="cover">Cover</option>
+              <option value="contain">Contain</option>
+              <option value="tile">Tile</option>
+            </select>
+          </label>
+          <button id="ntp-image-clear" class="btn-subtle" type="button">Clear Image</button>
+        </div>
+        <label class="slider-field">
+          <span class="slider-hdr"><span>Dim Scrim</span><strong id="ntp-overlay-val">30%</strong></span>
+          <input id="ntp-overlay" type="range" min="0" max="75" value="30">
+        </label>
+        <label class="slider-field">
+          <span class="slider-hdr"><span>Background Blur</span><strong id="ntp-blur-val">0px</strong></span>
+          <input id="ntp-blur" type="range" min="0" max="20" value="0">
+        </label>
+      </div>
+    </div>
+
+    <div class="drawer-ftr">
+      <div class="drawer-actions">
+        <button id="ntp-reset" class="btn-subtle" type="button">Reset Default</button>
+        <button id="ntp-open-options" class="btn-subtle" type="button">All Settings</button>
+      </div>
+      <div id="ntp-status" class="drawer-status" aria-live="polite"></div>
+    </div>
+  </aside>
+
+  <script type="module" src="newtab.js"></script>
+</body>
+</html>

@@ -1,0 +1,914 @@
+(function initEdgierDarkMode(root) {
+  'use strict';
+
+  function buildOnlyLightCss() {
+    return ':root, html { color-scheme: only light !important; }';
+  }
+
+  function buildVideoPlayerControlsFixCss() {
+    return [
+      '.ytp-progress-list, .ytp-play-progress, .ytp-load-progress {',
+      '  forced-color-adjust: none !important;',
+      '}',
+      '.ytp-progress-list {',
+      '  background-color: rgba(255, 255, 255, 0.25) !important;',
+      '}',
+      '.ytp-load-progress {',
+      '  background-color: #808080 !important;',
+      '}',
+      '.ytp-volume-slider-handle, .ytp-scrubber-button {',
+      '  filter: brightness(2.5) !important;',
+      '}'
+    ].join('\n');
+  }
+
+  function hostMatchesPattern(host, pattern) {
+    if (!host || !pattern) return false;
+    const h = String(host).trim().toLowerCase();
+    let p = String(pattern).trim().toLowerCase();
+    if (!h || !p) return false;
+    if (p.startsWith('*.')) {
+      p = p.slice(2);
+      return h === p || h.endsWith(`.${p}`);
+    }
+    return h === p || h.endsWith(`.${p}`);
+  }
+
+  const PROTECTED_CONTROL_RE = /(::-webkit-slider-thumb|::-moz-range-thumb|::-webkit-slider-runnable-track|::-moz-range-track|::-webkit-media-controls|\.ytp-|\.html5-video-player|\.vjs-|\.plyr|\.jw-|\.shaka-|\.mejs-|volume|scrubber|seek-bar|seekbar|slider-handle|slider-thumb|range-thumb|knob|toggle-thumb|switch-thumb|switch-handle|play-btn|play-button)/i;
+
+  function isProtectedControlSelector(selectorText) {
+    if (!selectorText) return false;
+    return PROTECTED_CONTROL_RE.test(String(selectorText));
+  }
+
+  const exportsObj = {
+    buildOnlyLightCss,
+    buildVideoPlayerControlsFixCss,
+    hostMatchesPattern,
+    isProtectedControlSelector
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportsObj;
+  }
+
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+
+  const colorEngine = root && root.__edgierDarkColor
+    ? root.__edgierDarkColor
+    : (typeof require === 'function' ? require('./dark-color-engine.js') : null);
+
+  if (!colorEngine) return;
+
+  const BASE_STYLE_ID = 'edgier-dark-base-style';
+  const DYNAMIC_STYLE_ID = 'edgier-dark-dynamic-style';
+  const INLINE_STYLE_ID = 'edgier-dark-inline-style';
+  const RESCUE_STYLE_ID = 'edgier-dark-rescue-style';
+  const EXCLUDE_STYLE_ID = 'edgier-dark-exclude-style';
+  const VIDEO_FIX_STYLE_ID = 'edgier-video-controls-fix';
+  const META_ATTR = 'data-edgier-dark-meta';
+  const INLINE_ID_ATTR = 'data-edgier-dk';
+  const FG_RESCUE_ATTR = 'data-edgier-dk-fg';
+  const RESCUE_COLOR_ATTR = 'data-edgier-dk-r';
+
+  const OUR_STYLE_IDS = new Set([
+    BASE_STYLE_ID,
+    DYNAMIC_STYLE_ID,
+    INLINE_STYLE_ID,
+    RESCUE_STYLE_ID,
+    EXCLUDE_STYLE_ID,
+    VIDEO_FIX_STYLE_ID
+  ]);
+
+  const fetchedSheetCache = new Map();
+  const pendingSheetFetches = new Set();
+  const inlineIdMap = new WeakMap();
+  const inlineRawMap = new WeakMap();
+  let inlineCounter = 0;
+
+  let isApplying = false;
+  let isExcluded = false;
+  let isNativeDark = false;
+  let rebuildTimer = null;
+  let observer = null;
+
+  function detectPageAuthoredColorScheme() {
+    const metas = document.querySelectorAll(`meta[name="color-scheme"]:not([${META_ATTR}])`);
+    for (const m of metas) {
+      const val = String(m.getAttribute('content') || '').toLowerCase().trim();
+      if (val && /\bdark\b/.test(val) && !/\blight\b/.test(val)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function removeElById(id) {
+    const el = document.getElementById(id);
+    if (el) el.remove();
+  }
+
+  function ensureStyleEl(id, cssText) {
+    const parent = document.head || document.documentElement;
+    if (!parent) return null;
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = id;
+      parent.appendChild(el);
+    }
+    if (el.textContent !== cssText) {
+      el.textContent = cssText;
+    }
+    return el;
+  }
+
+  function ensureStyleAtEnd(id, cssText) {
+    const parent = document.documentElement || document.head;
+    if (!parent) return null;
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = id;
+    }
+    if (el.textContent !== cssText) {
+      el.textContent = cssText;
+    }
+    if (el.parentNode !== parent || parent.lastElementChild !== el) {
+      parent.appendChild(el);
+    }
+    return el;
+  }
+
+  function setDarkMeta(contentValue) {
+    const parent = document.head || document.documentElement;
+    if (!parent) return;
+    let meta = document.querySelector(`meta[name="color-scheme"][${META_ATTR}="1"]`);
+    if (!contentValue) {
+      if (meta) meta.remove();
+      return;
+    }
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'color-scheme');
+      meta.setAttribute(META_ATTR, '1');
+      if (parent.firstChild) {
+        parent.insertBefore(meta, parent.firstChild);
+      } else {
+        parent.appendChild(meta);
+      }
+    }
+    if (meta.getAttribute('content') !== contentValue) {
+      meta.setAttribute('content', contentValue);
+    }
+  }
+
+  function buildBaseDarkCss() {
+    return [
+      ':where(html, body) {',
+      '  background-color: #15171b;',
+      '  color: #e4e7ec;',
+      '}',
+      ':where(a:any-link) {',
+      '  color: #6cb6ff;',
+      '}',
+      ':where(input, textarea, select) {',
+      '  background-color: #1d2129;',
+      '  color: #e4e7ec;',
+      '  border-color: #3f4756;',
+      '}',
+      ':where(::placeholder) {',
+      '  color: #8c96a6;',
+      '}',
+      ':where(hr) {',
+      '  border-color: #39404d;',
+      '}',
+      `[${FG_RESCUE_ATTR}="dark"] {`,
+      '  color: #14161a !important;',
+      '}',
+      `[${FG_RESCUE_ATTR}="light"] {`,
+      '  color: #e4e7ec !important;',
+      '}',
+      `[${FG_RESCUE_ATTR}="light-boost"] {`,
+      '  color: #e4e7ec !important;',
+      '  opacity: 0.94 !important;',
+      '}',
+      'img, video, canvas, picture, svg image {',
+      '  filter: none !important;',
+      '}'
+    ].join('\n');
+  }
+
+  function sampleOpaqueComputedBg(el) {
+    if (!el) return null;
+    const cs = window.getComputedStyle(el);
+    if (!cs) return null;
+    const bg = colorEngine.parseCssColor(cs.backgroundColor);
+    if (bg && bg.a >= 0.5) return bg;
+    return null;
+  }
+
+  function detectNativeDarkPage() {
+    if (detectPageAuthoredColorScheme()) return true;
+    const rootEl = document.documentElement;
+    if (!rootEl) return false;
+
+    // Respect explicit framework dark theme markers only if styled dark
+    const baseEl = document.getElementById(BASE_STYLE_ID);
+    const dynEl = document.getElementById(DYNAMIC_STYLE_ID);
+    const inlEl = document.getElementById(INLINE_STYLE_ID);
+    const resEl = document.getElementById(RESCUE_STYLE_ID);
+    const prevBase = baseEl && baseEl.sheet ? baseEl.sheet.disabled : false;
+    const prevDyn = dynEl && dynEl.sheet ? dynEl.sheet.disabled : false;
+    const prevInl = inlEl && inlEl.sheet ? inlEl.sheet.disabled : false;
+    const prevRes = resEl && resEl.sheet ? resEl.sheet.disabled : false;
+
+    if (baseEl && baseEl.sheet) baseEl.sheet.disabled = true;
+    if (dynEl && dynEl.sheet) dynEl.sheet.disabled = true;
+    if (inlEl && inlEl.sheet) inlEl.sheet.disabled = true;
+    if (resEl && resEl.sheet) resEl.sheet.disabled = true;
+
+    let nativeDark = false;
+    try {
+      const body = document.body;
+      const rootScheme = String(window.getComputedStyle(rootEl).colorScheme || '').toLowerCase();
+      const bodyBg = sampleOpaqueComputedBg(body);
+      const htmlBg = sampleOpaqueComputedBg(rootEl);
+      let effectiveBg = bodyBg || htmlBg;
+
+      if (!effectiveBg && body) {
+        const candidates = body.querySelectorAll(':scope > div, :scope > main, :scope > section, ytd-app, #__next, #root, #app, .app, main, [role="main"]');
+        let bestArea = 0;
+        const limit = Math.min(candidates.length, 10);
+        for (let i = 0; i < limit; i++) {
+          const el = candidates[i];
+          const rect = el.getBoundingClientRect();
+          const area = rect.width * rect.height;
+          if (area > bestArea && area >= 20000) {
+            const c = sampleOpaqueComputedBg(el);
+            if (c) {
+              bestArea = area;
+              effectiveBg = c;
+            }
+          }
+        }
+      }
+
+      const explicitDarkAttr = rootEl.hasAttribute('dark') ||
+        rootEl.classList.contains('dark') ||
+        rootEl.getAttribute('data-theme') === 'dark' ||
+        rootEl.getAttribute('data-color-mode') === 'dark' ||
+        Boolean(body && body.classList.contains('dark'));
+
+      if (effectiveBg && colorEngine.isColorAlreadyDark(effectiveBg)) {
+        const textSampleEl = body || rootEl;
+        const textColor = colorEngine.parseCssColor(window.getComputedStyle(textSampleEl).color);
+        if (!textColor) {
+          nativeDark = true;
+        } else {
+          const textL = colorEngine.rgbToOklch(textColor.r, textColor.g, textColor.b).L;
+          // Dark background with light/neutral readable text indicates genuine dark site
+          nativeDark = textL >= 0.52 || explicitDarkAttr;
+        }
+      } else if (!effectiveBg && rootScheme.includes('dark') && !rootScheme.includes('light') && !document.querySelector(`meta[${META_ATTR}]`)) {
+        nativeDark = true;
+      } else if (!effectiveBg && explicitDarkAttr) {
+        nativeDark = true;
+      }
+    } catch {
+      nativeDark = false;
+    } finally {
+      if (baseEl && baseEl.sheet) baseEl.sheet.disabled = prevBase;
+      if (dynEl && dynEl.sheet) dynEl.sheet.disabled = prevDyn;
+      if (inlEl && inlEl.sheet) inlEl.sheet.disabled = prevInl;
+      if (resEl && resEl.sheet) resEl.sheet.disabled = prevRes;
+    }
+
+    return nativeDark;
+  }
+
+  function transformStyleDeclarations(style, forceImportant = false) {
+    if (!style || style.length === 0) return '';
+    const decls = [];
+    const seen = new Set();
+
+    function pushDecl(prop, val, priority) {
+      if (!val || seen.has(prop)) return;
+      seen.add(prop);
+      const isImp = forceImportant || priority === 'important';
+      decls.push(`${prop}: ${val}${isImp ? ' !important' : ''};`);
+    }
+
+    // 1. Rewrite CSS custom properties matching color/surface/border/text/shadow roles
+    for (let i = 0; i < style.length; i++) {
+      const prop = style[i];
+      if (!prop || !prop.startsWith('--')) continue;
+      const role = colorEngine.inferCustomPropRole(prop);
+      if (!role) continue;
+      const rawVal = style.getPropertyValue(prop);
+      if (!rawVal || !rawVal.trim()) continue;
+      const nextVal = colorEngine.transformCssValue(rawVal, role);
+      if (nextVal && nextVal !== rawVal.trim()) {
+        pushDecl(prop, nextVal, style.getPropertyPriority(prop));
+      }
+    }
+
+    // 2. Paired surface + foreground contrast guard for same-rule buttons/badges/banners
+    const rawBg = style.getPropertyValue('background-color');
+    const rawFg = style.getPropertyValue('color');
+    const bgParsedOrig = rawBg ? colorEngine.parseCssColor(rawBg) : null;
+    const fgParsedOrig = rawFg ? colorEngine.parseCssColor(rawFg) : null;
+
+    let outBg = null;
+    let outFg = null;
+
+    if (bgParsedOrig && bgParsedOrig.a > 0.004) {
+      outBg = colorEngine.transformSurfaceColor(rawBg);
+    } else if (rawBg && /\bvar\(/i.test(rawBg)) {
+      const nextVarBg = colorEngine.transformCssValue(rawBg, 'surface');
+      if (nextVarBg && nextVarBg !== rawBg.trim()) outBg = nextVarBg;
+    }
+    if (fgParsedOrig && fgParsedOrig.a > 0.004) {
+      outFg = colorEngine.transformForegroundColor(rawFg);
+    } else if (rawFg && /\bvar\(/i.test(rawFg)) {
+      const nextVarFg = colorEngine.transformCssValue(rawFg, 'foreground');
+      if (nextVarFg && nextVarFg !== rawFg.trim()) outFg = nextVarFg;
+    }
+
+    if (outBg && outFg && bgParsedOrig && fgParsedOrig && bgParsedOrig.a >= 0.85 && fgParsedOrig.a >= 0.85) {
+      const pNewBg = colorEngine.parseCssColor(outBg);
+      const pNewFg = colorEngine.parseCssColor(outFg);
+      if (pNewBg && pNewFg && colorEngine.contrastRatio(pNewFg, pNewBg) < 4.5) {
+        const origBgOklch = colorEngine.rgbToOklch(bgParsedOrig.r, bgParsedOrig.g, bgParsedOrig.b);
+        const origFgOklch = colorEngine.rgbToOklch(fgParsedOrig.r, fgParsedOrig.g, fgParsedOrig.b);
+        const newBgOklch = colorEngine.rgbToOklch(pNewBg.r, pNewBg.g, pNewBg.b);
+
+        if (origFgOklch.L < 0.42 && origBgOklch.C >= 0.10 && origBgOklch.L >= 0.68) {
+          // Bright saturated button intentionally using dark ink (e.g. #f59e0b amber + #111 text)
+          const darkInk = { r: 20, g: 22, b: 26, a: fgParsedOrig.a };
+          const brightRgb = colorEngine.oklchToRgb(
+            Math.max(origBgOklch.L * 0.94, 0.70),
+            origBgOklch.C,
+            origBgOklch.h
+          );
+          if (colorEngine.contrastRatio(darkInk, brightRgb) >= 4.5) {
+            outBg = colorEngine.formatRgba(brightRgb.r, brightRgb.g, brightRgb.b, bgParsedOrig.a);
+            outFg = colorEngine.formatRgba(darkInk.r, darkInk.g, darkInk.b, darkInk.a);
+          }
+        } else if (newBgOklch.C >= 0.06) {
+          // Saturated CTA with light text: step background L down just enough for >= 4.5:1 readability
+          let lo = 0.24;
+          let hi = newBgOklch.L;
+          let bestRgb = pNewBg;
+          for (let step = 0; step < 10; step++) {
+            const mid = (lo + hi) * 0.5;
+            const cand = colorEngine.oklchToRgb(mid, newBgOklch.C, newBgOklch.h);
+            if (colorEngine.contrastRatio(pNewFg, cand) >= 4.55) {
+              bestRgb = cand;
+              lo = mid;
+            } else {
+              hi = mid;
+            }
+          }
+          outBg = colorEngine.formatRgba(bestRgb.r, bestRgb.g, bestRgb.b, bgParsedOrig.a);
+        }
+      }
+    }
+
+    if (outBg) {
+      pushDecl('background-color', outBg, style.getPropertyPriority('background-color'));
+    }
+    if (outFg) {
+      pushDecl('color', outFg, style.getPropertyPriority('color'));
+    }
+
+    // 3. Background gradients (never touch url(...) images)
+    const bgImg = style.getPropertyValue('background-image');
+    if (bgImg && /gradient\(/i.test(bgImg) && !/\burl\(/i.test(bgImg)) {
+      const nextImg = colorEngine.transformCssValue(bgImg, 'surface');
+      if (nextImg && nextImg !== bgImg.trim()) {
+        pushDecl('background-image', nextImg, style.getPropertyPriority('background-image'));
+      }
+    }
+
+    // 4. Borders, outline, caret, text decoration, column rule
+    // Protect CSS triangle flourishes (0px box using transparent + solid borders)
+    const widthVal = style.getPropertyValue('width').trim();
+    const heightVal = style.getPropertyValue('height').trim();
+    const borderSideVals = [
+      style.getPropertyValue('border-top-color'),
+      style.getPropertyValue('border-right-color'),
+      style.getPropertyValue('border-bottom-color'),
+      style.getPropertyValue('border-left-color')
+    ];
+    const hasTransparentBorder = borderSideVals.some((v) => {
+      if (!v) return false;
+      const p = colorEngine.parseCssColor(v);
+      return v.trim().toLowerCase() === 'transparent' || (p && p.a <= 0.004);
+    });
+    const isCssTriangle = (widthVal === '0px' || heightVal === '0px') && hasTransparentBorder;
+
+    if (!isCssTriangle) {
+      const borderSides = [
+        'border-top-color',
+        'border-right-color',
+        'border-bottom-color',
+        'border-left-color'
+      ];
+      for (const side of borderSides) {
+        const rawSide = style.getPropertyValue(side);
+        const parsedSide = rawSide ? colorEngine.parseCssColor(rawSide) : null;
+        if (parsedSide && parsedSide.a > 0.004) {
+          pushDecl(side, colorEngine.transformBorderColor(rawSide), style.getPropertyPriority(side));
+        }
+      }
+    }
+
+    const extraBorderProps = ['outline-color', 'column-rule-color'];
+    for (const prop of extraBorderProps) {
+      const raw = style.getPropertyValue(prop);
+      const parsed = raw ? colorEngine.parseCssColor(raw) : null;
+      if (parsed && parsed.a > 0.004) {
+        pushDecl(prop, colorEngine.transformBorderColor(raw), style.getPropertyPriority(prop));
+      }
+    }
+
+    const extraFgProps = ['caret-color', 'text-decoration-color'];
+    for (const prop of extraFgProps) {
+      const raw = style.getPropertyValue(prop);
+      const parsed = raw ? colorEngine.parseCssColor(raw) : null;
+      if (parsed && parsed.a > 0.004) {
+        pushDecl(prop, colorEngine.transformForegroundColor(raw), style.getPropertyPriority(prop));
+      }
+    }
+
+    // SVG icon fill/stroke: lift dark monochrome ink (#000/#222) so icons remain visible, leave colored flourishes & white strokes intact
+    for (const svgProp of ['fill', 'stroke']) {
+      const raw = style.getPropertyValue(svgProp);
+      if (raw && colorEngine.isDarkNeutralInk(raw)) {
+        pushDecl(svgProp, '#d8dde6', style.getPropertyPriority(svgProp));
+      }
+    }
+
+    // 5. Shadows
+    const boxShadow = style.getPropertyValue('box-shadow');
+    if (boxShadow && boxShadow !== 'none') {
+      const nextShadow = colorEngine.transformShadowValue(boxShadow);
+      if (nextShadow && nextShadow !== boxShadow.trim()) {
+        pushDecl('box-shadow', nextShadow, style.getPropertyPriority('box-shadow'));
+      }
+    }
+    const textShadow = style.getPropertyValue('text-shadow');
+    if (textShadow && textShadow !== 'none') {
+      const nextTextShadow = colorEngine.transformShadowValue(textShadow);
+      if (nextTextShadow && nextTextShadow !== textShadow.trim()) {
+        pushDecl('text-shadow', nextTextShadow, style.getPropertyPriority('text-shadow'));
+      }
+    }
+
+    return decls.join(' ');
+  }
+
+  function selectorTargetsOnlyMedia(selectorText) {
+    if (!selectorText) return false;
+    const parts = selectorText.split(',').map((s) => s.trim()).filter(Boolean);
+    if (!parts.length) return false;
+    return parts.every((part) => /^(?:img|video|canvas|picture)$/i.test(part));
+  }
+
+  function collectRulesFromList(ruleList, outChunks) {
+    if (!ruleList) return;
+    for (let i = 0; i < ruleList.length; i++) {
+      const rule = ruleList[i];
+      if (!rule) continue;
+      if (rule.type === 3) {
+        // CSSImportRule
+        try {
+          if (rule.styleSheet && rule.styleSheet.cssRules) {
+            collectRulesFromList(rule.styleSheet.cssRules, outChunks);
+          }
+        } catch {
+          if (rule.href) {
+            const cachedImport = fetchedSheetCache.get(rule.href);
+            if (cachedImport) {
+              try {
+                collectRulesFromList(cachedImport.cssRules, outChunks);
+              } catch {
+                // ignore
+              }
+            } else if (cachedImport === undefined) {
+              requestRemoteSheetCss(rule.href);
+            }
+          }
+        }
+        continue;
+      }
+      if (rule.type === 1) {
+        // CSSStyleRule
+        const sel = rule.selectorText;
+        if (!sel || selectorTargetsOnlyMedia(sel) || isProtectedControlSelector(sel)) continue;
+        const body = transformStyleDeclarations(rule.style);
+        if (body) {
+          outChunks.push(`${sel} { ${body} }`);
+        }
+      } else if (rule.type === 4) {
+        // CSSMediaRule
+        const cond = rule.conditionText || rule.media?.mediaText || '';
+        if (cond && /\bprint\b/i.test(cond)) continue;
+        if (cond && /\bprefers-color-scheme:\s*dark\b/i.test(cond)) continue;
+        const inner = [];
+        collectRulesFromList(rule.cssRules, inner);
+        if (inner.length) {
+          outChunks.push(cond ? `@media ${cond} {\n${inner.join('\n')}\n}` : inner.join('\n'));
+        }
+      } else if (rule.cssRules) {
+        // Supports / Layer / Container rules
+        const inner = [];
+        collectRulesFromList(rule.cssRules, inner);
+        if (inner.length) {
+          if (typeof CSSSupportsRule !== 'undefined' && rule instanceof CSSSupportsRule && rule.conditionText) {
+            outChunks.push(`@supports ${rule.conditionText} {\n${inner.join('\n')}\n}`);
+          } else {
+            outChunks.push(inner.join('\n'));
+          }
+        }
+      }
+    }
+  }
+
+  function requestRemoteSheetCss(href) {
+    if (!href || fetchedSheetCache.has(href) || pendingSheetFetches.has(href)) return;
+    if (!chrome?.runtime?.sendMessage) return;
+    pendingSheetFetches.add(href);
+    try {
+      chrome.runtime.sendMessage({ type: 'EDGIER_FETCH_CSS_TEXT', url: href }, (resp) => {
+        pendingSheetFetches.delete(href);
+        if (chrome.runtime.lastError) {
+          fetchedSheetCache.set(href, null);
+          return;
+        }
+        if (resp && resp.ok && typeof resp.cssText === 'string') {
+          try {
+            const parsedSheet = new CSSStyleSheet();
+            parsedSheet.replaceSync(resp.cssText);
+            fetchedSheetCache.set(href, parsedSheet);
+            scheduleRebuild();
+            return;
+          } catch {
+            fetchedSheetCache.set(href, null);
+          }
+        } else {
+          fetchedSheetCache.set(href, null);
+        }
+      });
+    } catch {
+      pendingSheetFetches.delete(href);
+    }
+  }
+
+  function resolveEffectiveBgColor(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const bg = colorEngine.parseCssColor(window.getComputedStyle(cur).backgroundColor);
+      if (bg && bg.a >= 0.65) return bg;
+      cur = cur.parentElement;
+    }
+    return { r: 21, g: 23, b: 27, a: 1 };
+  }
+
+  function hasDirectText(el) {
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const ch = el.childNodes[i];
+      if (ch.nodeType === 3 && ch.nodeValue && ch.nodeValue.trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function runComputedContrastRescue() {
+    if (!document.body) {
+      removeElById(RESCUE_STYLE_ID);
+      return;
+    }
+    const targets = document.body.querySelectorAll(
+      'p, li, td, th, dt, dd, h1, h2, h3, h4, h5, h6, a, button, [role="button"], label, small, strong, em, blockquote, code, pre, input, select, textarea, span, div, .badge, .pill, .tag, .alert, .banner'
+    );
+    const limit = Math.min(targets.length, 600);
+    const rescueColorBuckets = new Map();
+    const rescueRules = [];
+
+    for (let i = 0; i < limit; i++) {
+      const el = targets[i];
+      if (!el || el.closest('[data-edgier-no-dark]')) continue;
+      if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls')) continue;
+      if (el.tagName === 'DIV' && !hasDirectText(el)) continue;
+
+      if (el.hasAttribute(FG_RESCUE_ATTR)) el.removeAttribute(FG_RESCUE_ATTR);
+      if (el.hasAttribute(RESCUE_COLOR_ATTR)) el.removeAttribute(RESCUE_COLOR_ATTR);
+
+      const cs = window.getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
+      const txt = (el.value || el.textContent || '').trim();
+      if (!txt) continue;
+
+      const fg = colorEngine.parseCssColor(cs.color);
+      const bg = resolveEffectiveBgColor(el);
+      if (!fg || !bg) continue;
+
+      const opacity = parseFloat(cs.opacity);
+      const effFg = colorEngine.blendRgbaOverBg(fg, bg, Number.isFinite(opacity) ? opacity : 1);
+      if (colorEngine.contrastRatio(effFg, bg) >= 4.5) continue;
+
+      if (Number.isFinite(opacity) && opacity < 0.80 && colorEngine.relativeLuminance(bg.r, bg.g, bg.b) < 0.25) {
+        el.setAttribute(FG_RESCUE_ATTR, 'light-boost');
+        continue;
+      }
+
+      const rescued = colorEngine.ensureReadableForeground(fg, bg, 4.7);
+      if (!rescued) continue;
+      if (rescued === '#e4e7ec') {
+        el.setAttribute(FG_RESCUE_ATTR, 'light');
+      } else if (rescued === '#14161a') {
+        el.setAttribute(FG_RESCUE_ATTR, 'dark');
+      } else {
+        let bucket = rescueColorBuckets.get(rescued);
+        if (bucket === undefined) {
+          bucket = String(rescueColorBuckets.size);
+          rescueColorBuckets.set(rescued, bucket);
+          rescueRules.push(`[${RESCUE_COLOR_ATTR}="${bucket}"] { color: ${rescued} !important; }`);
+        }
+        el.setAttribute(RESCUE_COLOR_ATTR, bucket);
+      }
+    }
+
+    if (rescueRules.length) {
+      ensureStyleAtEnd(RESCUE_STYLE_ID, rescueRules.join('\n'));
+    } else {
+      removeElById(RESCUE_STYLE_ID);
+    }
+  }
+
+  function rebuildInlineStyles() {
+    if (!document.body) {
+      removeElById(INLINE_STYLE_ID);
+      return;
+    }
+    const candidates = document.querySelectorAll('[style*="color"], [style*="background"], [style*="border"], [style*="shadow"], [style*="fill"]');
+    const rules = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (!el || !el.style || el.closest('[data-edgier-no-dark]')) continue;
+      if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls, [role="slider"], [role="switch"], [role="progressbar"]')) {
+        continue;
+      }
+      const clsId = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
+      if (/(volume|scrubber|slider-thumb|slider-handle|range-thumb|knob|toggle-thumb|switch-thumb)/i.test(clsId)) {
+        continue;
+      }
+      const body = transformStyleDeclarations(el.style, true);
+      if (!body) continue;
+      let id = inlineIdMap.get(el);
+      if (!id) {
+        id = ++inlineCounter;
+        inlineIdMap.set(el, id);
+      }
+      const attrVal = String(id);
+      if (el.getAttribute(INLINE_ID_ATTR) !== attrVal) {
+        el.setAttribute(INLINE_ID_ATTR, attrVal);
+      }
+      inlineRawMap.set(el, el.getAttribute('style') || '');
+      rules.push(`[${INLINE_ID_ATTR}="${attrVal}"] { ${body} }`);
+    }
+    if (rules.length) {
+      ensureStyleAtEnd(INLINE_STYLE_ID, rules.join('\n'));
+    } else {
+      removeElById(INLINE_STYLE_ID);
+    }
+  }
+
+  function rebuildDynamicDarkCss() {
+    if (isApplying || isExcluded) return;
+    isApplying = true;
+    try {
+      const nativeDark = detectNativeDarkPage();
+      if (nativeDark) {
+        isNativeDark = true;
+        teardownDarkMode('native-dark');
+        return;
+      }
+      isNativeDark = false;
+      setDarkMeta('dark');
+      ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
+
+      const host = location.hostname.toLowerCase();
+      if (host.includes('youtube.com') || host === 'youtu.be') {
+        ensureStyleEl(VIDEO_FIX_STYLE_ID, buildVideoPlayerControlsFixCss());
+      }
+
+      const chunks = [];
+      const sheets = document.styleSheets;
+      for (let i = 0; i < sheets.length; i++) {
+        const sheet = sheets[i];
+        const ownerId = sheet.ownerNode && sheet.ownerNode.id;
+        if (ownerId && OUR_STYLE_IDS.has(ownerId)) continue;
+        if (sheet.disabled) continue;
+
+        let rules = null;
+        try {
+          rules = sheet.cssRules;
+        } catch {
+          rules = null;
+        }
+
+        if (rules) {
+          collectRulesFromList(rules, chunks);
+        } else if (sheet.href) {
+          const cachedSheet = fetchedSheetCache.get(sheet.href);
+          if (cachedSheet) {
+            try {
+              collectRulesFromList(cachedSheet.cssRules, chunks);
+            } catch {
+              // Ignore malformed parsed stylesheet
+            }
+          } else if (cachedSheet === undefined) {
+            requestRemoteSheetCss(sheet.href);
+          }
+        }
+      }
+
+      if (chunks.length) {
+        ensureStyleAtEnd(DYNAMIC_STYLE_ID, chunks.join('\n'));
+      } else {
+        removeElById(DYNAMIC_STYLE_ID);
+      }
+
+      rebuildInlineStyles();
+      runComputedContrastRescue();
+      if (document.documentElement) {
+        document.documentElement.dataset.edgierDarkState = 'oklch-dark';
+      }
+    } finally {
+      isApplying = false;
+    }
+  }
+
+  function teardownDarkMode(stateLabel) {
+    removeElById(BASE_STYLE_ID);
+    removeElById(DYNAMIC_STYLE_ID);
+    removeElById(INLINE_STYLE_ID);
+    removeElById(RESCUE_STYLE_ID);
+    const tagged = document.querySelectorAll(`[${INLINE_ID_ATTR}]`);
+    for (let i = 0; i < tagged.length; i++) {
+      tagged[i].removeAttribute(INLINE_ID_ATTR);
+    }
+    const rescued = document.querySelectorAll(`[${FG_RESCUE_ATTR}]`);
+    for (let i = 0; i < rescued.length; i++) {
+      rescued[i].removeAttribute(FG_RESCUE_ATTR);
+    }
+    const rescuedColor = document.querySelectorAll(`[${RESCUE_COLOR_ATTR}]`);
+    for (let i = 0; i < rescuedColor.length; i++) {
+      rescuedColor[i].removeAttribute(RESCUE_COLOR_ATTR);
+    }
+    if (stateLabel === 'native-dark') {
+      removeElById(EXCLUDE_STYLE_ID);
+      setDarkMeta(null);
+    } else if (stateLabel === 'excluded') {
+      removeElById(VIDEO_FIX_STYLE_ID);
+      setDarkMeta('only light');
+      ensureStyleEl(EXCLUDE_STYLE_ID, buildOnlyLightCss());
+    }
+    if (document.documentElement) {
+      document.documentElement.dataset.edgierDarkState = stateLabel;
+    }
+  }
+
+  function scheduleRebuild() {
+    if (isExcluded) return;
+    if (rebuildTimer) clearTimeout(rebuildTimer);
+    rebuildTimer = setTimeout(() => {
+      rebuildTimer = null;
+      if (!isExcluded) rebuildDynamicDarkCss();
+    }, 120);
+  }
+
+  function startObserver() {
+    if (observer || !document.documentElement) return;
+    observer = new MutationObserver((mutations) => {
+      if (isApplying || isExcluded) return;
+      let shouldRebuild = false;
+      for (const m of mutations) {
+        if (m.type === 'attributes') {
+          if (m.attributeName === INLINE_ID_ATTR || m.attributeName === FG_RESCUE_ATTR || m.attributeName === RESCUE_COLOR_ATTR || m.attributeName === 'data-edgier-dark-state') continue;
+          if (m.target && m.target.hasAttribute && m.target.hasAttribute(META_ATTR)) continue;
+          shouldRebuild = true;
+          break;
+        }
+        if (m.type === 'childList') {
+          const allOurs = (nodes) => Array.from(nodes || []).every(
+            (n) => (n.id && OUR_STYLE_IDS.has(n.id)) || (n.getAttribute && n.getAttribute(META_ATTR) === '1')
+          );
+          if (!allOurs(m.addedNodes) || !allOurs(m.removedNodes)) {
+            shouldRebuild = true;
+            break;
+          }
+        }
+      }
+      if (shouldRebuild) scheduleRebuild();
+    });
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'class', 'data-theme', 'data-color-mode', 'dark']
+    });
+  }
+
+  function evaluateExclusion(data) {
+    const host = (location.hostname || '').toLowerCase();
+    if (!host) return false;
+
+    const profiles = data && data.edgier_site_profiles && typeof data.edgier_site_profiles === 'object'
+      ? data.edgier_site_profiles
+      : null;
+    if (profiles) {
+      for (const [pat, tier] of Object.entries(profiles)) {
+        if (tier === 'native' && hostMatchesPattern(host, pat)) {
+          return true;
+        }
+      }
+    }
+
+    const lists = []
+      .concat(Array.isArray(data?.darkExcludedDomains) ? data.darkExcludedDomains : [])
+      .concat(Array.isArray(data?.edgier_dark_excluded) ? data.edgier_dark_excluded : []);
+    return lists.some((pat) => hostMatchesPattern(host, pat));
+  }
+
+  function applyModeFromStorage(data) {
+    const nextExcluded = evaluateExclusion(data);
+    isExcluded = nextExcluded;
+    if (isExcluded) {
+      if (rebuildTimer) {
+        clearTimeout(rebuildTimer);
+        rebuildTimer = null;
+      }
+      teardownDarkMode('excluded');
+      return;
+    }
+
+    removeElById(EXCLUDE_STYLE_ID);
+    if (!detectPageAuthoredColorScheme()) {
+      setDarkMeta('dark');
+      ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
+    }
+    startObserver();
+    rebuildDynamicDarkCss();
+  }
+
+  function bootstrap() {
+    // Immediate zero-FOUC dark canvas unless page authored its own dark meta
+    if (!detectPageAuthoredColorScheme()) {
+      setDarkMeta('dark');
+      ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
+    }
+
+    if (chrome?.storage?.local?.get) {
+      chrome.storage.local.get(
+        ['darkExcludedDomains', 'edgier_dark_excluded', 'edgier_site_profiles'],
+        (data) => {
+          applyModeFromStorage(data || {});
+        }
+      );
+      if (chrome.storage.onChanged) {
+        chrome.storage.onChanged.addListener((changes, areaName) => {
+          if (areaName !== 'local') return;
+          if (changes.darkExcludedDomains || changes.edgier_dark_excluded || changes.edgier_site_profiles) {
+            chrome.storage.local.get(
+              ['darkExcludedDomains', 'edgier_dark_excluded', 'edgier_site_profiles'],
+              (data) => {
+                applyModeFromStorage(data || {});
+              }
+            );
+          }
+        });
+      }
+    } else {
+      startObserver();
+      rebuildDynamicDarkCss();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => {
+        if (!isExcluded) rebuildDynamicDarkCss();
+      }, { once: true });
+    }
+    window.addEventListener('load', () => {
+      if (!isExcluded) rebuildDynamicDarkCss();
+    }, { once: true });
+  }
+
+  bootstrap();
+})(typeof globalThis !== 'undefined' ? globalThis : this);

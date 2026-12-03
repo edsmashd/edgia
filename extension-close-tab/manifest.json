@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Edgia Close Tab",
+  "version": "0.1.0",
+  "description": "1-click top-right toolbar Close Tab button with pinned-tab protection and cleanup menu.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvTY/jXIpH2WLLfytA3RCoAgf3uIiN2+zvPqvvGtzu3tDophAnddNuL7lj/kixl2lMcxzNZ/tq9U0I+PioSVLDmAocQGVmLj0Sopat6eBc13ETJs5z5VJfJvdCEhi0IAU7PO1H+HEP+85wCkWAPcIFjeZfbTMsWIfA1/BOSHIKEnRl4a9zIuqOaIxNVajyv1o1c1MfOKbeEnK0eWhquGl2nG7quF17LnlkFT1RyqC50RrjuQVPkg8mavtQhFE/O5bQXJ099mLNv0QODPgPj/XAISrWcBtUi8hJC7w5frO2kcJt29MS3yN2z21XRMYRbAwGDyKAOICACbM03CdMiQ5JQIDAQAB",
+  "incognito": "spanning",
+  "icons": {
+    "16": "icons/close16.png",
+    "48": "icons/close48.png"
+  },
+  "action": {
+    "default_title": "Close tab (Click to close · Right-click for cleanup)",
+    "default_icon": {
+      "16": "icons/close16.png",
+      "48": "icons/close48.png"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "contextMenus",
+    "sessions"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

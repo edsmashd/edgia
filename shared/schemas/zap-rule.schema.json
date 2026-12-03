@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ZapRule",
+  "type": "object",
+  "required": ["id", "domain", "rule_type", "source", "enabled", "created_at"],
+  "properties": {
+    "id": { "type": "string" },
+    "domain": { "type": "string" },
+    "selector": { "type": ["string", "null"] },
+    "url_pattern": { "type": ["string", "null"] },
+    "rule_type": { "type": "string", "enum": ["css", "url", "script_sig"] },
+    "source": { "type": "string", "enum": ["llm", "heuristic"] },
+    "enabled": { "type": "boolean" },
+    "created_at": { "type": "string" }
+  }
+}

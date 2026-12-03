@@ -1,0 +1,2165 @@
+import {
+  apiFetch,
+  bootstrapFromNativeHost,
+  getBridgeState
+} from '../shared/bridge.js';
+import { verifyPin } from '../shared/pin-crypto.js';
+import {
+  normalizeSiteKey,
+  resolveSiteLevel,
+  SITE_LEVELS
+} from '../shared/site-profile.js';
+
+export const DEFAULT_GOOGLE_SERVICES = [
+  'mail.google.com',
+  'drive.google.com',
+  'docs.google.com',
+  'calendar.google.com',
+  'www.youtube.com'
+];
+
+export const DEFAULT_STARTUP_PINNED_URLS = [
+  'https://calendar.google.com/calendar/u/0/r/week',
+  'https://gemini.google.com/',
+  'https://chatgpt.com/',
+  'https://mail.google.com/mail/u/0/#inbox',
+  'https://x.com/home',
+  'https://github.com/'
+];
+
+function normStartupHost(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+export function computeMissingStartupPinnedUrls(existingTabs, startupUrls) {
+  const existingUrls = new Set();
+  const existingHosts = new Set();
+  for (const tab of Array.isArray(existingTabs) ? existingTabs : []) {
+    const rawUrl = String(tab?.url || tab?.pendingUrl || '').trim();
+    if (!rawUrl) continue;
+    existingUrls.add(rawUrl);
+    const h = normStartupHost(rawUrl);
+    if (h) existingHosts.add(h);
+  }
+  const missing = [];
+  for (const url of Array.isArray(startupUrls) ? startupUrls : []) {
+    const clean = String(url || '').trim();
+    if (!clean) continue;
+    if (existingUrls.has(clean)) continue;
+    const h = normStartupHost(clean);
+    if (!h || existingHosts.has(h)) continue;
+    missing.push(clean);
+    existingHosts.add(h);
+  }
+  return missing;
+}
+
+export function shouldAutoPersistPinnedSet(remainingNormalTabs, pinnedUrls) {
+  if (!Array.isArray(pinnedUrls) || pinnedUrls.length === 0) return false;
+  return Array.isArray(remainingNormalTabs) && remainingNormalTabs.length > 0;
+}
+
+const BUILTIN_GOOGLE_HOSTS = new Set([
+  ...DEFAULT_GOOGLE_SERVICES,
+  'youtube.com',
+  'www.google.com',
+  'google.com',
+  'meet.google.com',
+  'chat.google.com',
+  'contacts.google.com',
+  'photos.google.com',
+  'keep.google.com',
+  'gemini.google.com',
+  'colab.research.google.com',
+  'script.google.com',
+  'console.cloud.google.com',
+  'sheets.google.com',
+  'slides.google.com',
+  'forms.google.com'
+]);
+
+const SKIP_GOOGLE_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'consent.google.com',
+  'consent.youtube.com',
+  'myaccount.google.com',
+  'ogs.google.com'
+]);
+
+const LOOP_GUARD_PATH_RE = /\/(AccountChooser|o\/oauth2|ServiceLogin|Logout|signin|channel_switcher|SetSID|CheckConnection|RotateCookiesPage)(\/|$|\?)/i;
+const INDEXED_USER_PATH_RE = /\/u\/\d+(\/|$)/;
+
+export const TRACKER_COOKIE_RE = /^(OptanonConsent|CookieConsent|euconsent|_ga|_gid|_fbp|__utm|_clck|_clsk)/i;
+export const AUTH_COOKIE_RE = /^(session_auth|SID|HSID|SSID|APISID|SAPISID|__Secure-.*SID|__Host-.*SID|sessionid|connect\.sid|JSESSIONID|PHPSESSID|auth_token|token|csrf|xsrf)/i;
+
+function resolveCustomHostEmail(customHosts, hostNoPort, hostWithPort, defaultEmail) {
+  if (!customHosts) return { matched: false, email: '' };
+  const candidates = [hostWithPort, hostNoPort];
+  if (Array.isArray(customHosts)) {
+    for (const item of customHosts) {
+      if (!item || typeof item !== 'object') continue;
+      const h = String(item.host || '').trim().toLowerCase();
+      if (!h || !candidates.includes(h)) continue;
+      if (item.enabled === false) return { matched: true, email: '' };
+      const em = String(item.email || '').trim();
+      return { matched: true, email: em || defaultEmail };
+    }
+    return { matched: false, email: '' };
+  }
+  if (typeof customHosts === 'object') {
+    for (const cand of candidates) {
+      if (!(cand in customHosts)) continue;
+      const val = customHosts[cand];
+      if (val === false || val === null) return { matched: true, email: '' };
+      if (typeof val === 'string') {
+        return { matched: true, email: val.trim() || defaultEmail };
+      }
+      if (typeof val === 'object') {
+        if (val.enabled === false) return { matched: true, email: '' };
+        const em = String(val.email || '').trim();
+        return { matched: true, email: em || defaultEmail };
+      }
+    }
+  }
+  return { matched: false, email: '' };
+}
+
+/**
+ * Pure URL rewriter for Google Preferred Default Account Pinner.
+ * Returns the rewritten URL string or null when no redirect should occur.
+ */
+export function computeGoogleAuthUserRedirect(urlStr, config) {
+  if (!urlStr || typeof urlStr !== 'string') return null;
+  if (!config || config.enabled === false) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const hostWithPort = parsed.host.toLowerCase();
+
+  // Unconditional loop-guards
+  if (SKIP_GOOGLE_HOSTS.has(host)) return null;
+  if (LOOP_GUARD_PATH_RE.test(parsed.pathname)) return null;
+  if (parsed.searchParams.has('authuser')) return null;
+  if (INDEXED_USER_PATH_RE.test(parsed.pathname)) return null;
+
+  const defaultEmail = String(config.defaultEmail || config.globalEmail || '').trim();
+  let targetEmail = '';
+
+  const customMatch = resolveCustomHostEmail(config.customHosts, host, hostWithPort, defaultEmail);
+  if (customMatch.matched) {
+    targetEmail = customMatch.email;
+  } else if (config.services && typeof config.services === 'object' && host in config.services) {
+    const svcVal = String(config.services[host] || '').trim();
+    targetEmail = svcVal || defaultEmail;
+  } else if (BUILTIN_GOOGLE_HOSTS.has(host) || host.endsWith('.google.com')) {
+    targetEmail = defaultEmail;
+  } else {
+    return null;
+  }
+
+  if (!targetEmail) return null;
+
+  parsed.searchParams.set('authuser', targetEmail);
+  const nextUrl = parsed.toString();
+  return nextUrl === urlStr ? null : nextUrl;
+}
+
+/**
+ * Pure helper determining whether a cookie is safe to remove as a consent/tracker cookie.
+ * Never removes httpOnly cookies or auth/session cookies.
+ */
+export function isTrackerCookie(cookie) {
+  if (!cookie || typeof cookie.name !== 'string') return false;
+  if (cookie.httpOnly) return false;
+  if (AUTH_COOKIE_RE.test(cookie.name)) return false;
+  return TRACKER_COOKIE_RE.test(cookie.name);
+}
+
+const MEET_CODE_PATH_RE = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3}|lookup\/[^/?#]+|_meet\/[^/?#]+)/i;
+
+/**
+ * Returns true only for active Google Meet call URLs (not the idle landing page).
+ */
+export function isGoogleMeetCallUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return false;
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    if (u.hostname.toLowerCase() !== 'meet.google.com') return false;
+    return MEET_CODE_PATH_RE.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+const NAV_GUARD_TRUSTED_APP_DOMAINS = [
+  'google.com', 'youtube.com', 'chatgpt.com', 'openai.com', 'x.com',
+  'twitter.com', 'skool.com', 'github.com', 'microsoft.com',
+  'microsoftonline.com', 'live.com', 'office.com', 'apple.com',
+  'icloud.com', 'zoom.us', 'notion.so', 'figma.com', 'slack.com',
+  'discord.com', 'linear.app', 'loom.com', 'fathom.video', 'fathom.us', 'fathomhq.com', 'stripe.com',
+  'calendly.com', 'cal.com', 'claude.ai', 'anthropic.com',
+  't.co', 'youtu.be', 'lnkd.in', 'g.co', 'goo.gl', 'aka.ms',
+  'redd.it', 'out.reddit.com', 'bit.ly', 'tinyurl.com', 'amzn.to',
+  'l.instagram.com', 'l.facebook.com', 'lm.facebook.com', 'l.threads.net'
+];
+
+function navHostInList(host, list) {
+  const clean = String(host || '').trim().toLowerCase();
+  if (!clean || !Array.isArray(list)) return false;
+  return list.some((entry) => {
+    const d = String(entry || '').trim().toLowerCase();
+    return d && (clean === d || clean.endsWith(`.${d}`));
+  });
+}
+
+/**
+ * Pure background decision for newly opened tabs inside InPrivate windows.
+ * Never touches internal browser tabs (`edge://`, `chrome://`, extensions, `about:newtab`).
+ */
+export function evaluateBackgroundInPrivateTab({
+  enabled = true,
+  isPrivate = false,
+  sourceUrl = '',
+  targetUrl = '',
+  allowlist = [],
+  denylist = [],
+  hasPermit = false
+} = {}) {
+  if (enabled === false || !isPrivate) return 'allow';
+
+  const rawTarget = String(targetUrl || '').trim();
+  const targetLower = rawTarget.toLowerCase();
+  if (
+    targetLower.startsWith('edge://') ||
+    targetLower.startsWith('chrome://') ||
+    targetLower.startsWith('chrome-extension://') ||
+    targetLower === 'about:newtab'
+  ) {
+    return 'allow';
+  }
+
+  let src;
+  try {
+    src = new URL(String(sourceUrl || ''));
+  } catch {
+    src = null;
+  }
+  const isHttpSource = Boolean(src && (src.protocol === 'http:' || src.protocol === 'https:'));
+  const srcHost = isHttpSource ? src.hostname.toLowerCase() : '';
+
+  if (rawTarget === '' || targetLower === 'about:blank' || targetLower.startsWith('javascript:')) {
+    if (!isHttpSource) return 'allow';
+    if (navHostInList(srcHost, denylist)) return 'block_silent';
+    if (hasPermit || navHostInList(srcHost, allowlist) || navHostInList(srcHost, NAV_GUARD_TRUSTED_APP_DOMAINS)) {
+      return 'allow';
+    }
+    return 'block_blank_watch';
+  }
+
+  if (targetLower.startsWith('chrome-error://')) {
+    if (!isHttpSource) return 'allow';
+    if (hasPermit || navHostInList(srcHost, allowlist) || navHostInList(srcHost, NAV_GUARD_TRUSTED_APP_DOMAINS)) {
+      return 'allow';
+    }
+    return 'block_silent';
+  }
+
+  let tgt;
+  try {
+    tgt = new URL(rawTarget, isHttpSource ? src.href : undefined);
+  } catch {
+    return 'allow';
+  }
+  if (tgt.protocol !== 'http:' && tgt.protocol !== 'https:') {
+    return 'allow';
+  }
+
+  const tgtHost = tgt.hostname.toLowerCase();
+  if ((srcHost && navHostInList(srcHost, denylist)) || navHostInList(tgtHost, denylist)) {
+    return 'block_silent';
+  }
+
+  if (!isHttpSource) return 'allow';
+
+  if (hasPermit) return 'allow';
+  if (src.origin === tgt.origin) return 'allow';
+  if (
+    navHostInList(srcHost, allowlist) ||
+    navHostInList(tgtHost, allowlist) ||
+    navHostInList(srcHost, NAV_GUARD_TRUSTED_APP_DOMAINS) ||
+    navHostInList(tgtHost, NAV_GUARD_TRUSTED_APP_DOMAINS)
+  ) {
+    return 'allow';
+  }
+
+  return 'block_and_prompt';
+}
+
+// --- Service Worker Runtime State & Listeners ---
+
+const markedPrivateWindows = new Set();
+const lockedWindows = new Set();
+const recentNavRedirects = new Map();
+const authorizedNewTabPermits = new Map();
+const allowedNewTabIds = new Map();
+const inPrivateBlankOpenerTabs = new Map();
+
+function extractTargetHost(targetUrl) {
+  try {
+    const u = new URL(String(targetUrl || ''));
+    return u.hostname ? u.hostname.toLowerCase() : '*';
+  } catch {
+    return '*';
+  }
+}
+
+function recordNavPermit(sourceTabId, targetHost) {
+  if (typeof sourceTabId !== 'number' || sourceTabId < 0) return;
+  const now = Date.now();
+  const list = (authorizedNewTabPermits.get(sourceTabId) || []).filter((p) => p.expiresAt > now);
+  list.push({ host: String(targetHost || '*').trim().toLowerCase() || '*', expiresAt: now + 3000 });
+  if (list.length > 8) list.splice(0, list.length - 8);
+  authorizedNewTabPermits.set(sourceTabId, list);
+}
+
+function consumeOrMatchNavPermit(sourceTabId, targetTabId, targetUrl) {
+  const now = Date.now();
+  if (typeof targetTabId === 'number') {
+    const existingUntil = allowedNewTabIds.get(targetTabId);
+    if (existingUntil && existingUntil > now) {
+      return true;
+    }
+    if (existingUntil) allowedNewTabIds.delete(targetTabId);
+  }
+  if (typeof sourceTabId !== 'number' || sourceTabId < 0) return false;
+  const list = (authorizedNewTabPermits.get(sourceTabId) || []).filter((p) => p.expiresAt > now);
+  if (list.length === 0) {
+    authorizedNewTabPermits.delete(sourceTabId);
+    return false;
+  }
+  const raw = String(targetUrl || '').trim().toLowerCase();
+  const tgtHost = extractTargetHost(raw);
+  const idx = list.findIndex((p) => p.host === '*' || raw === '' || raw === 'about:blank' || p.host === tgtHost);
+  if (idx < 0) {
+    authorizedNewTabPermits.set(sourceTabId, list);
+    return false;
+  }
+  list.splice(idx, 1);
+  if (list.length > 0) {
+    authorizedNewTabPermits.set(sourceTabId, list);
+  } else {
+    authorizedNewTabPermits.delete(sourceTabId);
+  }
+  if (typeof targetTabId === 'number') {
+    allowedNewTabIds.set(targetTabId, now + 5000);
+  }
+  return true;
+}
+
+function clearBlankWatcher(tabId) {
+  const entry = inPrivateBlankOpenerTabs.get(tabId);
+  if (entry) {
+    clearTimeout(entry.timerId);
+    inPrivateBlankOpenerTabs.delete(tabId);
+  }
+}
+
+async function handleInPrivateNewTabDecision({ targetTabId, openerTabId, sourceUrl, targetUrl }) {
+  const profiles = await getSiteProfiles();
+  const srcHost = normStartupHost(sourceUrl);
+  const srcLevel = resolveSiteLevel(srcHost, profiles);
+  if (srcLevel === 'normal' || srcLevel === 'native') {
+    clearBlankWatcher(targetTabId);
+    return;
+  }
+  const cfg = await getNavGuardConfig();
+  const hasPermit = consumeOrMatchNavPermit(openerTabId, targetTabId, targetUrl);
+  const verdict = evaluateBackgroundInPrivateTab({
+    enabled: cfg.enabled,
+    isPrivate: true,
+    sourceUrl,
+    targetUrl,
+    allowlist: cfg.allowlist,
+    denylist: cfg.denylist,
+    hasPermit
+  });
+  if (verdict === 'allow') {
+    clearBlankWatcher(targetTabId);
+    return;
+  }
+  if (verdict === 'block_silent') {
+    clearBlankWatcher(targetTabId);
+    await chrome.tabs.remove(targetTabId).catch(() => {});
+    return;
+  }
+  if (verdict === 'block_and_prompt') {
+    clearBlankWatcher(targetTabId);
+    await chrome.tabs.remove(targetTabId).catch(() => {});
+    if (typeof openerTabId === 'number' && openerTabId >= 0) {
+      await chrome.tabs.update(openerTabId, { active: true }).catch(() => {});
+      await chrome.tabs.sendMessage(
+        openerTabId,
+        {
+          type: 'EDGIER_NAV_GUARD_SHOW_PROMPT',
+          targetUrl,
+          kindLabel: 'Allow new tab?'
+        },
+        { frameId: 0 }
+      ).catch(() => {});
+    }
+    return;
+  }
+  if (verdict === 'block_blank_watch') {
+    if (inPrivateBlankOpenerTabs.has(targetTabId)) return;
+    const timerId = setTimeout(async () => {
+      const stillTracked = inPrivateBlankOpenerTabs.get(targetTabId);
+      if (!stillTracked) return;
+      inPrivateBlankOpenerTabs.delete(targetTabId);
+      const t = await chrome.tabs.get(targetTabId).catch(() => null);
+      if (!t) return;
+      const curUrl = String(t.pendingUrl || t.url || '').trim().toLowerCase();
+      if (curUrl === '' || curUrl === 'about:blank') {
+        await chrome.tabs.remove(targetTabId).catch(() => {});
+      }
+    }, 450);
+    inPrivateBlankOpenerTabs.set(targetTabId, { openerTabId, sourceUrl, timerId });
+  }
+}
+
+let googleConfigCache = null;
+let hasRestoredForWindowSession = false;
+let pinConfigCache = {
+  idleSeconds: 120,
+  lockOnMinimize: true
+};
+
+async function loadRuntimeCaches() {
+  try {
+    const local = await chrome.storage.local.get([
+      'edgier_google_config',
+      'edgier_pin_config'
+    ]);
+    googleConfigCache = local.edgier_google_config || {
+      enabled: true,
+      defaultEmail: '',
+      services: {},
+      customHosts: {}
+    };
+    if (local.edgier_pin_config) {
+      pinConfigCache = {
+        idleSeconds: Math.max(15, Number(local.edgier_pin_config.idleSeconds) || 120),
+        lockOnMinimize: local.edgier_pin_config.lockOnMinimize !== false
+      };
+    }
+    const sess = await chrome.storage.session.get([
+      'edgier_marked_private_windows',
+      'edgier_locked_windows'
+    ]);
+    markedPrivateWindows.clear();
+    for (const id of sess.edgier_marked_private_windows || []) {
+      if (typeof id === 'number') markedPrivateWindows.add(id);
+    }
+    lockedWindows.clear();
+    for (const id of sess.edgier_locked_windows || []) {
+      if (typeof id === 'number') lockedWindows.add(id);
+    }
+    if (chrome.idle?.setDetectionInterval) {
+      chrome.idle.setDetectionInterval(Math.max(15, pinConfigCache.idleSeconds));
+    }
+  } catch {
+    // Ignore cache initialization errors in restricted test contexts
+  }
+}
+
+async function persistPrivateWindowSets() {
+  try {
+    await chrome.storage.session.set({
+      edgier_marked_private_windows: Array.from(markedPrivateWindows),
+      edgier_locked_windows: Array.from(lockedWindows)
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+async function isWindowPrivate(winId) {
+  if (typeof winId !== 'number' || winId < 0) return false;
+  if (markedPrivateWindows.has(winId)) return true;
+  try {
+    const win = await chrome.windows.get(winId);
+    return Boolean(win?.incognito);
+  } catch {
+    return false;
+  }
+}
+
+async function lockPrivateWindow(winId) {
+  if (typeof winId !== 'number' || winId < 0) return 0;
+  let win;
+  try {
+    win = await chrome.windows.get(winId, { populate: true });
+  } catch {
+    return 0;
+  }
+  const winPrivate = Boolean(win?.incognito) || markedPrivateWindows.has(winId);
+  if (!winPrivate) return 0;
+
+  lockedWindows.add(winId);
+  await persistPrivateWindowSets();
+
+  let sent = 0;
+  for (const tab of win.tabs || []) {
+    if (!tab.id) continue;
+    // Double-check per-tab incognito or marked window; normal windows NEVER receive EDGIER_LOCK_PRIVATE
+    if (!tab.incognito && !markedPrivateWindows.has(tab.windowId)) continue;
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: 'EDGIER_LOCK_PRIVATE' });
+      sent += 1;
+    } catch {
+      // Tab may be chrome:// or edge:// or still loading
+    }
+  }
+  return sent;
+}
+
+async function lockAllPrivateWindows() {
+  let total = 0;
+  try {
+    const windows = await chrome.windows.getAll({ populate: false });
+    for (const win of windows) {
+      if (win.incognito || markedPrivateWindows.has(win.id)) {
+        total += await lockPrivateWindow(win.id);
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return total;
+}
+
+async function dropTrackerCookies(url, domain) {
+  if (!chrome.cookies) return { removed: 0 };
+  const seen = new Map();
+  try {
+    if (url) {
+      const byUrl = await chrome.cookies.getAll({ url });
+      for (const c of byUrl) {
+        seen.set(`${c.storeId}|${c.domain}|${c.path}|${c.name}`, c);
+      }
+    }
+    if (domain) {
+      const byDom = await chrome.cookies.getAll({ domain });
+      for (const c of byDom) {
+        seen.set(`${c.storeId}|${c.domain}|${c.path}|${c.name}`, c);
+      }
+    }
+  } catch {
+    return { removed: 0 };
+  }
+
+  let removed = 0;
+  for (const cookie of seen.values()) {
+    if (!isTrackerCookie(cookie)) continue;
+    const host = cookie.domain.replace(/^\./, '');
+    const proto = cookie.secure ? 'https:' : 'http:';
+    const targetUrl = `${proto}//${host}${cookie.path || '/'}`;
+    try {
+      await chrome.cookies.remove({
+        url: targetUrl,
+        name: cookie.name,
+        storeId: cookie.storeId
+      });
+      removed += 1;
+    } catch {
+      // Ignore individual cookie removal failures
+    }
+  }
+  return { removed };
+}
+
+async function callLlmForSelector(llmCfg, payload) {
+  const prompt = [
+    'Return ONLY a single durable CSS selector (no markdown, no explanation) to hide the noisy webpage element described below.',
+    'Avoid volatile CSS-in-JS classes (css-*, sc-*, _hex). Prefer stable id, semantic classes, or data-* attributes.',
+    `Domain: ${payload.domain}`,
+    `Fallback heuristic selector: ${payload.heuristicSelector}`,
+    `Element HTML snippet:\n${payload.snippet}`
+  ].join('\n');
+
+  const provider = String(llmCfg.provider || 'none').toLowerCase();
+  const apiKey = String(llmCfg.apiKey || '').trim();
+  const model = String(llmCfg.model || '').trim();
+  let endpoint = String(llmCfg.endpoint || '').trim();
+
+  if (provider === 'none' || !endpoint) return null;
+
+  try {
+    if (provider === 'openai' || provider === 'ollama') {
+      if (!endpoint.endsWith('/chat/completions') && !endpoint.endsWith('/api/chat')) {
+        endpoint = endpoint.replace(/\/+$/, '') + '/v1/chat/completions';
+      }
+      const headers = { 'Content-Type': 'application/json' };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: model || (provider === 'ollama' ? 'llama3.1' : 'gpt-4o-mini'),
+          temperature: 0,
+          messages: [{ role: 'user', content: prompt }]
+        })
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      const text = data?.choices?.[0]?.message?.content || data?.message?.content || '';
+      return text.trim().replace(/^`+|`+$/g, '').split('\n')[0].trim() || null;
+    }
+
+    if (provider === 'anthropic') {
+      if (!endpoint.endsWith('/messages')) {
+        endpoint = endpoint.replace(/\/+$/, '') + '/v1/messages';
+      }
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01'
+        },
+        body: JSON.stringify({
+          model: model || 'claude-3-5-haiku-latest',
+          max_tokens: 120,
+          messages: [{ role: 'user', content: prompt }]
+        })
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      const text = data?.content?.[0]?.text || '';
+      return text.trim().replace(/^`+|`+$/g, '').split('\n')[0].trim() || null;
+    }
+
+    if (provider === 'gemini') {
+      const targetModel = model || 'gemini-2.0-flash';
+      const url = endpoint.includes(':generateContent')
+        ? `${endpoint}${endpoint.includes('?') ? '&' : '?'}key=${encodeURIComponent(apiKey)}`
+        : `${endpoint.replace(/\/+$/, '')}/v1beta/models/${encodeURIComponent(targetModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }]
+        })
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      return text.trim().replace(/^`+|`+$/g, '').split('\n')[0].trim() || null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function handleZapSave(payload) {
+  const local = await chrome.storage.local.get(['edgier_llm_config', 'edgier_zap_rules', 'zapRules']);
+  const llmCfg = local.edgier_llm_config || { provider: 'none' };
+
+  let selector = payload.heuristicSelector;
+  let source = 'heuristic';
+
+  if (llmCfg && llmCfg.provider && llmCfg.provider !== 'none') {
+    const llmSelector = await callLlmForSelector(llmCfg, payload);
+    if (llmSelector && llmSelector.length > 0 && llmSelector.length <= 240) {
+      selector = llmSelector;
+      source = 'llm';
+    }
+  }
+
+  const now = new Date().toISOString();
+  const rule = {
+    id: crypto.randomUUID(),
+    domain: String(payload.domain || '').toLowerCase(),
+    selector,
+    url_pattern: null,
+    rule_type: 'css',
+    source,
+    enabled: true,
+    created_at: now
+  };
+
+  const existing = Array.isArray(local.edgier_zap_rules)
+    ? local.edgier_zap_rules
+    : (Array.isArray(local.zapRules) ? local.zapRules : []);
+  const deduped = existing.filter((r) => !(r.domain === rule.domain && r.selector === rule.selector));
+  deduped.push(rule);
+  await chrome.storage.local.set({
+    edgier_zap_rules: deduped,
+    zapRules: deduped
+  });
+
+  // Sync to Shield API cleanly (best-effort if online)
+  const shieldRes = await apiFetch('/v1/rules/zap', {
+    method: 'POST',
+    body: rule
+  });
+
+  return { ok: true, rule, shieldSynced: Boolean(shieldRes.ok) };
+}
+
+async function refreshActionBadge() {
+  if (!chrome.action) return;
+  try {
+    const res = await apiFetch('/v1/stats', { timeoutMs: 1500 });
+    if (!res.ok || !res.data) {
+      await chrome.action.setBadgeText({ text: '' });
+      return;
+    }
+    const n = Number(res.data.blocked_total || 0);
+    const label = n <= 0 ? '' : (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+    await chrome.action.setBadgeBackgroundColor({ color: '#1e293b' });
+    await chrome.action.setBadgeText({ text: label });
+  } catch {
+    // Ignore when shield offline
+  }
+}
+
+let meetQosActive = false;
+let meetManualForce = null; // null = auto, true/false = manual override
+
+async function applyMeetQos(active, sleepOthersOnEnter = false) {
+  meetQosActive = Boolean(active);
+  if (sleepOthersOnEnter && meetQosActive) {
+    try {
+      const local = await chrome.storage.local.get(['edgier_meet_sleep_others']);
+      if (local.edgier_meet_sleep_others !== false) {
+        const tabs = await chrome.tabs.query({});
+        for (const t of tabs) {
+          if (!t.id || t.active || t.pinned || t.audible || t.discarded) continue;
+          if (isGoogleMeetCallUrl(t.url)) continue;
+          if (!t.url || /^(chrome|edge|chrome-extension):/i.test(t.url)) continue;
+          try {
+            await chrome.tabs.discard(t.id);
+          } catch {
+            // Ignore tabs that cannot be discarded
+          }
+        }
+      }
+    } catch {
+      // Ignore tab query errors
+    }
+  }
+  await apiFetch('/v1/qos/meet', {
+    method: 'POST',
+    body: { active: meetQosActive },
+    timeoutMs: 1500
+  });
+}
+
+async function syncMeetPriorityState() {
+  if (!chrome.tabs?.query) return;
+  try {
+    const tabs = await chrome.tabs.query({});
+    const meetTabs = tabs.filter((t) => isGoogleMeetCallUrl(t.url));
+    for (const mt of meetTabs) {
+      if (mt.id && mt.autoDiscardable !== false) {
+        chrome.tabs.update(mt.id, { autoDiscardable: false }).catch(() => {});
+      }
+    }
+    if (meetManualForce !== null) {
+      if (meetQosActive !== meetManualForce) {
+        await applyMeetQos(meetManualForce, meetManualForce);
+      }
+      return;
+    }
+    if (meetTabs.length > 0 && !meetQosActive) {
+      await applyMeetQos(true, true);
+    } else if (meetTabs.length === 0 && meetQosActive) {
+      await applyMeetQos(false, false);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function registerServiceWorkerListeners() {
+  loadRuntimeCaches();
+  bootstrapFromNativeHost().then(() => {
+    refreshActionBadge();
+    syncMeetPriorityState();
+    syncSiteProfilesFromShield();
+    ensureStartupPinnedTabs({ openMissing: false });
+    startAgentCommandBridge();
+  });
+
+  chrome.runtime.onStartup.addListener(async () => {
+    await loadRuntimeCaches();
+    await bootstrapFromNativeHost();
+    await refreshActionBadge();
+    await syncMeetPriorityState();
+    await syncSiteProfilesFromShield();
+    startAgentCommandBridge();
+    const normalWins = chrome.windows?.getAll
+      ? (await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])).filter((w) => !w.incognito)
+      : [];
+    if (normalWins.length > 0) {
+      hasRestoredForWindowSession = true;
+      await ensureStartupPinnedTabs({ openMissing: true });
+    } else {
+      await ensureStartupPinnedTabs({ openMissing: false });
+    }
+  });
+
+  chrome.runtime.onInstalled.addListener(async () => {
+    await loadRuntimeCaches();
+    await bootstrapFromNativeHost();
+    await refreshActionBadge();
+    await syncMeetPriorityState();
+    await syncSiteProfilesFromShield();
+    await ensureStartupPinnedTabs({ openMissing: false });
+    await reinjectNavGuardIntoOpenTabs();
+    startAgentCommandBridge();
+  });
+
+let pinnedSyncTimer = null;
+
+function scheduleAutoSyncPinnedTabs() {
+  if (!chrome.tabs?.query) return;
+  if (pinnedSyncTimer) clearTimeout(pinnedSyncTimer);
+  pinnedSyncTimer = setTimeout(async () => {
+    pinnedSyncTimer = null;
+    try {
+      const normalWins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
+      const mainWin = normalWins.find((w) => !w.incognito);
+      if (!mainWin?.id) return;
+      const winTabs = await chrome.tabs.query({ windowId: mainWin.id });
+      const urls = [];
+      const seen = new Set();
+      for (const t of winTabs) {
+        if (t.pinned && /^https?:\/\//i.test(String(t.url || '')) && !seen.has(t.url)) {
+          seen.add(t.url);
+          urls.push(t.url);
+        }
+      }
+      if (!shouldAutoPersistPinnedSet(winTabs, urls)) return;
+      await chrome.storage.local.set({ edgier_startup_pinned_urls: urls });
+      apiFetch('/v1/system/startup', {
+        method: 'PATCH',
+        body: { startup_pinned_urls: urls }
+      }).catch(() => {});
+    } catch {
+      // Ignore transient window teardown errors
+    }
+  }, 800);
+}
+
+  if (chrome.tabs?.onCreated) {
+    chrome.tabs.onCreated.addListener(async (tab) => {
+      try {
+        if (!tab || tab.id == null || tab.openerTabId == null || tab.openerTabId < 0) return;
+        const isPriv = Boolean(tab.incognito) || markedPrivateWindows.has(tab.windowId);
+        if (!isPriv) return;
+        const candidateUrl = String(tab.pendingUrl || tab.url || '').trim();
+        const candLower = candidateUrl.toLowerCase();
+        if (
+          candLower.startsWith('edge://') ||
+          candLower.startsWith('chrome://') ||
+          candLower.startsWith('chrome-extension://') ||
+          candLower === 'about:newtab'
+        ) {
+          return;
+        }
+        const openerTab = await chrome.tabs.get(tab.openerTabId).catch(() => null);
+        if (!openerTab) return;
+        await handleInPrivateNewTabDecision({
+          targetTabId: tab.id,
+          openerTabId: tab.openerTabId,
+          sourceUrl: openerTab.url || '',
+          targetUrl: candidateUrl
+        });
+      } catch {
+        // Ignore transient tab teardown errors
+      }
+    });
+  }
+  if (chrome.tabs?.onUpdated) {
+    chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+      if (info.url && inPrivateBlankOpenerTabs.has(tabId)) {
+        const tracked = inPrivateBlankOpenerTabs.get(tabId);
+        clearBlankWatcher(tabId);
+        handleInPrivateNewTabDecision({
+          targetTabId: tabId,
+          openerTabId: tracked.openerTabId,
+          sourceUrl: tracked.sourceUrl,
+          targetUrl: info.url
+        }).catch(() => {});
+      }
+      if (info.status === 'complete') refreshActionBadge();
+      if (info.url || info.status === 'complete') syncMeetPriorityState();
+      if (info.pinned === true || (tab?.pinned && tab.autoDiscardable !== false)) {
+        chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+      }
+      if (!tab?.incognito && ('pinned' in info || (tab?.pinned && info.url))) {
+        scheduleAutoSyncPinnedTabs();
+      }
+    });
+  }
+  if (chrome.tabs?.onMoved) {
+    chrome.tabs.onMoved.addListener(async (tabId) => {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab && !tab.incognito && tab.pinned) {
+        scheduleAutoSyncPinnedTabs();
+      }
+    });
+  }
+  if (chrome.tabs?.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
+      clearBlankWatcher(tabId);
+      allowedNewTabIds.delete(tabId);
+      setTimeout(() => syncMeetPriorityState(), 200);
+      if (!removeInfo?.isWindowClosing) {
+        scheduleAutoSyncPinnedTabs();
+      }
+    });
+  }
+  if (chrome.webNavigation?.onCreatedNavigationTarget) {
+    chrome.webNavigation.onCreatedNavigationTarget.addListener(async (details) => {
+      try {
+        if (!details || details.tabId == null || details.sourceTabId == null || details.sourceTabId < 0) return;
+        const sourceTab = await chrome.tabs.get(details.sourceTabId).catch(() => null);
+        if (!sourceTab) return;
+        const isPriv = Boolean(sourceTab.incognito) || markedPrivateWindows.has(sourceTab.windowId);
+        if (isPriv) {
+          await handleInPrivateNewTabDecision({
+            targetTabId: details.tabId,
+            openerTabId: details.sourceTabId,
+            sourceUrl: sourceTab.url || '',
+            targetUrl: details.url || ''
+          });
+          return;
+        }
+        const cfg = await getNavGuardConfig();
+        if (!cfg.enabled) return;
+        const srcUrl = new URL(sourceTab.url || '');
+        const tgtUrl = new URL(details.url || '');
+        if (tgtUrl.protocol !== 'http:' && tgtUrl.protocol !== 'https:') return;
+        if (srcUrl.origin === tgtUrl.origin) return;
+        const srcHost = srcUrl.hostname.toLowerCase();
+        const profiles = await getSiteProfiles();
+        const srcLevel = resolveSiteLevel(srcHost, profiles);
+        if (srcLevel === 'normal' || srcLevel === 'native') return;
+        const tgtHost = tgtUrl.hostname.toLowerCase();
+        if (navHostInList(srcHost, cfg.denylist) || navHostInList(tgtHost, cfg.denylist)) {
+          await chrome.tabs.remove(details.tabId).catch(() => {});
+          return;
+        }
+        if (navHostInList(srcHost, cfg.allowlist) || navHostInList(tgtHost, cfg.allowlist)) return;
+        if (navHostInList(srcHost, NAV_GUARD_TRUSTED_APP_DOMAINS) || navHostInList(tgtHost, NAV_GUARD_TRUSTED_APP_DOMAINS)) return;
+        // Let the in-page 4-button prompt (Allow Always / Allow this time / Deny / Deny Always)
+        // govern user-initiated clicks cleanly; only auto-close tabs when explicitly denied above.
+      } catch {
+        // Ignore invalid URLs or already closed tabs
+      }
+    });
+  }
+  setInterval(() => refreshActionBadge(), 20000);
+
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local') return;
+    if (changes.edgier_google_config) {
+      googleConfigCache = changes.edgier_google_config.newValue || {
+        enabled: true,
+        defaultEmail: '',
+        services: {},
+        customHosts: {}
+      };
+    }
+    if (changes.edgier_pin_config) {
+      const val = changes.edgier_pin_config.newValue || {};
+      pinConfigCache = {
+        idleSeconds: Math.max(15, Number(val.idleSeconds) || 120),
+        lockOnMinimize: val.lockOnMinimize !== false
+      };
+      if (chrome.idle?.setDetectionInterval) {
+        chrome.idle.setDetectionInterval(pinConfigCache.idleSeconds);
+      }
+    }
+  });
+
+  chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
+    if (details.frameId !== 0 || !details.url) return;
+    if (!googleConfigCache) {
+      await loadRuntimeCaches();
+    }
+    const targetUrl = computeGoogleAuthUserRedirect(details.url, googleConfigCache);
+    if (!targetUrl) return;
+
+    const now = Date.now();
+    const prev = recentNavRedirects.get(details.tabId);
+    if (prev && prev.targetUrl === targetUrl && now - prev.ts < 1500) {
+      return;
+    }
+    recentNavRedirects.set(details.tabId, { targetUrl, ts: now });
+
+    try {
+      await chrome.tabs.update(details.tabId, { url: targetUrl });
+    } catch {
+      // Tab may have closed
+    }
+  });
+
+  chrome.windows.onFocusChanged.addListener(async () => {
+    if (!pinConfigCache.lockOnMinimize) return;
+    try {
+      const windows = await chrome.windows.getAll({ populate: false });
+      for (const win of windows) {
+        if ((win.incognito || markedPrivateWindows.has(win.id)) && win.state === 'minimized') {
+          await lockPrivateWindow(win.id);
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  });
+
+  if (chrome.windows?.onCreated) {
+    chrome.windows.onCreated.addListener(async (win) => {
+      if (!win || win.type !== 'normal' || win.incognito || hasRestoredForWindowSession) return;
+      hasRestoredForWindowSession = true;
+      await ensureStartupPinnedTabs({ openMissing: true });
+    });
+  }
+
+  chrome.windows.onRemoved.addListener(async (winId) => {
+    if (markedPrivateWindows.delete(winId) || lockedWindows.delete(winId)) {
+      await persistPrivateWindowSets();
+    }
+    try {
+      const remaining = await chrome.windows.getAll({ windowTypes: ['normal'] });
+      if (!remaining.some((w) => !w.incognito)) {
+        hasRestoredForWindowSession = false;
+      }
+    } catch {
+      // Ignore
+    }
+  });
+
+  if (chrome.idle?.onStateChanged) {
+    chrome.idle.onStateChanged.addListener(async (state) => {
+      if (state === 'idle' || state === 'locked') {
+        await lockAllPrivateWindows();
+      }
+    });
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || typeof msg.type !== 'string') return false;
+
+    (async () => {
+      switch (msg.type) {
+        case 'EDGIER_BOOTSTRAP_AUTH': {
+          const res = await bootstrapFromNativeHost();
+          const state = await getBridgeState();
+          sendResponse({ ...res, apiBase: state.apiBase, hasToken: Boolean(state.token) });
+          return;
+        }
+        case 'EDGIER_DROP_TRACKER_COOKIES': {
+          const res = await dropTrackerCookies(msg.url || sender?.tab?.url, msg.domain);
+          sendResponse({ ok: true, ...res });
+          return;
+        }
+        case 'EDGIER_CHECK_PRIVATE_CONTEXT': {
+          const winId = sender?.tab?.windowId;
+          const tabIncognito = Boolean(sender?.tab?.incognito);
+          const winPrivate = tabIncognito || (typeof winId === 'number' && markedPrivateWindows.has(winId));
+          const isLocked = winPrivate && typeof winId === 'number' && lockedWindows.has(winId);
+          sendResponse({ isPrivate: winPrivate, isLocked });
+          return;
+        }
+        case 'EDGIER_GET_WINDOW_PRIVATE_STATE': {
+          const winId = msg.windowId;
+          const isPriv = await isWindowPrivate(winId);
+          let isIncognito = false;
+          try {
+            const win = await chrome.windows.get(winId);
+            isIncognito = Boolean(win?.incognito);
+          } catch {
+            // Ignore
+          }
+          sendResponse({
+            isPrivate: isPriv,
+            isMarked: markedPrivateWindows.has(winId),
+            isIncognito,
+            isLocked: lockedWindows.has(winId)
+          });
+          return;
+        }
+        case 'EDGIER_MARK_WINDOW_PRIVATE': {
+          const winId = msg.windowId;
+          if (typeof winId !== 'number') {
+            sendResponse({ ok: false, error: 'Missing windowId' });
+            return;
+          }
+          const nextMarked = typeof msg.marked === 'boolean'
+            ? msg.marked
+            : !markedPrivateWindows.has(winId);
+          if (nextMarked) {
+            markedPrivateWindows.add(winId);
+          } else {
+            markedPrivateWindows.delete(winId);
+            lockedWindows.delete(winId);
+          }
+          await persistPrivateWindowSets();
+          const isPriv = await isWindowPrivate(winId);
+          try {
+            const win = await chrome.windows.get(winId, { populate: true });
+            for (const tab of win.tabs || []) {
+              if (!tab.id) continue;
+              chrome.tabs.sendMessage(tab.id, {
+                type: 'EDGIER_PRIVATE_STATUS',
+                isPrivate: isPriv,
+                isLocked: lockedWindows.has(winId)
+              }).catch(() => {});
+              chrome.tabs.sendMessage(tab.id, {
+                type: 'EDGIER_NAV_GUARD_SYNC',
+                isPrivate: Boolean(isPriv || tab.incognito)
+              }).catch(() => {});
+            }
+          } catch {
+            // Ignore
+          }
+          sendResponse({ ok: true, isPrivate: isPriv, isMarked: markedPrivateWindows.has(winId) });
+          return;
+        }
+        case 'EDGIER_LOCK_PRIVATE_NOW': {
+          let lockedCount = 0;
+          if (typeof msg.windowId === 'number') {
+            const priv = await isWindowPrivate(msg.windowId);
+            if (priv) {
+              lockedCount = await lockPrivateWindow(msg.windowId);
+            } else {
+              lockedCount = await lockAllPrivateWindows();
+            }
+          } else {
+            lockedCount = await lockAllPrivateWindows();
+          }
+          sendResponse({ ok: true, lockedCount });
+          return;
+        }
+        case 'EDGIER_PRIVATE_UNLOCKED': {
+          const winId = sender?.tab?.windowId;
+          if (typeof winId === 'number') {
+            lockedWindows.delete(winId);
+            await persistPrivateWindowSets();
+            try {
+              const win = await chrome.windows.get(winId, { populate: true });
+              for (const tab of win.tabs || []) {
+                if (!tab.id || tab.id === sender?.tab?.id) continue;
+                chrome.tabs.sendMessage(tab.id, { type: 'EDGIER_UNLOCK_PRIVATE' }).catch(() => {});
+              }
+            } catch {
+              // Ignore
+            }
+          }
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_VERIFY_PIN': {
+          const res = await verifyPin(msg.pin);
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_VAULT_QUERY': {
+          const res = await apiFetch('/v1/vault/query', {
+            method: 'POST',
+            body: {
+              origin: msg.origin,
+              include_secret: Boolean(msg.include_secret)
+            }
+          });
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_VAULT_SAVE': {
+          const res = await apiFetch('/v1/vault/entry', {
+            method: 'POST',
+            body: msg.entry
+          });
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_ZAP_ANALYZE_AND_SAVE': {
+          const res = await handleZapSave(msg.payload || {});
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_OPEN_RECORDER': {
+          const winId = await openStudioWindow('record');
+          sendResponse({ ok: true, winId });
+          return;
+        }
+        case 'EDGIER_CAPTURE_VISIBLE': {
+          const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : sender?.tab;
+          if (!tab?.windowId) {
+            sendResponse({ ok: false, error: 'No active tab' });
+            return;
+          }
+          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+          await chrome.storage.session.set({
+            edgier_pending_capture: {
+              kind: 'visible',
+              dataUrl,
+              title: tab.title || '',
+              ts: Date.now()
+            }
+          });
+          await openStudioWindow('shot');
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_START_AREA_SHOT': {
+          if (!msg.tabId) {
+            sendResponse({ ok: false, error: 'Missing tabId' });
+            return;
+          }
+          await chrome.scripting.executeScript({
+            target: { tabId: msg.tabId },
+            files: ['content/capture-overlay.js']
+          });
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_AREA_SELECTED': {
+          const tab = sender?.tab;
+          if (!tab?.windowId || !msg.rect) {
+            sendResponse({ ok: false, error: 'Missing tab or rect' });
+            return;
+          }
+          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+          await chrome.storage.session.set({
+            edgier_pending_capture: {
+              kind: 'area',
+              dataUrl,
+              rect: msg.rect,
+              title: tab.title || '',
+              ts: Date.now()
+            }
+          });
+          await openStudioWindow('shot');
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_CAPTURE_FULL_PAGE': {
+          const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : sender?.tab;
+          const sliceCount = await captureFullPageTab(tab);
+          sendResponse({ ok: true, sliceCount });
+          return;
+        }
+        case 'EDGIER_GET_MEET_QOS': {
+          await syncMeetPriorityState();
+          sendResponse({ ok: true, active: meetQosActive, manual: meetManualForce !== null });
+          return;
+        }
+        case 'EDGIER_TOGGLE_MEET_QOS': {
+          const next = typeof msg.active === 'boolean' ? msg.active : !meetQosActive;
+          meetManualForce = next ? true : null;
+          await applyMeetQos(next, next);
+          if (!next) await syncMeetPriorityState();
+          sendResponse({ ok: true, active: meetQosActive, manual: meetManualForce !== null });
+          return;
+        }
+        case 'EDGIER_GET_NAV_GUARD': {
+          const cfg = await getNavGuardConfig();
+          const winId = typeof msg.windowId === 'number' ? msg.windowId : sender?.tab?.windowId;
+          let isPriv = Boolean(sender?.tab?.incognito);
+          if (!isPriv && typeof winId === 'number') {
+            isPriv = await isWindowPrivate(winId);
+          }
+          sendResponse({
+            ok: true,
+            enabled: cfg.enabled,
+            isPrivate: isPriv,
+            allowlist: cfg.allowlist,
+            denylist: cfg.denylist
+          });
+          return;
+        }
+        case 'EDGIER_NAV_GUARD_PERMIT_NEXT': {
+          if (sender.tab?.id != null) {
+            recordNavPermit(sender.tab.id, msg.targetHost || '*');
+          }
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_NAV_GUARD_SUBFRAME_PROMPT': {
+          if (sender.tab?.id != null && typeof msg.targetUrl === 'string' && msg.targetUrl) {
+            await chrome.tabs.sendMessage(
+              sender.tab.id,
+              {
+                type: 'EDGIER_NAV_GUARD_SHOW_PROMPT',
+                targetUrl: msg.targetUrl,
+                kindLabel: msg.kindLabel || 'Allow new tab?'
+              },
+              { frameId: 0 }
+            ).catch(() => {});
+          }
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_TOGGLE_NAV_GUARD': {
+          const cfg = await getNavGuardConfig();
+          const next = typeof msg.enabled === 'boolean' ? msg.enabled : !cfg.enabled;
+          await chrome.storage.local.set({ edgier_nav_guard_enabled: next });
+          sendResponse({ ok: true, enabled: next });
+          return;
+        }
+        case 'EDGIER_NAV_GUARD_ALLOW_HOST': {
+          const host = String(msg.host || '').trim().toLowerCase();
+          const cfg = await getNavGuardConfig();
+          if (host) {
+            const nextAllow = cfg.allowlist.includes(host) ? cfg.allowlist : [...cfg.allowlist, host];
+            const nextDeny = cfg.denylist.filter((h) => h !== host);
+            await chrome.storage.local.set({
+              edgier_nav_guard_allowlist: nextAllow,
+              edgier_nav_guard_denylist: nextDeny
+            });
+            sendResponse({ ok: true, allowlist: nextAllow, denylist: nextDeny });
+          } else {
+            sendResponse({ ok: true, allowlist: cfg.allowlist, denylist: cfg.denylist });
+          }
+          return;
+        }
+        case 'EDGIER_NAV_GUARD_DENY_HOST': {
+          const host = String(msg.host || '').trim().toLowerCase();
+          const cfg = await getNavGuardConfig();
+          if (host) {
+            const nextDeny = cfg.denylist.includes(host) ? cfg.denylist : [...cfg.denylist, host];
+            const nextAllow = cfg.allowlist.filter((h) => h !== host);
+            await chrome.storage.local.set({
+              edgier_nav_guard_denylist: nextDeny,
+              edgier_nav_guard_allowlist: nextAllow
+            });
+            sendResponse({ ok: true, allowlist: nextAllow, denylist: nextDeny });
+          } else {
+            sendResponse({ ok: true, allowlist: cfg.allowlist, denylist: cfg.denylist });
+          }
+          return;
+        }
+        case 'EDGIER_NAV_GUARD_REMOVE_HOST': {
+          const host = String(msg.host || '').trim().toLowerCase();
+          const cfg = await getNavGuardConfig();
+          const nextAllow = cfg.allowlist.filter((h) => h !== host);
+          const nextDeny = cfg.denylist.filter((h) => h !== host);
+          await chrome.storage.local.set({
+            edgier_nav_guard_allowlist: nextAllow,
+            edgier_nav_guard_denylist: nextDeny
+          });
+          sendResponse({ ok: true, allowlist: nextAllow, denylist: nextDeny });
+          return;
+        }
+        case 'EDGIER_OPEN_NAV_SETTINGS': {
+          const optBase = chrome.runtime.getURL('options/options.html');
+          const optUrl = `${optBase}#nav-permissions`;
+          const existing = await chrome.tabs.query({ url: `${optBase}*` }).catch(() => []);
+          if (existing.length > 0 && existing[0].id) {
+            await chrome.tabs.update(existing[0].id, { url: optUrl, active: true }).catch(() => {});
+            if (existing[0].windowId) {
+              await chrome.windows.update(existing[0].windowId, { focused: true }).catch(() => {});
+            }
+          } else {
+            await chrome.tabs.create({ url: optUrl }).catch(() => {});
+          }
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_START_MEDIA_PICKER': {
+          let targetTabId = typeof msg.tabId === 'number' ? msg.tabId : null;
+          if (!targetTabId) {
+            const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+            targetTabId = active?.id || null;
+          }
+          if (!targetTabId) {
+            sendResponse({ ok: false, error: 'No active tab to inspect' });
+            return;
+          }
+          await chrome.scripting.executeScript({
+            target: { tabId: targetTabId },
+            files: ['content/media-picker.js']
+          });
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_PICKED_MEDIA': {
+          const res = await handlePickedMedia(msg);
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_GET_MEDIA_JOB': {
+          const jobsRes = await apiFetch('/v1/media/downloads');
+          const jobs = Array.isArray(jobsRes.data?.jobs) ? jobsRes.data.jobs : [];
+          const job = jobs.find((j) => j.id === msg.jobId) || null;
+          sendResponse({ ok: jobsRes.ok, job });
+          return;
+        }
+        case 'EDGIER_GET_STARTUP_PINNED': {
+          const urls = await getStartupPinnedUrls();
+          sendResponse({ ok: true, urls, count: urls.length });
+          return;
+        }
+        case 'EDGIER_SAVE_CURRENT_PINNED_AS_STARTUP': {
+          const allTabs = await chrome.tabs.query({});
+          const targetWinId = typeof msg.windowId === 'number'
+            ? msg.windowId
+            : (allTabs.find((t) => !t.incognito && t.pinned)?.windowId ?? null);
+          const pinnedTabs = allTabs.filter((t) =>
+            t.pinned &&
+            !t.incognito &&
+            (targetWinId === null || t.windowId === targetWinId) &&
+            /^https?:\/\//i.test(String(t.url || ''))
+          );
+          const urls = [];
+          const seen = new Set();
+          for (const t of pinnedTabs) {
+            if (!seen.has(t.url)) {
+              seen.add(t.url);
+              urls.push(t.url);
+            }
+            if (t.id && t.autoDiscardable !== false) {
+              chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
+            }
+          }
+          await chrome.storage.local.set({ edgier_startup_pinned_urls: urls });
+          apiFetch('/v1/system/startup', {
+            method: 'PATCH',
+            body: { startup_pinned_urls: urls }
+          }).catch(() => {});
+          apiFetch('/v1/preconnect', { method: 'POST', body: { urls } }).catch(() => {});
+          sendResponse({ ok: true, urls, count: urls.length });
+          return;
+        }
+        case 'EDGIER_RESTORE_STARTUP_PINNED': {
+          const res = await ensureStartupPinnedTabs({ openMissing: true });
+          sendResponse({ ok: true, ...res });
+          return;
+        }
+        case 'EDGIER_CLOSE_ACTIVE_TAB': {
+          let targetTab = sender?.tab || null;
+          if (!targetTab?.id) {
+            const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+            targetTab = active || null;
+          }
+          if (!targetTab?.id) {
+            sendResponse({ ok: false, closed: false, error: 'No active tab' });
+            return;
+          }
+          if (targetTab.pinned) {
+            sendResponse({ ok: true, closed: false, protected: true });
+            return;
+          }
+          await chrome.tabs.remove(targetTab.id).catch(() => {});
+          sendResponse({ ok: true, closed: true });
+          return;
+        }
+        case 'EDGIER_REOPEN_CLOSED_TAB': {
+          if (chrome.sessions?.restore) {
+            await chrome.sessions.restore().catch(() => {});
+          }
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_OPEN_NEW_TAB': {
+          const rawUrl = String(msg.url || '').trim();
+          if (!/^https?:\/\//i.test(rawUrl)) {
+            sendResponse({ ok: false, error: 'Invalid http/https URL' });
+            return;
+          }
+          const created = await chrome.tabs.create({
+            url: rawUrl,
+            active: Boolean(msg.active),
+            openerTabId: sender?.tab?.id
+          }).catch(() => null);
+          sendResponse({ ok: Boolean(created), tabId: created?.id || null });
+          return;
+        }
+        case 'EDGIER_START_ZAP_ON_TAB': {
+          const tabId = sender?.tab?.id;
+          if (!tabId) {
+            sendResponse({ ok: false, error: 'No tab id' });
+            return;
+          }
+          await chrome.tabs.sendMessage(tabId, { type: 'EDGIER_START_ZAP' }).catch(() => {});
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'EDGIER_GET_SITE_PROFILES': {
+          const profiles = await getSiteProfiles();
+          sendResponse({ ok: true, profiles });
+          return;
+        }
+        case 'EDGIER_SET_SITE_PROFILE': {
+          const host = normalizeSiteKey(msg.host);
+          const rawLevel = String(msg.level || 'aggressive').trim().toLowerCase();
+          if (!host) {
+            sendResponse({ ok: false, error: 'Missing host' });
+            return;
+          }
+          if (!SITE_LEVELS.includes(rawLevel)) {
+            sendResponse({ ok: false, error: 'Invalid protection level' });
+            return;
+          }
+          const cur = await getSiteProfiles();
+          const next = { ...cur };
+          if (rawLevel === 'aggressive') {
+            delete next[host];
+          } else {
+            next[host] = rawLevel;
+          }
+          await chrome.storage.local.set({ edgier_site_profiles: next });
+          const shieldRes = await apiFetch('/v1/config', {
+            method: 'PATCH',
+            body: { site_profiles: next }
+          }).catch(() => ({ ok: false }));
+          sendResponse({
+            ok: true,
+            siteKey: host,
+            level: rawLevel,
+            profiles: next,
+            shieldSynced: Boolean(shieldRes?.ok)
+          });
+          return;
+        }
+        case 'EDGIER_FETCH_IMAGE_DATA_URL': {
+          const rawUrl = String(msg.url || '').trim();
+          if (!/^https?:\/\//i.test(rawUrl)) {
+            sendResponse({ ok: false, error: 'Unsupported URL' });
+            return;
+          }
+          try {
+            const resp = await fetch(rawUrl, { credentials: 'include' });
+            if (!resp.ok) {
+              sendResponse({ ok: false, error: `HTTP ${resp.status}` });
+              return;
+            }
+            const buf = await resp.arrayBuffer();
+            if (!buf.byteLength || buf.byteLength > 25 * 1024 * 1024) {
+              sendResponse({ ok: false, error: 'Image size out of range' });
+              return;
+            }
+            const mimeRaw = (resp.headers.get('content-type') || 'image/png').split(';')[0].trim().toLowerCase();
+            const mime = mimeRaw.startsWith('image/') ? mimeRaw : 'image/png';
+            const bytes = new Uint8Array(buf);
+            let bin = '';
+            const chunk = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunk) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+            }
+            sendResponse({ ok: true, dataUrl: `data:${mime};base64,${btoa(bin)}` });
+          } catch (err) {
+            sendResponse({ ok: false, error: err?.message || 'Fetch failed' });
+          }
+          return;
+        }
+        case 'EDGIER_FETCH_CSS_TEXT': {
+          try {
+            const rawUrl = String(msg.url || '');
+            const parsedUrl = new URL(rawUrl);
+            if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+              sendResponse({ ok: false, error: 'Unsupported protocol' });
+              return;
+            }
+            const cssCache = (self.__edgierCssFetchCache ||= new Map());
+            const cached = cssCache.get(parsedUrl.href);
+            if (cached !== undefined) {
+              cssCache.delete(parsedUrl.href);
+              cssCache.set(parsedUrl.href, cached);
+              sendResponse({ ok: true, cssText: cached });
+              return;
+            }
+            const resp = await fetch(parsedUrl.href, { credentials: 'omit' });
+            if (!resp.ok) {
+              sendResponse({ ok: false, error: `HTTP ${resp.status}` });
+              return;
+            }
+            const text = await resp.text();
+            if (text.length > 2 * 1024 * 1024) {
+              sendResponse({ ok: false, error: 'Stylesheet exceeds 2 MiB cap' });
+              return;
+            }
+            if (cssCache.size >= 200) {
+              const oldest = cssCache.keys().next().value;
+              if (oldest !== undefined) cssCache.delete(oldest);
+            }
+            cssCache.set(parsedUrl.href, text);
+            sendResponse({ ok: true, cssText: text });
+          } catch (err) {
+            sendResponse({ ok: false, error: err?.message || 'CSS fetch failed' });
+          }
+          return;
+        }
+        default:
+          sendResponse({ ok: false, error: `Unknown message type: ${msg.type}` });
+      }
+    })();
+    return true;
+  });
+
+  if (chrome.runtime?.onMessageExternal) {
+    chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
+      (async () => {
+        if (!msg || typeof msg !== 'object') {
+          sendResponse({ ok: false });
+          return;
+        }
+        if (msg.type === 'EDGIER_DARK_GET_HOSTS') {
+          const hosts = await getDarkExcludedHosts();
+          sendResponse({ ok: true, hosts });
+          return;
+        }
+        if (msg.type === 'EDGIER_DARK_TOGGLE_HOST') {
+          const host = String(msg.host || '').trim().toLowerCase();
+          if (!host) {
+            sendResponse({ ok: false, error: 'Missing host' });
+            return;
+          }
+          const cur = await getDarkExcludedHosts();
+          const isLight = !cur.includes(host);
+          const next = isLight ? [...cur, host] : cur.filter((h) => h !== host);
+          await chrome.storage.local.set({ darkExcludedDomains: next, edgier_dark_excluded: next });
+          apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: next } }).catch(() => {});
+          sendResponse({ ok: true, isLight, hosts: next });
+          return;
+        }
+        sendResponse({ ok: false });
+      })();
+      return true;
+    });
+  }
+}
+
+async function getDarkExcludedHosts() {
+  const local = await chrome.storage.local.get(['darkExcludedDomains', 'edgier_dark_excluded']);
+  if (Array.isArray(local.darkExcludedDomains)) return local.darkExcludedDomains;
+  if (Array.isArray(local.edgier_dark_excluded)) return local.edgier_dark_excluded;
+  return [];
+}
+
+async function getSiteProfiles() {
+  const local = await chrome.storage.local.get(['edgier_site_profiles']);
+  const raw = local.edgier_site_profiles;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = normalizeSiteKey(k);
+    if (key && SITE_LEVELS.includes(v) && v !== 'aggressive') {
+      clean[key] = v;
+    }
+  }
+  return clean;
+}
+
+async function syncSiteProfilesFromShield() {
+  try {
+    const res = await apiFetch('/v1/config', { timeoutMs: 1500 });
+    if (!res.ok || !res.data || typeof res.data.site_profiles !== 'object') return;
+    const shieldProfiles = {};
+    for (const [k, v] of Object.entries(res.data.site_profiles || {})) {
+      const key = normalizeSiteKey(k);
+      if (key && SITE_LEVELS.includes(v) && v !== 'aggressive') {
+        shieldProfiles[key] = v;
+      }
+    }
+    const localProfiles = await getSiteProfiles();
+    if (Object.keys(shieldProfiles).length > 0) {
+      await chrome.storage.local.set({ edgier_site_profiles: shieldProfiles });
+    } else if (Object.keys(localProfiles).length > 0) {
+      await apiFetch('/v1/config', {
+        method: 'PATCH',
+        body: { site_profiles: localProfiles }
+      }).catch(() => {});
+    }
+  } catch {
+    // Shield offline
+  }
+}
+
+async function getStartupPinnedUrls() {
+  const local = await chrome.storage.local.get(['edgier_startup_pinned_urls']);
+  if (Array.isArray(local.edgier_startup_pinned_urls)) {
+    return local.edgier_startup_pinned_urls;
+  }
+  try {
+    const sysRes = await apiFetch('/v1/system/startup');
+    if (sysRes.ok && Array.isArray(sysRes.data?.startup_pinned_urls) && sysRes.data.startup_pinned_urls.length > 0) {
+      await chrome.storage.local.set({ edgier_startup_pinned_urls: sysRes.data.startup_pinned_urls });
+      return sysRes.data.startup_pinned_urls;
+    }
+  } catch {
+    // Fallback to defaults when shield is unreachable
+  }
+  await chrome.storage.local.set({ edgier_startup_pinned_urls: DEFAULT_STARTUP_PINNED_URLS });
+  return DEFAULT_STARTUP_PINNED_URLS;
+}
+
+async function protectPinnedTabsInMemory() {
+  if (!chrome.tabs?.query) return 0;
+  let protectedCount = 0;
+  try {
+    const tabs = await chrome.tabs.query({ pinned: true });
+    for (const t of tabs) {
+      protectedCount += 1;
+      if (t.id && t.autoDiscardable !== false) {
+        await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore window teardown races
+  }
+  return protectedCount;
+}
+
+async function ensureStartupPinnedTabs({ openMissing = false } = {}) {
+  const urls = await getStartupPinnedUrls();
+  if (urls.length > 0) {
+    apiFetch('/v1/preconnect', { method: 'POST', body: { urls } }).catch(() => {});
+  }
+  let opened = 0;
+  if (openMissing && urls.length > 0 && chrome.tabs?.query) {
+    try {
+      const allTabs = await chrome.tabs.query({});
+      const normalWin = (await chrome.windows?.getAll?.({ windowTypes: ['normal'] }))?.find((w) => !w.incognito);
+      const winId = normalWin?.id ?? allTabs.find((t) => !t.incognito)?.windowId;
+      const missing = computeMissingStartupPinnedUrls(allTabs, urls);
+      for (const url of missing) {
+        const created = await chrome.tabs.create({
+          windowId: winId,
+          url,
+          pinned: true,
+          active: false
+        }).catch(() => null);
+        if (created?.id) {
+          opened += 1;
+          await chrome.tabs.update(created.id, { autoDiscardable: false }).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore startup window lookup errors
+    }
+  }
+  const protectedCount = await protectPinnedTabsInMemory();
+  return { count: urls.length, opened, protectedCount };
+}
+
+async function reinjectNavGuardIntoOpenTabs() {
+  if (!chrome.tabs?.query || !chrome.scripting?.executeScript) return 0;
+  let injected = 0;
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const t of tabs) {
+      if (!t.id || !/^https?:\/\//i.test(String(t.url || ''))) continue;
+      await chrome.scripting.executeScript({
+        target: { tabId: t.id, allFrames: true },
+        files: ['content/nav-guard-bridge.js'],
+        world: 'ISOLATED'
+      }).catch(() => {});
+      await chrome.scripting.executeScript({
+        target: { tabId: t.id, allFrames: true },
+        files: ['content/nav-guard-main.js'],
+        world: 'MAIN'
+      }).catch(() => {});
+      injected += 1;
+    }
+  } catch {
+    // Ignore tab/script query errors
+  }
+  return injected;
+}
+
+async function getNavGuardConfig() {
+  const local = await chrome.storage.local.get([
+    'edgier_nav_guard_enabled',
+    'edgier_nav_guard_allowlist',
+    'edgier_nav_guard_denylist'
+  ]);
+  return {
+    enabled: local.edgier_nav_guard_enabled !== false,
+    allowlist: Array.isArray(local.edgier_nav_guard_allowlist)
+      ? local.edgier_nav_guard_allowlist
+      : [],
+    denylist: Array.isArray(local.edgier_nav_guard_denylist)
+      ? local.edgier_nav_guard_denylist
+      : []
+  };
+}
+
+async function handlePickedMedia(msg) {
+  const mediaType = msg.mediaType === 'image' ? 'image' : 'video';
+  const referer = String(msg.referer || msg.pageUrl || '');
+  let pageHost = '';
+  try {
+    pageHost = new URL(msg.pageUrl || referer || 'http://localhost/').hostname.toLowerCase();
+  } catch {}
+
+  if (mediaType === 'image') {
+    if (!msg.src || !/^https?:\/\//i.test(msg.src)) {
+      return { ok: false, error: 'Only http/https images are supported via Shield.' };
+    }
+    const dl = await apiFetch('/v1/media/download', {
+      method: 'POST',
+      body: {
+        url: msg.src,
+        referer,
+        kind: 'image'
+      }
+    });
+    return {
+      ok: Boolean(dl.ok),
+      job: dl.data?.job || null,
+      error: dl.ok ? null : (dl.data?.error || dl.error || 'Image download failed')
+    };
+  }
+
+  const detPath = pageHost
+    ? `/v1/media/detected?host=${encodeURIComponent(pageHost)}`
+    : '/v1/media/detected';
+  const detRes = await apiFetch(detPath);
+  const items = Array.isArray(detRes.data?.items) ? detRes.data.items : [];
+
+  if (msg.src && !msg.isBlob && /^https?:\/\//i.test(msg.src)) {
+    const exact = items.find((i) => i.url === msg.src);
+    if (exact?.drm) {
+      return { ok: false, error: 'DRM-protected video cannot be downloaded.' };
+    }
+    const body = exact
+      ? { media_id: exact.id, referer }
+      : { url: msg.src, referer };
+    const dl = await apiFetch('/v1/media/download', { method: 'POST', body });
+    return {
+      ok: Boolean(dl.ok),
+      job: dl.data?.job || null,
+      error: dl.ok ? null : (dl.data?.error || dl.error || 'Video download failed')
+    };
+  }
+
+  const hostMatches = items.filter((i) => {
+    if (!pageHost) return true;
+    const h = String(i.host || '').toLowerCase();
+    return h === pageHost || h.endsWith(`.${pageHost}`) || pageHost.endsWith(`.${h}`);
+  });
+  const candidates = hostMatches.length > 0 ? hostMatches : items;
+  const nonDrm = candidates.filter((i) => !i.drm);
+  if (nonDrm.length === 0) {
+    if (candidates.some((i) => i.drm)) {
+      return { ok: false, error: 'DRM-protected video cannot be downloaded.' };
+    }
+    return {
+      ok: false,
+      error: 'No captured stream for this blob player yet. Play it for 2s and retry.'
+    };
+  }
+
+  const chosen =
+    nonDrm.find((i) => i.kind === 'hls') ||
+    nonDrm[0];
+  const dl = await apiFetch('/v1/media/download', {
+    method: 'POST',
+    body: { media_id: chosen.id, referer }
+  });
+  return {
+    ok: Boolean(dl.ok),
+    job: dl.data?.job || null,
+    error: dl.ok ? null : (dl.data?.error || dl.error || 'Video download failed')
+  };
+}
+
+async function openStudioWindow(mode = 'record') {
+  const targetUrl = chrome.runtime.getURL(`recorder/recorder.html?mode=${encodeURIComponent(mode)}`);
+  const baseUrl = chrome.runtime.getURL('recorder/recorder.html');
+  try {
+    const existingTabs = await chrome.tabs.query({ url: `${baseUrl}*` });
+    if (existingTabs.length > 0 && existingTabs[0].windowId) {
+      await chrome.tabs.update(existingTabs[0].id, { url: targetUrl, active: true });
+      await chrome.windows.update(existingTabs[0].windowId, { focused: true });
+      return existingTabs[0].windowId;
+    }
+  } catch {
+    // Open fresh window
+  }
+  const win = await chrome.windows.create({
+    url: targetUrl,
+    type: 'popup',
+    width: 460,
+    height: 580
+  });
+  return win?.id || null;
+}
+
+async function captureFullPageTab(tab) {
+  if (!tab?.id || !tab?.windowId) throw new Error('No active tab');
+  const [{ result: metrics }] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => ({
+      scrollHeight: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
+      viewportHeight: window.innerHeight,
+      viewportWidth: window.innerWidth,
+      dpr: window.devicePixelRatio || 1,
+      origX: window.scrollX,
+      origY: window.scrollY
+    })
+  });
+  const step = Math.max(200, metrics.viewportHeight - 40);
+  const maxSlices = 16;
+  const slices = [];
+  let y = 0;
+  for (let i = 0; i < maxSlices; i++) {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: (scrollY) => window.scrollTo(0, scrollY),
+      args: [y]
+    });
+    await new Promise((r) => setTimeout(r, 320));
+    const [{ result: actualY }] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => window.scrollY
+    });
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    slices.push({ y: actualY, dataUrl });
+    if (actualY + metrics.viewportHeight >= metrics.scrollHeight - 2) break;
+    const nextY = y + step;
+    if (nextY >= metrics.scrollHeight) break;
+    y = nextY;
+  }
+  await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: (ox, oy) => window.scrollTo(ox, oy),
+    args: [metrics.origX, metrics.origY]
+  });
+  await chrome.storage.session.set({
+    edgier_pending_capture: {
+      kind: 'fullpage',
+      slices,
+      fullHeight: metrics.scrollHeight,
+      viewportHeight: metrics.viewportHeight,
+      viewportWidth: metrics.viewportWidth,
+      dpr: metrics.dpr,
+      title: tab.title || '',
+      ts: Date.now()
+    }
+  });
+  await openStudioWindow('shot');
+  return slices.length;
+}
+
+// --- Shield <-> Extension Agent SSE Command Bridge ---
+
+let agentBridgeRunning = false;
+let agentBridgeTimer = null;
+let agentBridgeBackoffMs = 2000;
+
+async function resolveAgentTargetTabId(explicitTabId) {
+  if (typeof explicitTabId === 'number' && Number.isFinite(explicitTabId)) {
+    return explicitTabId;
+  }
+  const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+  if (active && active[0]?.id) return active[0].id;
+  const anyActive = await chrome.tabs.query({ active: true }).catch(() => []);
+  return anyActive?.[0]?.id || null;
+}
+
+async function sendMessageWithAgentInject(tabId, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
+  } catch {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      files: ['content/agent-dom.js']
+    });
+    return await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
+  }
+}
+
+async function executeAgentCommand(cmd) {
+  const op = String(cmd?.op || '');
+  const payload = cmd?.payload && typeof cmd.payload === 'object' ? cmd.payload : {};
+
+  if (op === 'tabs.list') {
+    const tabs = await chrome.tabs.query({});
+    return {
+      ok: true,
+      data: {
+        tabs: tabs.map((t) => ({
+          tabId: t.id,
+          windowId: t.windowId,
+          active: Boolean(t.active),
+          pinned: Boolean(t.pinned),
+          incognito: Boolean(t.incognito),
+          title: t.title || '',
+          url: t.url || ''
+        }))
+      }
+    };
+  }
+
+  if (op === 'tab.snapshot') {
+    const tabId = await resolveAgentTargetTabId(payload.tab_id);
+    if (!tabId) return { ok: false, error: 'No active browser tab found' };
+    const snap = await sendMessageWithAgentInject(tabId, {
+      type: 'EDGIER_AGENT_SNAPSHOT',
+      options: {
+        maxElements: payload.max_elements,
+        maxMarkdownChars: payload.max_markdown_chars,
+        showMarkers: Boolean(payload.show_markers)
+      }
+    });
+    if (!snap || snap.ok === false) {
+      return { ok: false, error: snap?.error || 'Snapshot failed' };
+    }
+    return { ok: true, data: { tabId, ...snap } };
+  }
+
+  if (op === 'tab.act') {
+    const action = String(payload.action || '').toLowerCase();
+    if (action === 'navigate') {
+      const url = String(payload.url || '').trim();
+      let parsed;
+      try {
+        parsed = new URL(url);
+      } catch {
+        return { ok: false, error: 'Invalid navigation URL' };
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, error: 'Only http:// and https:// URLs are allowed' };
+      }
+      const tabId = await resolveAgentTargetTabId(payload.tab_id);
+      if (!tabId) return { ok: false, error: 'No target tab found' };
+      await chrome.tabs.update(tabId, { url: parsed.href });
+      return { ok: true, data: { action: 'navigate', tabId, url: parsed.href } };
+    }
+
+    if (action === 'new_tab') {
+      const url = String(payload.url || '').trim();
+      let targetUrl = 'about:blank';
+      if (url) {
+        let parsed;
+        try {
+          parsed = new URL(url);
+        } catch {
+          return { ok: false, error: 'Invalid URL for new_tab' };
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { ok: false, error: 'Only http:// and https:// URLs are allowed' };
+        }
+        targetUrl = parsed.href;
+      }
+      const created = await chrome.tabs.create({ url: targetUrl, active: payload.active !== false });
+      return { ok: true, data: { action: 'new_tab', tabId: created.id, url: targetUrl } };
+    }
+
+    const tabId = await resolveAgentTargetTabId(payload.tab_id);
+    if (!tabId) return { ok: false, error: 'No active browser tab found' };
+    const res = await sendMessageWithAgentInject(tabId, {
+      type: 'EDGIER_AGENT_ACT',
+      payload
+    });
+    if (!res) return { ok: false, error: 'No response from page agent' };
+    return { ok: Boolean(res.ok), data: res, error: res.ok ? null : (res.error || 'Action failed') };
+  }
+
+  return { ok: false, error: `Unknown bridge op: ${op}` };
+}
+
+function scheduleAgentBridgeReconnect() {
+  if (agentBridgeTimer) return;
+  const delay = agentBridgeBackoffMs;
+  agentBridgeBackoffMs = Math.min(30000, Math.round(agentBridgeBackoffMs * 1.6));
+  agentBridgeTimer = setTimeout(() => {
+    agentBridgeTimer = null;
+    startAgentCommandBridge();
+  }, delay);
+}
+
+async function startAgentCommandBridge() {
+  if (agentBridgeRunning) return;
+  const { apiBase, token } = await getBridgeState();
+  if (!token) {
+    scheduleAgentBridgeReconnect();
+    return;
+  }
+
+  agentBridgeRunning = true;
+  try {
+    const resp = await fetch(`${apiBase}/v1/agent/commands/stream`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    agentBridgeBackoffMs = 2000;
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const frames = buf.split(/\r?\n\r?\n/);
+      buf = frames.pop() || '';
+      for (const frame of frames) {
+        const dataLines = frame
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (!dataLines.length) continue;
+        const raw = dataLines.join('\n');
+        let msg = null;
+        try {
+          msg = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        if (!msg || !msg.id || !msg.op) continue;
+        executeAgentCommand(msg)
+          .catch((err) => ({ ok: false, error: err?.message || 'Agent command failed' }))
+          .then((result) => apiFetch(`/v1/agent/commands/${encodeURIComponent(msg.id)}/result`, {
+            method: 'POST',
+            body: result
+          }))
+          .catch(() => {});
+      }
+    }
+  } catch {
+    // Reconnect quietly when Shield restarts or offline
+  } finally {
+    agentBridgeRunning = false;
+    scheduleAgentBridgeReconnect();
+  }
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.webNavigation) {
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'session' && (changes.auth_token || changes.token)) {
+      agentBridgeBackoffMs = 2000;
+      startAgentCommandBridge();
+    }
+  });
+  registerServiceWorkerListeners();
+}

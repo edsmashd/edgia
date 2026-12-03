@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Edgia Quarantine: {{HOST}}</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #202020;
+      --card: #282828;
+      --subtle: rgba(255, 255, 255, 0.04);
+      --border: rgba(255, 255, 255, 0.09);
+      --divider: rgba(255, 255, 255, 0.06);
+      --text: #f3f3f3;
+      --muted: #a6a6a6;
+      --danger: #c42b1c;
+      --danger-hover: #d13438;
+      --danger-ink: #ff99a4;
+      --warn: #fce100;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font: 13.5px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    .panel {
+      width: 100%;
+      max-width: 580px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 24px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+    }
+    .hdr {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      margin-bottom: 10px;
+    }
+    .glyph {
+      width: 32px;
+      height: 32px;
+      border-radius: 6px;
+      background: rgba(255, 153, 164, 0.12);
+      border: 1px solid rgba(255, 153, 164, 0.28);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.3;
+    }
+    p.lead {
+      margin: 0 0 18px;
+      color: var(--muted);
+      line-height: 1.5;
+      font-size: 13px;
+    }
+    .details {
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 18px;
+      font-size: 12.5px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--divider);
+    }
+    .row:last-child { border-bottom: none; }
+    .label { color: var(--muted); }
+    .value {
+      font-family: ui-monospace, Consolas, monospace;
+      word-break: break-all;
+      text-align: right;
+      color: var(--text);
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    form { margin: 0; flex: 1 1 200px; }
+    button {
+      width: 100%;
+      cursor: pointer;
+      padding: 9px 14px;
+      border-radius: 5px;
+      font: 600 13px/1.2 inherit;
+      border: 1px solid var(--border);
+      transition: background 120ms ease;
+    }
+    .btn-block {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #ffffff;
+    }
+    .btn-block:hover { background: var(--danger-hover); }
+    .btn-proceed {
+      background: rgba(255, 255, 255, 0.055);
+      color: var(--text);
+    }
+    .btn-proceed:hover { background: rgba(255, 255, 255, 0.09); }
+    .footnote {
+      margin: 14px 0 0;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main class="panel" data-edgier-quarantine="true">
+    <div class="hdr">
+      <span class="glyph" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+          <path d="M12 2.4L19.6 5.5V11.3C19.6 16.3 16.4 20.1 12 21.7C7.6 20.1 4.4 16.3 4.4 11.3V5.5Z" stroke="#FF99A4" stroke-width="1.9" stroke-linejoin="round"/>
+          <path d="M12 8.2V12.8M12 16.2H12.01" stroke="#FF99A4" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <h1>Navigation to <span data-field="host">{{HOST}}</span> paused</h1>
+    </div>
+    <p class="lead">
+      Edgia Shield paused this navigation before loading remote content because this domain matched a quarantine policy.
+    </p>
+
+    <section class="details">
+      <div class="row">
+        <span class="label">Requested host</span>
+        <span class="value" data-field="host">{{HOST}}</span>
+      </div>
+      <div class="row">
+        <span class="label">Canonical host</span>
+        <span class="value" data-field="canonical_host">{{CANONICAL_HOST}}</span>
+      </div>
+      <div class="row">
+        <span class="label">Reason</span>
+        <span class="value" data-field="reason">{{REASON}}</span>
+      </div>
+      <div class="row">
+        <span class="label">Domain age (days)</span>
+        <span class="value" data-field="domain_age_days">{{DOMAIN_AGE_DAYS}}</span>
+      </div>
+      <div class="row">
+        <span class="label">Target URL</span>
+        <span class="value" data-field="target_url">{{TARGET_URL}}</span>
+      </div>
+    </section>
+
+    <div class="actions">
+      <form method="POST" action="http://127.0.0.1:{{API_PORT}}/v1/quarantine/decide">
+        <input type="hidden" name="token" value="{{DECISION_TOKEN}}" />
+        <input type="hidden" name="host" value="{{HOST}}" />
+        <input type="hidden" name="canonical_host" value="{{CANONICAL_HOST_RAW}}" />
+        <input type="hidden" name="reason" value="{{REASON}}" />
+        <input type="hidden" name="domain_age_days" value="{{DOMAIN_AGE_DAYS_RAW}}" />
+        <input type="hidden" name="target_url" value="{{TARGET_URL}}" />
+        <input type="hidden" name="action" value="block_forever" />
+        <button type="submit" class="btn-block" id="edgier-block-forever">Block Forever</button>
+      </form>
+
+      <form method="POST" action="http://127.0.0.1:{{API_PORT}}/v1/quarantine/decide">
+        <input type="hidden" name="token" value="{{DECISION_TOKEN}}" />
+        <input type="hidden" name="host" value="{{HOST}}" />
+        <input type="hidden" name="canonical_host" value="{{CANONICAL_HOST_RAW}}" />
+        <input type="hidden" name="reason" value="{{REASON}}" />
+        <input type="hidden" name="domain_age_days" value="{{DOMAIN_AGE_DAYS_RAW}}" />
+        <input type="hidden" name="target_url" value="{{TARGET_URL}}" />
+        <input type="hidden" name="action" value="proceed_once" />
+        <button type="submit" class="btn-proceed" id="edgier-proceed-once">Proceed Once</button>
+      </form>
+    </div>
+
+    <p class="footnote">
+      Single-use HMAC verification token bound to this request. Enforced locally by Edgia Shield.
+    </p>
+  </main>
+</body>
+</html>

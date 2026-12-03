@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuarantineDecision",
+  "type": "object",
+  "required": ["token", "host", "reason", "action"],
+  "properties": {
+    "token": { "type": "string" },
+    "host": { "type": "string" },
+    "canonical_host": { "type": ["string", "null"] },
+    "reason": { "type": "string", "enum": ["blocklist", "nrd", "redirect_anomaly"] },
+    "domain_age_days": { "type": ["integer", "null"] },
+    "action": { "type": "string", "enum": ["block_forever", "proceed_once"] }
+  }
+}

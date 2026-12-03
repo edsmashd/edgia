@@ -1,0 +1,517 @@
+use std::path::{Path, PathBuf};
+
+pub fn build_relaunch_command(launcher_exe: &Path) -> String {
+    format!("\"{}\"", launcher_exe.display())
+}
+
+pub fn find_launcher_assets() -> (Option<PathBuf>, Option<PathBuf>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return (None, None);
+    };
+    let launcher_exe = exe
+        .parent()
+        .map(|d| d.join(if cfg!(windows) { "edgier-launcher.exe" } else { "edgier-launcher" }))
+        .filter(|p| p.is_file());
+
+    let mut ico_path = None;
+    for ancestor in exe.ancestors() {
+        let candidate = ancestor.join("launcher").join("edgier.ico");
+        if candidate.is_file() {
+            ico_path = Some(candidate);
+            break;
+        }
+    }
+    (launcher_exe, ico_path)
+}
+
+#[cfg(windows)]
+pub fn current_desktop_name() -> Option<String> {
+    win32_impl::current_desktop_name()
+}
+
+#[cfg(not(windows))]
+pub fn current_desktop_name() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub fn spawn_taskbar_identity_watcher() {
+    let is_isolated_test = std::env::var("EDGIER_DATA_DIR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if is_isolated_test {
+        return;
+    }
+
+    std::thread::Builder::new()
+        .name("edgier-taskbar-stamper".to_string())
+        .spawn(move || {
+            win32_impl::run_watcher_loop();
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_taskbar_identity_watcher() {}
+
+#[cfg(windows)]
+mod win32_impl {
+    use super::{build_relaunch_command, find_launcher_assets};
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+    use std::time::Duration;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_LOADFROMFILE: u32 = 0x00000010;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const VT_LPWSTR: u16 = 31;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct PropertyKey {
+        fmtid: Guid,
+        pid: u32,
+    }
+
+    const FMTID_APP_USER_MODEL: Guid = Guid {
+        data1: 0x9F4C2855,
+        data2: 0x9F79,
+        data3: 0x4B39,
+        data4: [0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3],
+    };
+
+    const PKEY_RELAUNCH_COMMAND: PropertyKey = PropertyKey {
+        fmtid: FMTID_APP_USER_MODEL,
+        pid: 2,
+    };
+    const PKEY_RELAUNCH_ICON: PropertyKey = PropertyKey {
+        fmtid: FMTID_APP_USER_MODEL,
+        pid: 3,
+    };
+    const PKEY_RELAUNCH_DISPLAY_NAME: PropertyKey = PropertyKey {
+        fmtid: FMTID_APP_USER_MODEL,
+        pid: 4,
+    };
+    const PKEY_APP_ID: PropertyKey = PropertyKey {
+        fmtid: FMTID_APP_USER_MODEL,
+        pid: 5,
+    };
+
+    const IID_IPROPERTY_STORE: Guid = Guid {
+        data1: 0x886D8EEB,
+        data2: 0x8CF2,
+        data3: 0x4446,
+        data4: [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99],
+    };
+
+    #[repr(C)]
+    struct PropVariant {
+        vt: u16,
+        reserved1: u16,
+        reserved2: u16,
+        reserved3: u16,
+        val: usize,
+        extra: usize,
+    }
+
+    #[repr(C)]
+    struct IPropertyStoreVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
+        get_at: unsafe extern "system" fn(*mut c_void, u32, *mut PropertyKey) -> i32,
+        get_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32,
+        set_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32,
+        commit: unsafe extern "system" fn(*mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IPropertyStore {
+        vtbl: *const IPropertyStoreVtbl,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(lpEnumFunc: unsafe extern "system" fn(isize, isize) -> i32, lParam: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetClassNameW(hwnd: isize, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdwProcessId: *mut u32) -> u32;
+        fn GetThreadDesktop(dwThreadId: u32) -> isize;
+        fn GetUserObjectInformationW(
+            hObj: isize,
+            nIndex: i32,
+            pvInfo: *mut c_void,
+            nLength: u32,
+            lpnLengthNeeded: *mut u32,
+        ) -> i32;
+        fn LoadImageW(
+            hInst: *mut c_void,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fuLoad: u32,
+        ) -> isize;
+        fn SendMessageTimeoutW(
+            hwnd: isize,
+            msg: u32,
+            wParam: usize,
+            lParam: isize,
+            fuFlags: u32,
+            uTimeout: u32,
+            lpdwResult: *mut usize,
+        ) -> isize;
+    }
+
+    const UOI_NAME: i32 = 2;
+
+    pub fn current_desktop_name() -> Option<String> {
+        unsafe {
+            let desktop = GetThreadDesktop(GetCurrentThreadId());
+            if desktop == 0 {
+                return None;
+            }
+            let mut buf = [0u16; 128];
+            let mut needed: u32 = 0;
+            let ok = GetUserObjectInformationW(
+                desktop,
+                UOI_NAME,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * std::mem::size_of::<u16>()) as u32,
+                &mut needed as *mut u32,
+            );
+            if ok == 0 {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..len]);
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        }
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetPropertyStoreForWindow(
+            hwnd: isize,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
+        fn CoTaskMemAlloc(cb: usize) -> *mut c_void;
+        fn PropVariantClear(pvar: *mut PropVariant) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+
+    unsafe fn get_prop_str(store: *mut IPropertyStore, key: &PropertyKey) -> Option<String> {
+        let mut pv = PropVariant {
+            vt: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            val: 0,
+            extra: 0,
+        };
+        let vtbl = &*(*store).vtbl;
+        let hr = (vtbl.get_value)(store as *mut c_void, key as *const PropertyKey, &mut pv as *mut PropVariant);
+        if hr < 0 {
+            return None;
+        }
+        let out = if pv.vt == VT_LPWSTR && pv.val != 0 {
+            let ptr = pv.val as *const u16;
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
+        } else {
+            None
+        };
+        let _ = PropVariantClear(&mut pv as *mut PropVariant);
+        out
+    }
+
+    unsafe fn set_prop_str(store: *mut IPropertyStore, key: &PropertyKey, val: &str) -> bool {
+        let wide = to_wide(val);
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+        let ptr = CoTaskMemAlloc(byte_len) as *mut u16;
+        if ptr.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let mut pv = PropVariant {
+            vt: VT_LPWSTR,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            val: ptr as usize,
+            extra: 0,
+        };
+        let vtbl = &*(*store).vtbl;
+        let hr = (vtbl.set_value)(store as *mut c_void, key as *const PropertyKey, &pv as *const PropVariant);
+        let _ = PropVariantClear(&mut pv as *mut PropVariant);
+        hr >= 0
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len <= 0 {
+            return 1;
+        }
+        let cls = String::from_utf16_lossy(&class_buf[..len as usize]);
+        if cls != "Chrome_WidgetWin_1" {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid as *mut u32);
+        if pid != 0 {
+            let list = &mut *(lparam as *mut Vec<(isize, u32)>);
+            list.push((hwnd, pid));
+        }
+        1
+    }
+
+    fn query_edgier_profile_pids() -> HashSet<u32> {
+        let mut set = HashSet::new();
+        let script = "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -like '*Edgier*profile*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object { $_.ProcessId }";
+        if let Ok(out) = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        set.insert(pid);
+                    }
+                }
+            }
+        }
+        set
+    }
+
+    fn ensure_hwnd_stamped(
+        hwnd: isize,
+        pid: u32,
+        relaunch_cmd: Option<&str>,
+        icon_res: Option<&str>,
+        hicon_big: isize,
+        hicon_small: isize,
+        icon_applied_hwnds: &mut HashSet<(isize, u32)>,
+    ) {
+        unsafe {
+            let mut raw_store: *mut c_void = null_mut();
+            let hr = SHGetPropertyStoreForWindow(
+                hwnd,
+                &IID_IPROPERTY_STORE as *const Guid,
+                &mut raw_store as *mut *mut c_void,
+            );
+            if hr < 0 || raw_store.is_null() {
+                tracing::warn!("SHGetPropertyStoreForWindow failed for HWND {hwnd:#x} (pid={pid}): hr={hr:#x}");
+                return;
+            }
+            let store = raw_store as *mut IPropertyStore;
+            let vtbl = &*(*store).vtbl;
+
+            let cur_id = get_prop_str(store, &PKEY_APP_ID);
+            let cur_icon = get_prop_str(store, &PKEY_RELAUNCH_ICON);
+            let cur_name = get_prop_str(store, &PKEY_RELAUNCH_DISPLAY_NAME);
+            let props_match = cur_id.as_deref() == Some("Edgier.Browser")
+                && cur_name.as_deref() == Some("Edgia")
+                && match icon_res {
+                    Some(expected) => cur_icon.as_deref() == Some(expected),
+                    None => true,
+                };
+            if props_match && icon_applied_hwnds.contains(&(hwnd, pid)) {
+                (vtbl.release)(store as *mut c_void);
+                return;
+            }
+
+            let (ok, commit_hr) = if !props_match {
+                let mut ok = set_prop_str(store, &PKEY_APP_ID, "Edgier.Browser");
+                if let Some(cmd) = relaunch_cmd {
+                    ok &= set_prop_str(store, &PKEY_RELAUNCH_COMMAND, cmd);
+                }
+                if let Some(ico) = icon_res {
+                    ok &= set_prop_str(store, &PKEY_RELAUNCH_ICON, ico);
+                }
+                ok &= set_prop_str(store, &PKEY_RELAUNCH_DISPLAY_NAME, "Edgia");
+                let commit_hr = (vtbl.commit)(store as *mut c_void);
+                (ok, commit_hr)
+            } else {
+                (true, 0)
+            };
+            (vtbl.release)(store as *mut c_void);
+
+            if hicon_big != 0 {
+                let mut res: usize = 0;
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_SETICON,
+                    ICON_BIG,
+                    hicon_big,
+                    SMTO_ABORTIFHUNG,
+                    200,
+                    &mut res as *mut usize,
+                );
+            }
+            if hicon_small != 0 {
+                let mut res: usize = 0;
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_SETICON,
+                    ICON_SMALL,
+                    hicon_small,
+                    SMTO_ABORTIFHUNG,
+                    200,
+                    &mut res as *mut usize,
+                );
+            }
+            icon_applied_hwnds.insert((hwnd, pid));
+
+            if ok && commit_hr >= 0 {
+                if !props_match {
+                    tracing::info!(
+                        "stamped Edgier taskbar identity on HWND {hwnd:#x} (pid={pid}, prev_id={:?})",
+                        cur_id
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    "failed committing Edgier taskbar identity on HWND {hwnd:#x} (pid={pid}, ok={ok}, commit_hr={commit_hr:#x})"
+                );
+            }
+        }
+    }
+
+    fn load_hicon(ico: &Path, size: i32) -> isize {
+        let wide = to_wide(&ico.to_string_lossy());
+        unsafe {
+            LoadImageW(
+                null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_LOADFROMFILE,
+            )
+        }
+    }
+
+    pub fn run_watcher_loop() {
+        unsafe {
+            let _ = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+        }
+        let (launcher_exe, ico_path) = find_launcher_assets();
+        tracing::info!(
+            "taskbar stamper active: launcher={:?} ico={:?}",
+            launcher_exe,
+            ico_path
+        );
+        let relaunch_cmd = launcher_exe.as_deref().map(build_relaunch_command);
+        let icon_res = ico_path
+            .as_deref()
+            .map(|p| format!("{},0", p.display()));
+        let hicon_big = ico_path.as_deref().map(|p| load_hicon(p, 32)).unwrap_or(0);
+        let hicon_small = ico_path.as_deref().map(|p| load_hicon(p, 16)).unwrap_or(0);
+
+        let mut pid_cache: HashMap<u32, bool> = HashMap::new();
+        let mut icon_applied_hwnds: HashSet<(isize, u32)> = HashSet::new();
+
+        loop {
+            let mut candidates: Vec<(isize, u32)> = Vec::new();
+            unsafe {
+                let _ = EnumWindows(enum_cb, &mut candidates as *mut Vec<(isize, u32)> as isize);
+            }
+
+            let active_pids: HashSet<u32> = candidates.iter().map(|(_, p)| *p).collect();
+            pid_cache.retain(|p, _| active_pids.contains(p));
+            let active_hwnds: HashSet<(isize, u32)> = candidates.iter().copied().collect();
+            icon_applied_hwnds.retain(|pair| active_hwnds.contains(pair));
+
+            let has_unknown_pid = candidates.iter().any(|(_, p)| !pid_cache.contains_key(p));
+            if has_unknown_pid {
+                let edgier_pids = query_edgier_profile_pids();
+                for &(_, pid) in &candidates {
+                    pid_cache.entry(pid).or_insert_with(|| edgier_pids.contains(&pid));
+                }
+            }
+
+            for (hwnd, pid) in candidates {
+                if !pid_cache.get(&pid).copied().unwrap_or(false) {
+                    continue;
+                }
+                ensure_hwnd_stamped(
+                    hwnd,
+                    pid,
+                    relaunch_cmd.as_deref(),
+                    icon_res.as_deref(),
+                    hicon_big,
+                    hicon_small,
+                    &mut icon_applied_hwnds,
+                );
+            }
+
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_relaunch_command, current_desktop_name};
+    use std::path::Path;
+
+    #[test]
+    fn relaunch_command_quotes_launcher_path() {
+        let p = Path::new(r"C:\Program Files\Edgier\edgier-launcher.exe");
+        assert_eq!(
+            build_relaunch_command(p),
+            r#""C:\Program Files\Edgier\edgier-launcher.exe""#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_desktop_name_is_non_empty_on_windows() {
+        let name = current_desktop_name();
+        assert!(matches!(name, Some(ref s) if !s.is_empty()));
+    }
+}

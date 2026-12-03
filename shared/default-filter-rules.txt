@@ -1,0 +1,41 @@
+! Edgier Bundled Baseline Filter Rules (EasyList / uBlock / Threat-Intel Seed)
+! === Real-world Ad & Tracker Networks ===
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||adservice.google.com^
+||pagead2.googlesyndication.com^
+||google-analytics.com^
+||googletagmanager.com^
+||connect.facebook.net/en_US/fbevents.js^
+||bat.bing.com^
+||analytics.tiktok.com^
+||adnxs.com^
+||criteo.com^
+||criteo.net^
+||outbrain.com^
+||taboola.com^
+||scorecardresearch.com^
+||quantserve.com^
+||hotjar.com^
+||mixpanel.com^
+||segment.io^
+||ads-twitter.com^
+||amazon-adsystem.com^
+||pubmatic.com^
+||rubiconproject.com^
+||openx.net^
+||casalemedia.com^
+
+! === Cosmetic Seed Rules ===
+##.ad-banner
+##.ad-slot
+##.sponsored-box
+##[data-ad-slot]
+##[data-edgier-ad-banner]
+
+! === Deterministic Local Benchmark Fixture Rules ===
+||ads.test.local^
+||pixel.test.local^
+||tracker.evil.local^
+||blocked-threat.test.local^

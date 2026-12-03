@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EdgierConfig",
+  "type": "object",
+  "required": ["proxy_mode", "bypass_mitm", "dark_excluded", "pin_idle_seconds", "pin_lock_on_minimize", "vault_idle_seconds", "nrd_threshold_days"],
+  "properties": {
+    "proxy_mode": { "type": "string", "enum": ["scrub", "passthrough"] },
+    "bypass_mitm": { "type": "array", "items": { "type": "string" } },
+    "dark_excluded": { "type": "array", "items": { "type": "string" } },
+    "site_profiles": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "enum": ["aggressive", "lighter", "normal", "native"] }
+    },
+    "socks_upstream": { "type": ["string", "null"] },
+    "pin_hash_phc": { "type": ["string", "null"] },
+    "pin_idle_seconds": { "type": "integer", "minimum": 10 },
+    "pin_lock_on_minimize": { "type": "boolean" },
+    "vault_idle_seconds": { "type": "integer", "minimum": 30 },
+    "nrd_threshold_days": { "type": "integer", "minimum": 1 }
+  }
+}

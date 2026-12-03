@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Edgia Settings</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="../icons/icon48.png" alt="">
+      <div>
+        <h1>Edgia Settings</h1>
+        <p id="status-line">Connecting to local shield...</p>
+      </div>
+    </div>
+    <button id="refresh-all" class="btn">Refresh</button>
+  </header>
+
+  <main class="grid">
+    <!-- 0. Edgia Startup Boost & Background Mode -->
+    <section class="card">
+      <h2>Startup Boost &amp; Background Mode</h2>
+      <label class="check">
+        <input id="sys-startup-boost" type="checkbox" checked>
+        <span><strong>Enable Edgia Startup Boost</strong> &mdash; pre-warm Shield, custom profile, and default pinned apps at Windows sign-in</span>
+      </label>
+      <label class="check">
+        <input id="sys-background-mode" type="checkbox" checked>
+        <span><strong>Keep running in background</strong> &mdash; keep Edgia warm when all windows close for instant reopen; disable to exit completely on close</span>
+      </label>
+      <label class="check">
+        <input id="sys-gestures-enabled" type="checkbox" checked>
+        <span><strong>Right-Click Flick Gestures</strong> &mdash; &#x2198; close tab, &#x2196; reopen closed tab, &larr;/&rarr; back &amp; forward</span>
+      </label>
+      <label class="check">
+        <input id="sys-minimal-menu-enabled" type="checkbox" checked>
+        <span><strong>Minimal Fluent Right-Click Menu</strong> &mdash; replace cluttered Edge menu on web pages (hold Shift + Right-click anytime for Edge menu)</span>
+      </label>
+      <label class="field">
+        <span>Default Startup Pinned Apps (one URL per line, locked in memory)</span>
+        <textarea id="sys-startup-urls" rows="5" placeholder="https://mail.google.com/mail/u/0/#inbox"></textarea>
+      </label>
+      <div class="actions">
+        <button id="save-startup-system" class="btn primary">Save &amp; Apply</button>
+        <button id="pull-current-pinned" class="btn">Use Current Pinned</button>
+        <button id="prewarm-startup-now" class="btn">Preload All Now</button>
+        <span id="sys-msg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- 0b-nt. New Tab Page -->
+    <section class="card" id="newtab-card">
+      <h2>New Tab Page</h2>
+      <div id="opt-ntp-preview" class="ntp-preview" data-tone="dark">
+        <div id="opt-ntp-preview-bg" class="ntp-preview-bg"></div>
+        <div id="opt-ntp-preview-scrim" class="ntp-preview-scrim"></div>
+        <div id="opt-ntp-preview-bar" class="ntp-preview-bar">Search DuckDuckGo or enter URL</div>
+      </div>
+
+      <label class="field">
+        <span>Default Search Engine</span>
+        <select id="opt-ntp-engine"></select>
+      </label>
+
+      <label id="opt-ntp-custom-wrap" class="field" hidden>
+        <span>Custom Search URL (use <code>%s</code> for query)</span>
+        <input id="opt-ntp-custom-url" type="url" placeholder="https://example.com/search?q=%s">
+      </label>
+
+      <div class="field">
+        <span>Background Style</span>
+        <div id="opt-ntp-bg-type" class="ntp-seg" role="group" aria-label="New Tab background type">
+          <button type="button" class="ntp-seg-btn active" data-bg-type="color">Solid Colour</button>
+          <button type="button" class="ntp-seg-btn" data-bg-type="texture">Texture</button>
+          <button type="button" class="ntp-seg-btn" data-bg-type="image">Image</button>
+        </div>
+      </div>
+
+      <div id="opt-ntp-color-wrap" class="field">
+        <span>Background Colour</span>
+        <div class="ntp-color-row">
+          <input id="opt-ntp-color" type="color" value="#181818" aria-label="New Tab colour picker">
+          <input id="opt-ntp-color-hex" type="text" value="#181818" maxlength="7" spellcheck="false" aria-label="New Tab hex colour">
+          <div id="opt-ntp-swatches" class="ntp-swatches"></div>
+        </div>
+      </div>
+
+      <label id="opt-ntp-texture-wrap" class="field" hidden>
+        <span>Texture Pattern</span>
+        <select id="opt-ntp-texture"></select>
+      </label>
+
+      <div id="opt-ntp-image-wrap" class="ntp-image-wrap" hidden>
+        <div class="subgrid">
+          <label class="field">
+            <span>Upload Wallpaper</span>
+            <input id="opt-ntp-image-file" type="file" accept="image/*">
+          </label>
+          <label class="field">
+            <span>Or Image URL</span>
+            <input id="opt-ntp-image-url" type="url" placeholder="https://images.example.com/wallpaper.jpg">
+          </label>
+        </div>
+        <div class="subgrid">
+          <label class="field">
+            <span>Image Fit</span>
+            <select id="opt-ntp-image-fit">
+              <option value="cover">Cover (Fill Screen)</option>
+              <option value="contain">Contain</option>
+              <option value="tile">Tile</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Dim Scrim (<strong id="opt-ntp-overlay-val">30%</strong>)</span>
+            <input id="opt-ntp-overlay" type="range" min="0" max="75" value="30">
+          </label>
+          <label class="field">
+            <span>Blur (<strong id="opt-ntp-blur-val">0px</strong>)</span>
+            <input id="opt-ntp-blur" type="range" min="0" max="20" value="0">
+          </label>
+        </div>
+        <div class="actions">
+          <button id="opt-ntp-image-clear" type="button" class="btn">Clear Image</button>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="save-newtab" type="button" class="btn primary">Save New Tab Settings</button>
+        <button id="reset-newtab" type="button" class="btn">Reset Defaults</button>
+        <span id="ntp-msg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- 0b-ag. Agent Mode & MCP Bridge -->
+    <section class="card" id="agent-bridge-card">
+      <h2>Agent Mode &amp; Local MCP Server</h2>
+      <p style="margin:0;color:var(--text-sec);font-size:12.5px;">
+        Exposes semantic page snapshots (<code>[e1]..[eN]</code>), clean Markdown distillation, password redaction, and safe form actions to AI coding agents via Shield's local MCP endpoint or <code>-AgentMode</code> CDP.
+      </p>
+      <div class="row-between">
+        <span id="agent-bridge-status" class="pill">Bridge: Checking...</span>
+        <span id="agent-mcp-url" class="pill">http://127.0.0.1:18421/v1/agent/mcp</span>
+      </div>
+      <div class="actions">
+        <button id="copy-agent-mcp" type="button" class="btn primary">Copy MCP Config JSON</button>
+        <button id="refresh-agent-status" type="button" class="btn">Refresh Agent Status</button>
+        <span id="agent-msg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- 0a. Per-Site Protection Tuning -->
+    <section class="card" id="site-tuning-card">
+      <h2>Per-Site Protection Tuning</h2>
+      <p style="margin:0 0 10px;color:var(--muted,#a6a6a6);font-size:12.5px;">
+        Default is <strong>Aggressive</strong>. Tune sites to <strong>Lighter</strong> (skip HTML scrub &amp; cookie clicks),
+        <strong>Normal</strong> (ad blocking only), or <strong>Native</strong> (zero restrictions, direct native Edge behavior).
+      </p>
+      <div class="field">
+        <span>Tune Site (hostname, e.g. <code>skool.com</code>)</span>
+        <div class="inline">
+          <input id="site-tune-host" type="text" placeholder="skool.com">
+          <select id="site-tune-level">
+            <option value="lighter">Lighter</option>
+            <option value="normal">Normal (Ads Only)</option>
+            <option value="native">Native (No Restrictions)</option>
+          </select>
+          <button id="site-tune-add" type="button" class="btn primary">Apply</button>
+        </div>
+      </div>
+      <h3>Customized Sites</h3>
+      <div id="site-tune-list" class="list"></div>
+      <span id="site-tune-msg" class="msg"></span>
+    </section>
+
+    <!-- 0b. Popup & New-Tab Permissions -->
+    <section class="card" id="nav-permissions">
+      <h2>Popup &amp; New-Tab Permissions</h2>
+      <label class="check">
+        <input id="nav-enabled" type="checkbox" checked>
+        <span><strong>Enable Popup &amp; Redirect Guard</strong> &mdash; prompt before untrusted popups/redirects; built-in trusted apps (Google Calendar/Meet/Gmail/YouTube, X, Skool, ChatGPT, Zoom, Notion, Calendly) are allowed automatically unless denied below</span>
+      </label>
+      <div class="field">
+        <span>Add Site Rule (hostname, e.g. <code>example.com</code>)</span>
+        <div class="inline">
+          <input id="nav-add-host" type="text" placeholder="example.com">
+          <button id="nav-add-allow" type="button" class="btn primary">Allow Always</button>
+          <button id="nav-add-deny" type="button" class="btn danger">Deny Always</button>
+        </div>
+      </div>
+      <h3>Always Allowed Sites</h3>
+      <div id="nav-allow-list" class="list"></div>
+      <h3>Always Denied Sites</h3>
+      <div id="nav-deny-list" class="list"></div>
+      <span id="nav-msg" class="msg"></span>
+    </section>
+
+    <!-- 1. Google Preferred Default Account -->
+    <section class="card">
+      <h2>Google Preferred Default Account</h2>
+      <label class="check">
+        <input id="g-enabled" type="checkbox" checked>
+        <span>Enable automatic <code>?authuser=</code> pinning</span>
+      </label>
+      <label class="field">
+        <span>Global Preferred Email</span>
+        <input id="g-default-email" type="email" placeholder="you@gmail.com">
+      </label>
+      <div class="subgrid">
+        <label class="field"><span>mail.google.com</span><input id="g-mail" type="email" placeholder="Override (optional)"></label>
+        <label class="field"><span>drive.google.com</span><input id="g-drive" type="email" placeholder="Override (optional)"></label>
+        <label class="field"><span>docs.google.com</span><input id="g-docs" type="email" placeholder="Override (optional)"></label>
+        <label class="field"><span>calendar.google.com</span><input id="g-calendar" type="email" placeholder="Override (optional)"></label>
+        <label class="field"><span>www.youtube.com</span><input id="g-youtube" type="email" placeholder="Override (optional)"></label>
+      </div>
+      <label class="field">
+        <span>Custom Host Rules (one per line: <code>host=email</code> or <code>host</code>)</span>
+        <textarea id="g-custom-hosts" rows="3" placeholder="mock-google.test.local=work@example.com"></textarea>
+      </label>
+      <div class="actions">
+        <button id="save-google" class="btn primary">Save Google Rules</button>
+        <span id="g-msg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- 2. Vault Manager -->
+    <section class="card">
+      <h2>Local Vault Manager</h2>
+      <div class="row-between">
+        <span id="v-status" class="pill">Status: Checking...</span>
+        <div class="btn-group">
+          <button id="v-lock" class="btn">Lock</button>
+          <button id="v-export-json" class="btn">Export JSON</button>
+          <button id="v-export-csv" class="btn">Export CSV</button>
+        </div>
+      </div>
+
+      <div class="subgrid">
+        <div class="field">
+          <span>Master Password (Init or Unlock)</span>
+          <div class="inline">
+            <input id="v-master" type="password" placeholder="Master password" autocomplete="off">
+            <button id="v-init" class="btn">Init</button>
+            <button id="v-unlock" class="btn primary">Unlock</button>
+          </div>
+        </div>
+      </div>
+
+      <form id="v-add-form" class="subgrid">
+        <label class="field"><span>Origin</span><input id="v-origin" type="url" placeholder="https://example.com" required></label>
+        <label class="field"><span>Username</span><input id="v-user" type="text" placeholder="alice@example.com" required></label>
+        <label class="field"><span>Password</span><input id="v-pass" type="password" placeholder="Password" required></label>
+        <div class="actions">
+          <button type="submit" class="btn primary">Add / Update Entry</button>
+        </div>
+      </form>
+
+      <div class="field">
+        <span>Import Bitwarden CSV or Edgia JSON</span>
+        <div class="inline">
+          <select id="v-import-fmt">
+            <option value="csv">Bitwarden CSV</option>
+            <option value="json">Edgia JSON</option>
+          </select>
+          <input id="v-import-file" type="file" accept=".csv,.json">
+          <button id="v-import-btn" class="btn">Import</button>
+        </div>
+      </div>
+
+      <div id="v-entries" class="list"></div>
+      <span id="v-msg" class="msg"></span>
+    </section>
+
+    <!-- 3. Private-Session PIN & Idle -->
+    <section class="card">
+      <h2>Private-Session PIN &amp; Lock</h2>
+      <div class="subgrid">
+        <label class="field">
+          <span>New Private-Session PIN (min 4 chars)</span>
+          <input id="pin-input" type="password" placeholder="Enter PIN" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Idle Lock Timeout (seconds, &ge; 15)</span>
+          <input id="pin-idle" type="number" min="15" value="120">
+        </label>
+      </div>
+      <label class="check">
+        <input id="pin-minimize" type="checkbox" checked>
+        <span>Lock Private/Incognito windows on minimize</span>
+      </label>
+      <div class="actions">
+        <button id="save-pin" class="btn primary">Save PIN &amp; Idle Settings</button>
+        <span id="pin-msg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- 4. AI Zap & Learn -->
+    <section class="card">
+      <h2>AI Zap &amp; Learn</h2>
+      <div class="subgrid">
+        <label class="field">
+          <span>LLM Provider</span>
+          <select id="llm-provider">
+            <option value="none">Heuristic Only (Offline)</option>
+            <option value="openai">OpenAI Compatible</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="anthropic">Anthropic Claude</option>
+            <option value="ollama">Local Ollama</option>
+          </select>
+        </label>
+        <label class="field"><span>Model</span><input id="llm-model" type="text" placeholder="gpt-4o-mini / llama3.1"></label>
+        <label class="field"><span>API Endpoint</span><input id="llm-endpoint" type="url" placeholder="https://api.openai.com"></label>
+        <label class="field"><span>API Key</span><input id="llm-key" type="password" placeholder="sk-..." autocomplete="off"></label>
+      </div>
+      <div class="actions">
+        <button id="save-llm" class="btn primary">Save LLM Config</button>
+        <span id="llm-msg" class="msg"></span>
+      </div>
+      <h3>Saved Zap Rules</h3>
+      <div id="zap-list" class="list"></div>
+    </section>
+
+    <!-- 5. MITM Bypass & Dark Mode Exclusions -->
+    <section class="card">
+      <h2>MITM Bypass &amp; Dark Mode Exclusions</h2>
+      <label class="field">
+        <span>MITM Bypass Hosts (one per line)</span>
+        <textarea id="cfg-bypass" rows="4" placeholder="accounts.google.com&#10;*.microsoftonline.com"></textarea>
+      </label>
+      <label class="field">
+        <span>Dark Mode Excluded Sites (light override, one per line)</span>
+        <textarea id="cfg-dark-excluded" rows="3" placeholder="docs.example.com"></textarea>
+      </label>
+      <div class="actions">
+        <button id="save-lists" class="btn primary">Save Bypass &amp; Dark Lists</button>
+        <span id="lists-msg" class="msg"></span>
+      </div>
+    </section>
+
+    <!-- 6. Control API & Test Override -->
+    <section class="card">
+      <h2>Control API &amp; Test Harness Override</h2>
+      <label class="field">
+        <span>Shield Control API Base URL</span>
+        <input id="api-base" type="url" placeholder="http://127.0.0.1:18421">
+      </label>
+      <label class="field">
+        <span>Session Bearer Token (RAM-only <code>chrome.storage.session</code>)</span>
+        <div class="inline">
+          <input id="api-token" type="password" placeholder="64-hex token (optional manual seed)" autocomplete="off">
+          <button id="bootstrap-native" class="btn">Bootstrap Native</button>
+        </div>
+      </label>
+      <div class="actions">
+        <button id="save-bridge" class="btn primary">Save Bridge Settings</button>
+        <span id="bridge-msg" class="msg"></span>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

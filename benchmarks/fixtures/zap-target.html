@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Edgier Fixture — Zap &amp; Learn Target</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 32px;
+    }
+    .article {
+      max-width: 720px;
+      margin: 0 auto;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 24px;
+    }
+    #annoying-promo-modal {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      width: 320px;
+      padding: 18px;
+      background: #7c2d12;
+      border: 2px solid #fb923c;
+      border-radius: 12px;
+      color: #fff7ed;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+      z-index: 9999;
+    }
+  </style>
+</head>
+<body>
+  <article class="article">
+    <h1>Clean Reading Article</h1>
+    <p>This article content should remain completely visible and interactive after the floating promo modal is zapped.</p>
+    <button id="safe-action-btn" type="button">Safe Interactive Control</button>
+  </article>
+
+  <div id="annoying-promo-modal" class="promo-overlay">
+    <strong>Limited Offer!</strong>
+    <p>Subscribe now to remove this distracting floating overlay.</p>
+  </div>
+</body>
+</html>

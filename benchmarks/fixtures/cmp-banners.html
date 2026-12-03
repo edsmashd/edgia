@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Edgier Fixture — Smart Cookie Hybrid CMP Banners</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 32px;
+    }
+    .page-content {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    .cmp-box {
+      margin: 16px 0;
+      padding: 18px;
+      background: #1e293b;
+      border: 1px solid #475569;
+      border-radius: 10px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.35);
+    }
+    .cmp-box h3 { margin: 0 0 8px; font-size: 16px; }
+    .cmp-box p { margin: 0 0 12px; font-size: 13px; color: #cbd5e1; }
+    .cmp-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    button {
+      padding: 8px 14px;
+      border-radius: 6px;
+      border: 0;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .btn-reject { background: #334155; color: #f8fafc; }
+    .btn-accept { background: #0284c7; color: #ffffff; }
+    .hidden-cmp { display: none; }
+  </style>
+</head>
+<body>
+  <main class="page-content">
+    <h1>CMP Banners &amp; Cookie Hygiene Fixture</h1>
+    <p>Tests Tier 1 CMP reject clicks (OneTrust, Cookiebot, Quantcast, Didomi), Tier 2 stubborn fallback, and preservation of <code>session_auth</code>.</p>
+    <pre id="cookie-log">Initializing...</pre>
+  </main>
+
+  <!-- 1. OneTrust -->
+  <div id="onetrust-banner-sdk" class="cmp-box" data-cmp="onetrust">
+    <h3>OneTrust Cookie Preferences</h3>
+    <p>We use cookies to personalize content and ads.</p>
+    <div class="cmp-actions">
+      <button id="onetrust-reject-all-handler" class="btn-reject" type="button">Reject All</button>
+      <button id="onetrust-accept-btn-handler" class="btn-accept" type="button">Accept All</button>
+    </div>
+  </div>
+
+  <!-- 2. Cookiebot -->
+  <div id="CybotCookiebotDialog" class="cmp-box" data-cmp="cookiebot">
+    <h3>Cookiebot Consent</h3>
+    <p>This website uses cookies for analytics and marketing.</p>
+    <div class="cmp-actions">
+      <button id="CybotCookiebotDialogBodyButtonDecline" class="btn-reject" type="button">Decline</button>
+      <button id="CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll" class="btn-accept" type="button">Allow All</button>
+    </div>
+  </div>
+
+  <!-- 3. Quantcast -->
+  <div id="qc-cmp2-container" class="cmp-box" data-cmp="quantcast">
+    <h3>Quantcast Choice CMP</h3>
+    <p>Manage your privacy preferences below.</p>
+    <div class="cmp-actions qc-cmp2-summary-buttons">
+      <button mode="secondary" class="btn-reject" type="button">More Options / Reject</button>
+      <button mode="primary" class="btn-accept" type="button">Agree</button>
+    </div>
+  </div>
+
+  <!-- 4. Didomi -->
+  <div id="didomi-notice" class="cmp-box" data-cmp="didomi">
+    <h3>Didomi Privacy Notice</h3>
+    <p>We and our partners process personal data.</p>
+    <div class="cmp-actions">
+      <button id="didomi-notice-disagree-button" class="btn-reject" type="button">Disagree</button>
+      <button id="didomi-notice-agree-button" class="btn-accept" type="button">Agree &amp; Close</button>
+    </div>
+  </div>
+
+  <!-- 5. Stubborn Tier-2 Modal (ONLY Accept & Continue button) -->
+  <div id="stubborn-cookie-modal" class="cmp-box cookie-consent-overlay" data-cmp="stubborn">
+    <h3>Stubborn Cookie Wall</h3>
+    <p>This site requires cookies to continue browsing (no reject button provided).</p>
+    <div class="cmp-actions">
+      <button id="stubborn-accept-btn" class="btn-accept accept-continue" type="button">Accept &amp; Continue</button>
+    </div>
+  </div>
+
+  <script>
+    window.__tcfapi = function (cmd, ver, cb) {
+      if (typeof cb === 'function') cb({ gdprApplies: true, cmpLoaded: true }, true);
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    const activeCmp = params.get('cmp');
+    const allBoxes = Array.from(document.querySelectorAll('[data-cmp]'));
+    if (activeCmp) {
+      for (const box of allBoxes) {
+        if (box.getAttribute('data-cmp') !== activeCmp) {
+          box.style.display = 'none';
+        }
+      }
+    }
+
+    window.__CMP_ACTIONS = [];
+    for (const box of allBoxes) {
+      for (const btn of box.querySelectorAll('button')) {
+        btn.addEventListener('click', () => {
+          window.__CMP_ACTIONS.push({
+            cmp: box.getAttribute('data-cmp'),
+            buttonId: btn.id || btn.textContent.trim(),
+            isReject: btn.classList.contains('btn-reject')
+          });
+          box.style.display = 'none';
+        });
+      }
+    }
+
+    document.getElementById('cookie-log').textContent = JSON.stringify({
+      cmpFilter: activeCmp || 'all',
+      cookie: document.cookie
+    }, null, 2);
+  </script>
+</body>
+</html>
