@@ -1266,3 +1266,25 @@ test('Video Tab-Return Surface Recovery: detects audio-advancing black/frozen vi
     false
   );
 });
+
+test('Logout-Triggered Window Isolation: detects sign-out controls accurately without false positives', () => {
+  const src = readFileSync(new URL('../content/window-isolate-prompt.js', import.meta.url), 'utf8');
+  const m = src.match(/const LOGOUT_TEXT_RE =[\s\S]*?function resolveIsolatedLogoutUrl\([\s\S]*?\r?\n  \}\r?\n/);
+  assert.ok(m, 'logout isolation helpers must exist in window-isolate-prompt.js');
+  const { isLogoutActionElement, resolveIsolatedLogoutUrl } = new Function(
+    `${m[0]}; return { isLogoutActionElement, resolveIsolatedLogoutUrl };`
+  )();
+
+  assert.equal(isLogoutActionElement({ text: 'Sign out' }), true);
+  assert.equal(isLogoutActionElement({ text: 'Log out' }), true);
+  assert.equal(isLogoutActionElement({ ariaLabel: 'Sign out of all accounts' }), true);
+  assert.equal(isLogoutActionElement({ href: 'https://accounts.google.com/Logout?hl=en' }), true);
+  assert.equal(isLogoutActionElement({ href: '/logout' }), true);
+  assert.equal(isLogoutActionElement({ href: '/sign-out?next=/' }), true);
+  assert.equal(isLogoutActionElement({ text: 'Settings', href: '/settings' }), false);
+  assert.equal(isLogoutActionElement({ text: 'Sign in', href: '/login' }), false);
+
+  assert.equal(resolveIsolatedLogoutUrl('https://mail.google.com/mail/u/0/#inbox'), 'https://mail.google.com/');
+  assert.equal(resolveIsolatedLogoutUrl('https://github.com/edsmashd/edgia'), 'https://github.com/');
+  assert.equal(resolveIsolatedLogoutUrl('edge://settings'), '');
+});

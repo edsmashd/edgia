@@ -419,7 +419,90 @@
     armDismissTimer(host);
   }
 
+  const LOGOUT_TEXT_RE = /^(?:sign\s*out|log\s*out|sign\s*out\s+of\s+all\s+accounts?|log\s*out\s+of\s+all\s+accounts?)$/i;
+  const LOGOUT_URL_RE = /(?:^|\/)(?:logout|log-out|log_out|signout|sign-out|sign_out)(?:[/?#]|$)/i;
+
+  function isLogoutActionElement({ href = '', text = '', ariaLabel = '' } = {}) {
+    const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
+    const cleanAria = String(ariaLabel || '').replace(/\s+/g, ' ').trim();
+    if (cleanText && LOGOUT_TEXT_RE.test(cleanText)) return true;
+    if (cleanAria && LOGOUT_TEXT_RE.test(cleanAria)) return true;
+    const rawHref = String(href || '').trim();
+    if (rawHref && !rawHref.startsWith('javascript:') && !rawHref.startsWith('#')) {
+      try {
+        const u = new URL(rawHref, 'https://example.invalid');
+        if (LOGOUT_URL_RE.test(u.pathname)) return true;
+        if (u.hostname.toLowerCase() === 'accounts.google.com' && /logout/i.test(u.pathname)) return true;
+      } catch {
+        if (LOGOUT_URL_RE.test(rawHref)) return true;
+      }
+    }
+    return false;
+  }
+
+  function resolveIsolatedLogoutUrl(currentHref) {
+    try {
+      const u = new URL(String(currentHref || ''));
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      return `${u.origin}/`;
+    } catch {
+      return '';
+    }
+  }
+
+  let profileWindowCount = 1;
+  let isolateOnLogoutEnabled = true;
+
+  function syncLogoutIsolationPrefs() {
+    if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+    chrome.storage.local.get(['edgier_profile_window_count', 'edgier_isolate_on_logout']).then((res) => {
+      if (typeof res?.edgier_profile_window_count === 'number') {
+        profileWindowCount = res.edgier_profile_window_count;
+      }
+      isolateOnLogoutEnabled = res?.edgier_isolate_on_logout !== false;
+    }).catch(() => {});
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      if (changes.edgier_profile_window_count) {
+        profileWindowCount = Number(changes.edgier_profile_window_count.newValue) || 1;
+      }
+      if (changes.edgier_isolate_on_logout) {
+        isolateOnLogoutEnabled = changes.edgier_isolate_on_logout.newValue !== false;
+      }
+    });
+  }
+  syncLogoutIsolationPrefs();
+
+  document.addEventListener('click', (e) => {
+    if (!isolateOnLogoutEnabled || profileWindowCount <= 1) return;
+    if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+    const clickable = target.closest('a[href], button, [role="menuitem"], [role="button"], input[type="submit"]');
+    if (!clickable) return;
+    const matched = isLogoutActionElement({
+      href: clickable.getAttribute('href') || clickable.getAttribute('data-href') || '',
+      text: clickable.textContent || clickable.getAttribute('value') || '',
+      ariaLabel: clickable.getAttribute('aria-label') || clickable.getAttribute('title') || ''
+    });
+    if (!matched) return;
+
+    // Prevent logging out the shared profile so other open windows keep their sign-in.
+    // Hand this window off to a fresh state-separate profile window at the site's origin.
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const targetUrl = resolveIsolatedLogoutUrl(window.location.href);
+    chrome.runtime.sendMessage({
+      type: 'EDGIER_ISOLATE_ON_LOGOUT',
+      url: targetUrl
+    }).catch(() => {});
+  }, true);
+
   window.__edgierShowIsolatePrompt = showIsolationPrompt;
+  window.__edgierLogoutIsolation = { isLogoutActionElement, resolveIsolatedLogoutUrl };
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

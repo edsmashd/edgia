@@ -103,7 +103,7 @@ export function buildSettingsBackupPayload({ storageLocal = {}, shieldConfig = n
     nav_guard_enabled: storageLocal.edgier_nav_guard_enabled !== false,
     nav_guard_allowlist: cleanStringList(storageLocal.edgier_nav_guard_allowlist || [], true),
     nav_guard_denylist: cleanStringList(storageLocal.edgier_nav_guard_denylist || [], true),
-    window_isolate_prompt: storageLocal.edgier_window_isolate_prompt !== false
+    isolate_on_logout: storageLocal.edgier_isolate_on_logout !== false
   };
 
   if (storageLocal.edgier_google_config && typeof storageLocal.edgier_google_config === 'object') {
@@ -188,7 +188,7 @@ export function validateSettingsBackupPayload(raw) {
     edgier_nav_guard_enabled: s.nav_guard_enabled !== false,
     edgier_nav_guard_allowlist: cleanStringList(s.nav_guard_allowlist || [], true),
     edgier_nav_guard_denylist: cleanStringList(s.nav_guard_denylist || [], true),
-    edgier_window_isolate_prompt: s.window_isolate_prompt !== false
+    edgier_isolate_on_logout: s.isolate_on_logout !== false
   };
 
   if (s.google_config && typeof s.google_config === 'object') {
