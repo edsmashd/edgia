@@ -468,6 +468,120 @@
     );
   }
 
+  function shouldKickBlackVideoSurface({
+    paused,
+    ended,
+    readyState,
+    videoWidth,
+    framePresented,
+    frameDelta,
+    timeDelta
+  }) {
+    if (paused || ended) return false;
+    if ((Number(readyState) || 0) < 2) return false;
+    if ((Number(videoWidth) || 0) <= 0) return false;
+    if (framePresented) return false;
+    const dFrames = Number(frameDelta) || 0;
+    const dTime = Number(timeDelta) || 0;
+    // Audio/clock is advancing but zero video frames were presented -> black/frozen surface
+    return dFrames <= 0 && dTime >= 0.08;
+  }
+
+  function collectDocumentVideos() {
+    const found = new Set();
+    const walk = (root) => {
+      if (!root || typeof root.querySelectorAll !== 'function') return;
+      for (const v of root.querySelectorAll('video')) {
+        found.add(v);
+      }
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(document);
+    return Array.from(found);
+  }
+
+  const lastSurfaceKickAt = new WeakMap();
+  let wasDocumentHidden = document.visibilityState === 'hidden';
+
+  function checkAndRecoverBlackVideoSurface(video) {
+    if (!video || video.paused || video.ended || video.readyState < 2 || video.videoWidth <= 0) return;
+    const now = Date.now();
+    if (now - (lastSurfaceKickAt.get(video) || 0) < 3000) return;
+
+    const startTime = Number(video.currentTime) || 0;
+    const startFrames = typeof video.getVideoPlaybackQuality === 'function'
+      ? Number(video.getVideoPlaybackQuality()?.totalVideoFrames || 0)
+      : 0;
+    let framePresented = false;
+    let vfcId = null;
+
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      try {
+        vfcId = video.requestVideoFrameCallback(() => {
+          framePresented = true;
+        });
+      } catch {
+        vfcId = null;
+      }
+    }
+
+    setTimeout(() => {
+      if (vfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
+        try { video.cancelVideoFrameCallback(vfcId); } catch {}
+      }
+      if (document.visibilityState !== 'visible') return;
+      const endTime = Number(video.currentTime) || 0;
+      const endFrames = typeof video.getVideoPlaybackQuality === 'function'
+        ? Number(video.getVideoPlaybackQuality()?.totalVideoFrames || 0)
+        : 0;
+      const shouldKick = shouldKickBlackVideoSurface({
+        paused: video.paused,
+        ended: video.ended,
+        readyState: video.readyState,
+        videoWidth: video.videoWidth,
+        framePresented,
+        frameDelta: endFrames - startFrames,
+        timeDelta: endTime - startTime
+      });
+      if (!shouldKick) return;
+
+      lastSurfaceKickAt.set(video, Date.now());
+      try {
+        // Force DirectComposition layer re-attach + keyframe decode flush without audible skip
+        const prevTransform = video.style.transform;
+        video.style.transform = prevTransform ? `${prevTransform} translateZ(0)` : 'translateZ(0)';
+        void video.offsetWidth;
+        video.style.transform = prevTransform;
+        const cur = Number(video.currentTime) || 0;
+        if (cur > 0.05) {
+          video.currentTime = Math.max(0, cur - 0.001);
+        } else {
+          video.currentTime = cur;
+        }
+        video.play().catch(() => {});
+      } catch {}
+    }, 360);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      wasDocumentHidden = true;
+      return;
+    }
+    if (document.visibilityState === 'visible' && wasDocumentHidden) {
+      wasDocumentHidden = false;
+      for (const v of collectDocumentVideos()) {
+        checkAndRecoverBlackVideoSurface(v);
+      }
+    }
+  });
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.__edgierVideoSurfaceRecovery = { shouldKickBlackVideoSurface };
+  }
+
   document.addEventListener(
     'timeupdate',
     (e) => {

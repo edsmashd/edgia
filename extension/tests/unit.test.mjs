@@ -1237,3 +1237,32 @@ test('Settings Backup: round-trips non-secret settings and strips secrets/API ke
   assert.equal(validateSettingsBackupPayload('{bad json').ok, false);
   assert.equal(validateSettingsBackupPayload({ format: 'wrong', version: 1, settings: {} }).ok, false);
 });
+
+import { readFileSync } from 'node:fs';
+
+test('Video Tab-Return Surface Recovery: detects audio-advancing black/frozen video without false positives', () => {
+  const src = readFileSync(new URL('../content/video-quality-main.js', import.meta.url), 'utf8');
+  const m = src.match(/function shouldKickBlackVideoSurface\([\s\S]*?\r?\n  \}\r?\n/);
+  assert.ok(m, 'shouldKickBlackVideoSurface helper must exist in video-quality-main.js');
+  const fn = new Function(`${m[0]}; return shouldKickBlackVideoSurface;`)();
+
+  // Audio advancing, 0 video frames presented -> kick surface
+  assert.equal(
+    fn({ paused: false, ended: false, readyState: 4, videoWidth: 1920, framePresented: false, frameDelta: 0, timeDelta: 0.35 }),
+    true
+  );
+  // Healthy video presenting frames -> do nothing
+  assert.equal(
+    fn({ paused: false, ended: false, readyState: 4, videoWidth: 1920, framePresented: true, frameDelta: 8, timeDelta: 0.35 }),
+    false
+  );
+  // Paused or audio-only element -> do nothing
+  assert.equal(
+    fn({ paused: true, ended: false, readyState: 4, videoWidth: 1920, framePresented: false, frameDelta: 0, timeDelta: 0.35 }),
+    false
+  );
+  assert.equal(
+    fn({ paused: false, ended: false, readyState: 4, videoWidth: 0, framePresented: false, frameDelta: 0, timeDelta: 0.35 }),
+    false
+  );
+});

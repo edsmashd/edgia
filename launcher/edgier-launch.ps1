@@ -507,6 +507,8 @@ $edgeArgs = @(
 )
 $features = @('PlatformHEVCDecoderSupport')
 $edgeArgs += "--enable-features=$($features -join ',')"
+$disableFeatures = @('BackgroundVideoTrackOptimization')
+$edgeArgs += "--disable-features=$($disableFeatures -join ',')"
 if ($AgentMode) {
     $edgeArgs += '--remote-debugging-port=9222'
     $edgeArgs += '--remote-debugging-address=127.0.0.1'
