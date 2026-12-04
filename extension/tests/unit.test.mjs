@@ -1391,3 +1391,63 @@ test('Pale Pastel Gradients: darken cleanly for dark text while preserving vivid
   const brightEst = darkColorEngine.estimateGradientEffectiveBg(palePastel);
   assert.ok(brightEst && darkColorEngine.relativeLuminance(brightEst.r, brightEst.g, brightEst.b) > 0.7);
 });
+
+import { isStartupExtensionOnboardingTab } from '../background/service-worker.js';
+
+test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs during boot window only', () => {
+  assert.equal(
+    isStartupExtensionOnboardingTab({
+      url: 'https://fathom.video/thank-you?source=extension',
+      openerTabId: null,
+      pinned: false,
+      msSinceStartup: 2500
+    }),
+    true
+  );
+  assert.equal(
+    isStartupExtensionOnboardingTab({
+      url: 'https://example.com/welcome',
+      openerTabId: null,
+      pinned: false,
+      msSinceStartup: 4000
+    }),
+    true
+  );
+  // Never closes pinned tabs, user-opened tabs, or tabs opened after the 18s startup window
+  assert.equal(
+    isStartupExtensionOnboardingTab({
+      url: 'https://fathom.video/thank-you',
+      openerTabId: null,
+      pinned: true,
+      msSinceStartup: 2500
+    }),
+    false
+  );
+  assert.equal(
+    isStartupExtensionOnboardingTab({
+      url: 'https://fathom.video/thank-you',
+      openerTabId: 42,
+      pinned: false,
+      msSinceStartup: 2500
+    }),
+    false
+  );
+  assert.equal(
+    isStartupExtensionOnboardingTab({
+      url: 'https://fathom.video/thank-you',
+      openerTabId: null,
+      pinned: false,
+      msSinceStartup: 30000
+    }),
+    false
+  );
+  assert.equal(
+    isStartupExtensionOnboardingTab({
+      url: 'https://mail.google.com/mail/u/0/#inbox',
+      openerTabId: null,
+      pinned: false,
+      msSinceStartup: 2500
+    }),
+    false
+  );
+});

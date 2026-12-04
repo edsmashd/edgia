@@ -910,6 +910,31 @@ async function fetchIsolatedAccountsContext() {
   };
 }
 
+const STARTUP_ONBOARDING_WINDOW_MS = 18000;
+const STARTUP_ONBOARDING_PATH_RE = /(?:^|\/)(?:thank[-_]?you|thanks|welcome|installed|post[-_]?install|extension[-_]?installed|onboarding|getting[-_]?started|first[-_]?run|whats[-_]?new)(?:[/?#]|$)/i;
+const STARTUP_ONBOARDING_QUERY_RE = /[?&](?:utm_source=extension|source=extension|installed=(?:1|true)|from=extension|extension_install=)/i;
+
+export function isStartupExtensionOnboardingTab({
+  url = '',
+  openerTabId = null,
+  pinned = false,
+  msSinceStartup = 0
+} = {}) {
+  if (pinned) return false;
+  if (typeof openerTabId === 'number' && openerTabId >= 0) return false;
+  if (Number(msSinceStartup) > STARTUP_ONBOARDING_WINDOW_MS || Number(msSinceStartup) < 0) return false;
+  const raw = String(url || '').trim();
+  if (!/^https?:\/\//i.test(raw)) return false;
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1') return false;
+    return STARTUP_ONBOARDING_PATH_RE.test(u.pathname) || STARTUP_ONBOARDING_QUERY_RE.test(u.search);
+  } catch {
+    return false;
+  }
+}
+
 function registerServiceWorkerListeners() {
   loadRuntimeCaches();
   bootstrapFromNativeHost().then(async () => {
@@ -994,10 +1019,24 @@ function scheduleAutoSyncPinnedTabs() {
   }, 800);
 }
 
+const serviceWorkerBootAt = Date.now();
+let lastBrowserStartupAt = serviceWorkerBootAt;
+
   if (chrome.tabs?.onCreated) {
     chrome.tabs.onCreated.addListener(async (tab) => {
       try {
-        if (!tab || tab.id == null || tab.openerTabId == null || tab.openerTabId < 0) return;
+        if (!tab || tab.id == null) return;
+        const rawTabUrl = String(tab.pendingUrl || tab.url || '').trim();
+        if (isStartupExtensionOnboardingTab({
+          url: rawTabUrl,
+          openerTabId: tab.openerTabId,
+          pinned: Boolean(tab.pinned),
+          msSinceStartup: Date.now() - lastBrowserStartupAt
+        })) {
+          await chrome.tabs.remove(tab.id).catch(() => {});
+          return;
+        }
+        if (tab.openerTabId == null || tab.openerTabId < 0) return;
         const isPriv = Boolean(tab.incognito) || markedPrivateWindows.has(tab.windowId);
         if (!isPriv) return;
         const candidateUrl = String(tab.pendingUrl || tab.url || '').trim();
@@ -1025,6 +1064,15 @@ function scheduleAutoSyncPinnedTabs() {
   }
   if (chrome.tabs?.onUpdated) {
     chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+      if (info.url && isStartupExtensionOnboardingTab({
+        url: info.url,
+        openerTabId: tab?.openerTabId,
+        pinned: Boolean(tab?.pinned),
+        msSinceStartup: Date.now() - lastBrowserStartupAt
+      })) {
+        await chrome.tabs.remove(tabId).catch(() => {});
+        return;
+      }
       if (info.url && inPrivateBlankOpenerTabs.has(tabId)) {
         const tracked = inPrivateBlankOpenerTabs.get(tabId);
         clearBlankWatcher(tabId);
