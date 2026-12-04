@@ -1443,6 +1443,26 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
   );
   assert.equal(
     isStartupExtensionOnboardingTab({
+      url: 'chrome-extension://nhocmlminaplaendbabmoemehbpgdemn/onboarding.html',
+      openerTabId: null,
+      pinned: false,
+      msSinceStartup: 2500,
+      ownExtensionId: 'edgia-own-id'
+    }),
+    true
+  );
+  assert.equal(
+    isStartupExtensionOnboardingTab({
+      url: 'chrome-extension://edgia-own-id/onboarding.html',
+      openerTabId: null,
+      pinned: false,
+      msSinceStartup: 2500,
+      ownExtensionId: 'edgia-own-id'
+    }),
+    false
+  );
+  assert.equal(
+    isStartupExtensionOnboardingTab({
       url: 'https://mail.google.com/mail/u/0/#inbox',
       openerTabId: null,
       pinned: false,
