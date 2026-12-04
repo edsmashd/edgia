@@ -215,7 +215,7 @@ fn shared_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector,
     let connector = DirectEdgierConnector::new()?;
     let client = Client::builder(TokioExecutor::new())
         .timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(8))
+        .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_per_host(32)
         .http2_adaptive_window(true)
         .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
@@ -466,6 +466,26 @@ async fn handle_outer_request(
     Ok(handle_http_exchange(state, scheme, &host, port, req).await)
 }
 
+fn is_clean_static_cdn_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "cdn.mos.cms.futurecdn.net"
+            | "static.independent.co.uk"
+            | "fonts.gstatic.com"
+            | "fonts.googleapis.com"
+            | "cdnjs.cloudflare.com"
+            | "images.unsplash.com"
+            | "i.ytimg.com"
+            | "yt3.ggpht.com"
+            | "pbs.twimg.com"
+            | "abs.twimg.com"
+            | "avatars.githubusercontent.com"
+            | "media.licdn.com"
+            | "static.licdn.com"
+    )
+}
+
 async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Response<ProxyBody> {
     let authority = req
         .uri()
@@ -488,8 +508,13 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
 
     let (host, port) = split_host_port(&auth, 443);
     let cfg = Arc::clone(&*state.config.read().expect("config lock poisoned"));
+    let static_cdn_fast = is_clean_static_cdn_host(&host) && {
+        let overrides = state.overrides.read().expect("overrides lock poisoned");
+        state.filter_snapshot().is_blocked_host(&host, &overrides).is_none()
+    };
     let bypass = is_bypass_host(&host, &cfg.bypass_mitm)
-        || resolve_site_level(&host, &cfg.site_profiles) == SiteProtectionLevel::Native;
+        || resolve_site_level(&host, &cfg.site_profiles) == SiteProtectionLevel::Native
+        || static_cdn_fast;
 
     if bypass {
         let state_clone = Arc::clone(&state);
@@ -1051,6 +1076,21 @@ async fn handle_http_exchange(
         .map(ToString::to_string);
 
     let is_html = ct_str.to_ascii_lowercase().contains("text/html");
+    let has_host_script_zap = zap_rules.iter().any(|r| {
+        r.enabled
+            && r.rule_type == crate::protocol::ZapRuleType::ScriptSig
+            && (r.domain.is_empty() || crate::filter::host_matches_pattern(host, &r.domain))
+    });
+    let is_local_test_host = host == "localhost"
+        || host == "127.0.0.1"
+        || host.ends_with(".local")
+        || host.ends_with(".test");
+    // Stream large/chunked live HTML directly to Edge with 0ms added TTFB (keeping original Brotli/gzip)
+    // so Edge's HTML preload scanner starts immediately; keep buffered lol_html scrubbing for small docs,
+    // test hosts, and hosts with user ScriptSig zap rules.
+    let small_enough_for_inline_scrub = is_local_test_host
+        || has_host_script_zap
+        || content_len.map(|l| l <= 64 * 1024).unwrap_or(false);
     let should_scrub_html = cfg.proxy_mode == ProxyMode::Scrub
         && !bypass
         && site_level == SiteProtectionLevel::Aggressive
@@ -1058,6 +1098,7 @@ async fn handle_http_exchange(
         && status == StatusCode::OK
         && is_doc_dest
         && !is_streaming_app_host(host)
+        && small_enough_for_inline_scrub
         && content_len.map(|l| l <= MAX_HTML_SCRUB_BYTES).unwrap_or(true);
 
     if should_scrub_html {

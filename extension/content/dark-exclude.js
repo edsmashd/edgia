@@ -42,6 +42,14 @@
   if (typeof document === 'undefined' || typeof window === 'undefined') {
     return;
   }
+  // Skip tiny/hidden ad or tracking iframes immediately (0ms overhead on nested iframes)
+  if (window !== window.top) {
+    const href = String(location.href || '');
+    if (href === 'about:blank' || href.startsWith('javascript:')) return;
+    if (window.innerWidth > 0 && window.innerHeight > 0 && window.innerWidth < 120 && window.innerHeight < 80) {
+      return;
+    }
+  }
 
   const colorEngine = root && root.__edgierDarkColor
     ? root.__edgierDarkColor
@@ -504,6 +512,11 @@
         const cond = rule.conditionText || rule.media?.mediaText || '';
         if (cond && /\bprint\b/i.test(cond)) continue;
         if (cond && /\bprefers-color-scheme:\s*dark\b/i.test(cond)) continue;
+        if (cond && typeof window.matchMedia === 'function') {
+          try {
+            if (!window.matchMedia(cond).matches) continue;
+          } catch {}
+        }
         const inner = [];
         collectRulesFromList(rule.cssRules, inner);
         if (inner.length) {

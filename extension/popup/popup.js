@@ -478,7 +478,11 @@ $('toggle-mode').addEventListener('click', async () => {
 $('zap-btn').addEventListener('click', async () => {
   if (!activeTab?.id) return;
   try {
-    await chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_START_ZAP' });
+    const delivered = await chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_START_ZAP' }).then(() => true).catch(() => false);
+    if (!delivered && chrome.scripting?.executeScript) {
+      await chrome.scripting.executeScript({ target: { tabId: activeTab.id }, files: ['content/zap-picker.js'] });
+      await chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_START_ZAP' });
+    }
     window.close();
   } catch {
     setMessage('Cannot run Zap on this page.');
