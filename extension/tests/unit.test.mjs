@@ -723,9 +723,9 @@ test('Dark Override: emits native color-scheme only light without CSS invert or 
   assert.equal(isProtectedControlSelector('media-time-range'), true);
   assert.equal(isProtectedControlSelector('.video-player .buffer-bar'), true);
 
-  assert.equal(hostMatchesPattern('www.example.com', 'www.example.com'), true);
-  assert.equal(hostMatchesPattern('sub.example.com', 'example.com'), true);
-  assert.equal(hostMatchesPattern('example.com', 'www.example.com'), false);
+  assert.equal(hostMatchesPattern('www.example.net', 'www.example.net'), true);
+  assert.equal(hostMatchesPattern('sub.example.net', 'example.net'), true);
+  assert.equal(hostMatchesPattern('example.net', 'www.example.net'), false);
   assert.equal(hostMatchesPattern('sub.example.com', '*.example.com'), true);
 });
 
@@ -839,18 +839,18 @@ test('YouTube Adblock: prunes player ad payloads and ad panels while keeping vid
 });
 
 test('Site Profiles: normalizes keys, resolves parent subdomains, and maps 4-tier capabilities', () => {
-  assert.equal(normalizeSiteKey('www.Example.com.'), 'example.com');
+  assert.equal(normalizeSiteKey('www.Example.net.'), 'example.net');
   assert.equal(normalizeSiteKey('*.meet.google.com'), 'meet.google.com');
   assert.equal(normalizeSiteKey('www.com'), 'www.com');
 
   const profiles = {
-    'example.com': 'lighter',
+    'example.net': 'lighter',
     'google.com': 'normal',
     'meet.google.com': 'native',
     'legacy.example.org': 'native'
   };
-  assert.equal(resolveSiteLevel('www.example.com', profiles), 'lighter');
-  assert.equal(resolveSiteLevel('api2.example.com', profiles), 'lighter');
+  assert.equal(resolveSiteLevel('www.example.net', profiles), 'lighter');
+  assert.equal(resolveSiteLevel('api2.example.net', profiles), 'lighter');
   assert.equal(resolveSiteLevel('meet.google.com', profiles), 'native');
   assert.equal(resolveSiteLevel('docs.google.com', profiles), 'normal');
   assert.equal(resolveSiteLevel('app.legacy.example.org', profiles), 'native');
@@ -1017,7 +1017,7 @@ test('NewTab Settings: search engine resolution, placeholders, custom URLs, and 
   );
 
   // Direct URLs bypass search engines
-  assert.equal(resolveSearchTarget('https://example.com/feed', { searchEngine: 'google' }), 'https://example.com/feed');
+  assert.equal(resolveSearchTarget('https://example.net/feed', { searchEngine: 'google' }), 'https://example.net/feed');
   assert.equal(resolveSearchTarget('localhost:3000/test', { searchEngine: 'google' }), 'http://localhost:3000/test');
   assert.equal(resolveSearchTarget('github.com/openai', { searchEngine: 'google' }), 'https://github.com/openai');
   assert.equal(resolveSearchTarget('   ', { searchEngine: 'google' }), null);

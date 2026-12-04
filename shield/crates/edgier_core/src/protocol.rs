@@ -33,15 +33,9 @@ fn default_video_height() -> u32 {
     1080
 }
 
+/// No sites are pinned until the user configures them.
 pub fn default_startup_pinned_urls() -> Vec<String> {
-    vec![
-        "https://calendar.google.com/calendar/u/0/r/week".to_string(),
-        "https://gemini.google.com/".to_string(),
-        "https://chatgpt.com/".to_string(),
-        "https://mail.google.com/mail/u/0/#inbox".to_string(),
-        "https://x.com/home".to_string(),
-        "https://github.com/".to_string(),
-    ]
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

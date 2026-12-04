@@ -1396,7 +1396,7 @@ async fn system_startup_endpoint_reads_and_patches_isolated_config() {
     assert_eq!(initial["registry_backed"], false);
     assert_eq!(initial["startup_boost_enabled"], true);
     assert_eq!(initial["background_mode_enabled"], true);
-    assert_eq!(initial["startup_pinned_urls"].as_array().unwrap().len(), 6);
+    assert_eq!(initial["startup_pinned_urls"].as_array().unwrap().len(), 0);
 
     let patch_body = serde_json::json!({
         "startup_boost_enabled": false,

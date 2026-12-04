@@ -324,11 +324,10 @@
       "value": [
         "ednpmdiblmigkopkilpfnmmokcdpeiin",
         "pijldokhmiahkjjkamcikbjacejpeaan",
-        "hiifmojjgnjlohnojnlmjpecnejhdkgp",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "hiifmojjgnjlohnojnlmjpecnejhdkgp"
       ],
       "category": "extensions",
-      "description": "Explicitly allowlist the three unpacked Edgia extension IDs plus third-party note-taker."
+      "description": "Allowlist the three unpacked Edgia extension IDs (Companion, dark toggle, and close-tab)."
     },
     {
       "name": "NewTabPageQuickLinksEnabled",
