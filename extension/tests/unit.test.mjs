@@ -1470,6 +1470,31 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
     }),
     false
   );
+
+  // End-to-end sweep test against mock chrome.tabs (catches scope bugs like ReferenceError)
+  const { sweepStartupOnboardingTabs } = await import('../background/service-worker.js');
+  const removed = [];
+  const created = [];
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = {
+    runtime: { id: 'edgia-own-id' },
+    tabs: {
+      query: async () => [
+        { id: 101, windowId: 1, url: 'chrome-extension://nhocmlminaplaendbabmoemehbpgdemn/onboarding.html', pinned: false },
+        { id: 102, windowId: 1, url: 'https://mail.google.com/mail/u/0/#inbox', pinned: true }
+      ],
+      create: async (opts) => { created.push(opts); },
+      remove: async (id) => { removed.push(id); }
+    }
+  };
+  try {
+    const closed = await sweepStartupOnboardingTabs();
+    assert.equal(closed, 1);
+    assert.deepEqual(removed, [101]);
+    assert.equal(created.length, 0);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
 });
 
 test('shouldKeepInCurrentTab prevents forced new tabs unless user explicitly requests one or OAuth popup', async () => {
