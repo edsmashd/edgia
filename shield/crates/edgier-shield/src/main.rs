@@ -7,8 +7,25 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(windows)]
+fn elevate_shield_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetPriorityClass(h_process: *mut core::ffi::c_void, dw_priority_class: u32) -> i32;
+    }
+    // ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000: prevents Task Scheduler (BelowNormal) or
+    // heavy browser renderer tabs from starving the local proxy / Control API.
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    elevate_shield_priority();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

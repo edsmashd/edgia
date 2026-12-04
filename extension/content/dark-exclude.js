@@ -472,9 +472,9 @@
     return parts.every((part) => /^(?:img|video|canvas|picture)$/i.test(part));
   }
 
-  function collectRulesFromList(ruleList, outChunks) {
+  function collectRulesFromList(ruleList, outChunks, startIndex = 0) {
     if (!ruleList) return;
-    for (let i = 0; i < ruleList.length; i++) {
+    for (let i = startIndex; i < ruleList.length; i++) {
       const rule = ruleList[i];
       if (!rule) continue;
       if (rule.type === 3) {
@@ -775,6 +775,16 @@
           const cached = sheetChunkCache.get(sheet);
           if (cached && cached.len === rules.length) {
             if (cached.css) chunks.push(cached.css);
+          } else if (cached && rules.length > cached.len) {
+            // O(delta) incremental path for styled-components / CSS-in-JS SPAs (e.g. Skool)
+            const deltaChunks = [];
+            collectRulesFromList(rules, deltaChunks, cached.len);
+            const deltaJoined = deltaChunks.join('\n');
+            const joined = deltaJoined
+              ? (cached.css ? `${cached.css}\n${deltaJoined}` : deltaJoined)
+              : cached.css;
+            sheetChunkCache.set(sheet, { len: rules.length, css: joined });
+            if (joined) chunks.push(joined);
           } else {
             const localChunks = [];
             collectRulesFromList(rules, localChunks);

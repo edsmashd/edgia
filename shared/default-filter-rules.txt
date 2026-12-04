@@ -119,6 +119,7 @@
 ||widgets.outbrain.com^
 ||gum.criteo.com^
 ||static.criteo.net^
+||ct.skool.com^
 
 ! === Cosmetic Seed Rules ===
 ##.ad-banner
