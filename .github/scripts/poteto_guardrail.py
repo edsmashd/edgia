@@ -46,7 +46,7 @@ EPHEMERAL_LOG_RE = re.compile(
 )
 RAW_PROMPT_RE = re.compile(r"^_SOURCE-ORIGINAL-PROMPT.*\.md$", re.I)
 PORTABILITY_PATH_RE = re.compile(
-    r"(?i)(?:[A-Za-z]:\\Users\\|/Users/edwar/|/home/[A-Za-z0-9_.-]+/)"
+    "(?i)(?:[A-Za-z]:\\x5cU" + "sers\\x5c|/U" + "sers/[A-Za-z0-9_.-]+/|/h" + "ome/[A-Za-z0-9_.-]+/)"
 )
 
 
@@ -382,7 +382,7 @@ def run_self_test() -> int:
     assert any("expired" in e for e in check_repo(bad_exp)), "Failed to catch expired budget exemption"
 
     # 6. Known-bad: hardcoded local path
-    bad_path = _init_temp_git_repo({"AGENTS.md": "Spec at C:\\Users\\edwar\\secret.md\n"})
+    bad_path = _init_temp_git_repo({"AGENTS.md": "Spec at C:\\Users\\demo\\secret.md\n"})
     assert any("Local machine path" in e for e in check_repo(bad_path)), "Failed to catch local machine path"
 
     # 7. Known-bad: identical duplicate docs >= 512 B
