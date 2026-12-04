@@ -558,8 +558,17 @@
   function resolveEffectiveBgColor(el) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      const bg = colorEngine.parseCssColor(window.getComputedStyle(cur).backgroundColor);
-      if (bg && bg.a >= 0.65) return bg;
+      const cs = window.getComputedStyle(cur);
+      if (cs) {
+        if (cs.backgroundImage && cs.backgroundImage !== 'none' && /gradient\(/i.test(cs.backgroundImage)) {
+          const gradBg = typeof colorEngine.estimateGradientEffectiveBg === 'function'
+            ? colorEngine.estimateGradientEffectiveBg(cs.backgroundImage)
+            : null;
+          if (gradBg) return gradBg;
+        }
+        const bg = colorEngine.parseCssColor(cs.backgroundColor);
+        if (bg && bg.a >= 0.65) return bg;
+      }
       cur = cur.parentElement;
     }
     return { r: 21, g: 23, b: 27, a: 1 };
@@ -607,14 +616,16 @@
 
       const opacity = parseFloat(cs.opacity);
       const effFg = colorEngine.blendRgbaOverBg(fg, bg, Number.isFinite(opacity) ? opacity : 1);
-      if (colorEngine.contrastRatio(effFg, bg) >= 4.5) continue;
+      const fontWeight = parseInt(cs.fontWeight, 10) || 400;
+      const minCr = fontWeight <= 400 ? 5.0 : 4.5;
+      if (colorEngine.contrastRatio(effFg, bg) >= minCr) continue;
 
       if (Number.isFinite(opacity) && opacity < 0.80 && colorEngine.relativeLuminance(bg.r, bg.g, bg.b) < 0.25) {
         el.setAttribute(FG_RESCUE_ATTR, 'light-boost');
         continue;
       }
 
-      const rescued = colorEngine.ensureReadableForeground(fg, bg, 4.7);
+      const rescued = colorEngine.ensureReadableForeground(fg, bg, Math.max(minCr + 0.2, 4.7));
       if (!rescued) continue;
       if (rescued === '#e4e7ec') {
         el.setAttribute(FG_RESCUE_ATTR, 'light');
@@ -812,14 +823,26 @@
     });
   }
 
-  function evaluateExclusion(data) {
+  let systemPrefersDarkMql = null;
+  let lastLocalData = {};
+  let lastSessionData = {};
+
+  function getSystemPrefersDark() {
+    if (systemPrefersDarkMql) return Boolean(systemPrefersDarkMql.matches);
+    if (typeof window.matchMedia === 'function') {
+      systemPrefersDarkMql = window.matchMedia('(prefers-color-scheme: dark)');
+      return Boolean(systemPrefersDarkMql.matches);
+    }
+    return true;
+  }
+
+  function evaluateExclusion(data, sessData) {
     const host = (location.hostname || '').toLowerCase();
-    if (!host) return false;
 
     const profiles = data && data.edgier_site_profiles && typeof data.edgier_site_profiles === 'object'
       ? data.edgier_site_profiles
       : null;
-    if (profiles) {
+    if (host && profiles) {
       for (const [pat, tier] of Object.entries(profiles)) {
         if (tier === 'native' && hostMatchesPattern(host, pat)) {
           return true;
@@ -827,14 +850,41 @@
       }
     }
 
-    const lists = []
-      .concat(Array.isArray(data?.darkExcludedDomains) ? data.darkExcludedDomains : [])
-      .concat(Array.isArray(data?.edgier_dark_excluded) ? data.edgier_dark_excluded : []);
-    return lists.some((pat) => hostMatchesPattern(host, pat));
+    const sessionOverrides = sessData && sessData.edgier_dark_session_overrides && typeof sessData.edgier_dark_session_overrides === 'object'
+      ? sessData.edgier_dark_session_overrides
+      : null;
+    if (host && sessionOverrides) {
+      if (sessionOverrides[host] === 'light') return true;
+      if (sessionOverrides[host] === 'dark') return false;
+    }
+
+    const rememberPerSite = data?.edgier_dark_remember_per_site !== false;
+    if (host && rememberPerSite) {
+      const siteOverrides = data && data.edgier_dark_site_overrides && typeof data.edgier_dark_site_overrides === 'object'
+        ? data.edgier_dark_site_overrides
+        : null;
+      if (siteOverrides) {
+        if (siteOverrides[host] === 'light') return true;
+        if (siteOverrides[host] === 'dark') return false;
+      }
+      const lists = []
+        .concat(Array.isArray(data?.darkExcludedDomains) ? data.darkExcludedDomains : [])
+        .concat(Array.isArray(data?.edgier_dark_excluded) ? data.edgier_dark_excluded : []);
+      if (lists.some((pat) => hostMatchesPattern(host, pat))) {
+        return true;
+      }
+    }
+
+    const globalMode = String(data?.edgier_dark_mode_pref || 'dark').toLowerCase();
+    if (globalMode === 'light') return true;
+    if (globalMode === 'system') return !getSystemPrefersDark();
+    return false;
   }
 
-  function applyModeFromStorage(data) {
-    const nextExcluded = evaluateExclusion(data);
+  function applyModeFromStorage(data, sessData) {
+    lastLocalData = data || {};
+    lastSessionData = sessData || {};
+    const nextExcluded = evaluateExclusion(lastLocalData, lastSessionData);
     isExcluded = nextExcluded;
     if (isExcluded) {
       if (rebuildTimer) {
@@ -854,6 +904,31 @@
     rebuildDynamicDarkCss();
   }
 
+  function readAndApplyStorage() {
+    if (!chrome?.storage?.local?.get) {
+      startObserver();
+      rebuildDynamicDarkCss();
+      return;
+    }
+    const localKeys = [
+      'edgier_dark_mode_pref',
+      'edgier_dark_remember_per_site',
+      'edgier_dark_site_overrides',
+      'darkExcludedDomains',
+      'edgier_dark_excluded',
+      'edgier_site_profiles'
+    ];
+    chrome.storage.local.get(localKeys, (data) => {
+      if (chrome.storage.session?.get) {
+        chrome.storage.session.get(['edgier_dark_session_overrides'], (sess) => {
+          applyModeFromStorage(data || {}, sess || {});
+        });
+      } else {
+        applyModeFromStorage(data || {}, {});
+      }
+    });
+  }
+
   function bootstrap() {
     // Immediate zero-FOUC dark canvas unless page authored its own dark meta
     if (!detectPageAuthoredColorScheme()) {
@@ -861,29 +936,35 @@
       ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
     }
 
-    if (chrome?.storage?.local?.get) {
-      chrome.storage.local.get(
-        ['darkExcludedDomains', 'edgier_dark_excluded', 'edgier_site_profiles'],
-        (data) => {
-          applyModeFromStorage(data || {});
+    if (typeof window.matchMedia === 'function') {
+      systemPrefersDarkMql = window.matchMedia('(prefers-color-scheme: dark)');
+      const onSystemThemeChange = () => {
+        if (String(lastLocalData?.edgier_dark_mode_pref || 'dark').toLowerCase() === 'system') {
+          applyModeFromStorage(lastLocalData, lastSessionData);
         }
-      );
-      if (chrome.storage.onChanged) {
-        chrome.storage.onChanged.addListener((changes, areaName) => {
-          if (areaName !== 'local') return;
-          if (changes.darkExcludedDomains || changes.edgier_dark_excluded || changes.edgier_site_profiles) {
-            chrome.storage.local.get(
-              ['darkExcludedDomains', 'edgier_dark_excluded', 'edgier_site_profiles'],
-              (data) => {
-                applyModeFromStorage(data || {});
-              }
-            );
-          }
-        });
+      };
+      if (typeof systemPrefersDarkMql.addEventListener === 'function') {
+        systemPrefersDarkMql.addEventListener('change', onSystemThemeChange);
       }
-    } else {
-      startObserver();
-      rebuildDynamicDarkCss();
+    }
+
+    readAndApplyStorage();
+
+    if (chrome?.storage?.onChanged) {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'local' && (
+          changes.edgier_dark_mode_pref ||
+          changes.edgier_dark_remember_per_site ||
+          changes.edgier_dark_site_overrides ||
+          changes.darkExcludedDomains ||
+          changes.edgier_dark_excluded ||
+          changes.edgier_site_profiles
+        )) {
+          readAndApplyStorage();
+        } else if (areaName === 'session' && changes.edgier_dark_session_overrides) {
+          readAndApplyStorage();
+        }
+      });
     }
 
     if (document.readyState === 'loading') {

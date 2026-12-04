@@ -831,13 +831,72 @@
     return tokens;
   }
 
+  function isPaleBackdropGradient(val) {
+    const tokens = extractColorTokens(val);
+    const opaque = tokens.filter((p) => p.a > 0.05);
+    if (opaque.length < 2) return false;
+    return opaque.every((p) => {
+      const { L, C } = rgbToOklch(p.r, p.g, p.b);
+      return (L >= 0.80 && C < 0.14) || (L >= 0.72 && C < 0.05);
+    });
+  }
+
   function isChromaticGradient(val) {
     if (typeof val !== 'string' || !/gradient\(/i.test(val)) return false;
     const tokens = extractColorTokens(val);
+    if (isPaleBackdropGradient(val)) {
+      return false;
+    }
     if (tokens.some((p) => p.a > 0.05 && rgbToOklch(p.r, p.g, p.b).C >= 0.08)) {
       return true;
     }
     return /\b(red|blue|green|gold|orange|purple|violet|cyan|magenta|teal|coral|crimson|royalblue|dodgerblue|deeppink|hotpink|lime|indigo|tomato|turquoise)\b/i.test(val);
+  }
+
+  function estimateGradientEffectiveBg(bgImageStr) {
+    if (typeof bgImageStr !== 'string' || !/gradient\(/i.test(bgImageStr)) return null;
+    const tokens = extractColorTokens(bgImageStr);
+    // Also capture named colors like white / ivory / aliceblue inside gradients
+    const namedMatches = bgImageStr.match(NAMED_REGEX) || [];
+    for (const nm of namedMatches) {
+      const p = parseCssColor(nm);
+      if (p) tokens.push(p);
+    }
+    const visible = tokens.filter((p) => p.a >= 0.25);
+    if (!visible.length) return null;
+    const baseDark = { r: 21, g: 23, b: 27, a: 1 };
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    let maxLum = -1;
+    let brightest = null;
+    for (const p of visible) {
+      const eff = p.a < 0.99 ? blendRgbaOverBg(p, baseDark) : p;
+      rSum += eff.r;
+      gSum += eff.g;
+      bSum += eff.b;
+      const lum = relativeLuminance(eff.r, eff.g, eff.b);
+      if (lum > maxLum) {
+        maxLum = lum;
+        brightest = eff;
+      }
+    }
+    const avg = {
+      r: Math.round(rSum / visible.length),
+      g: Math.round(gSum / visible.length),
+      b: Math.round(bSum / visible.length),
+      a: 1
+    };
+    // If any stop is very bright (pale gradient), bias toward the brighter stop so text contrast is never underestimated
+    if (brightest && maxLum >= 0.55) {
+      return {
+        r: Math.round(avg.r * 0.4 + brightest.r * 0.6),
+        g: Math.round(avg.g * 0.4 + brightest.g * 0.6),
+        b: Math.round(avg.b * 0.4 + brightest.b * 0.6),
+        a: 1
+      };
+    }
+    return avg;
   }
 
   function isDarkNeutralInk(raw) {
@@ -855,8 +914,8 @@
       if (isChromaticGradient(trimmed)) {
         return trimmed;
       }
-      if (isLightModeGradientNeutral(trimmed)) {
-        // Preserve dark gradient depth between slightly elevated slate stops instead of collapsing white->white
+      if (isLightModeGradientNeutral(trimmed) || isPaleBackdropGradient(trimmed)) {
+        // Preserve dark gradient depth (and subtle tint for pastel gradients) instead of leaving pale bright stops behind light text
         let idx = 0;
         const segments = splitProtectedSegments(trimmed);
         return segments
@@ -868,8 +927,11 @@
               (match) => {
                 const p = parseCssColor(match);
                 if (!p) return match;
+                const { C, h } = rgbToOklch(p.r, p.g, p.b);
                 const outL = 0.195 + (idx++ % 3) * 0.025;
-                const rgb = oklchToRgb(outL, SLATE_CHROMA, SLATE_HUE);
+                const outC = C >= 0.025 ? clamp(C * 0.45, 0.014, 0.042) : SLATE_CHROMA;
+                const outH = C >= 0.025 ? h : SLATE_HUE;
+                const rgb = oklchToRgb(outL, outC, outH);
                 return formatRgba(rgb.r, rgb.g, rgb.b, p.a);
               }
             );
@@ -926,6 +988,8 @@
     ensureReadableForeground,
     isColorAlreadyDark,
     isChromaticGradient,
+    isPaleBackdropGradient,
+    estimateGradientEffectiveBg,
     isDarkNeutralInk,
     transformSurfaceColor,
     transformForegroundColor,

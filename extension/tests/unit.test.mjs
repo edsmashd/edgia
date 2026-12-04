@@ -1288,3 +1288,79 @@ test('Logout-Triggered Window Isolation: detects sign-out controls accurately wi
   assert.equal(resolveIsolatedLogoutUrl('https://github.com/edsmashd/edgia'), 'https://github.com/');
   assert.equal(resolveIsolatedLogoutUrl('edge://settings'), '');
 });
+
+import { resolveEffectiveDarkState } from '../shared/dark-mode-prefs.js';
+
+test('Dark Mode Prefs: resolves Dark/System/Light and per-site memory toggle cleanly', () => {
+  // Default global dark
+  assert.equal(resolveEffectiveDarkState({ globalMode: 'dark', host: 'example.com' }).active, true);
+  // Global light
+  assert.equal(resolveEffectiveDarkState({ globalMode: 'light', host: 'example.com' }).active, false);
+  // Global system follows OS
+  assert.equal(resolveEffectiveDarkState({ globalMode: 'system', systemPrefersDark: true, host: 'example.com' }).active, true);
+  assert.equal(resolveEffectiveDarkState({ globalMode: 'system', systemPrefersDark: false, host: 'example.com' }).active, false);
+  // Remember per-site ON respects saved light/dark override
+  assert.equal(
+    resolveEffectiveDarkState({
+      globalMode: 'dark',
+      rememberPerSite: true,
+      siteOverrides: { 'docs.example.com': 'light' },
+      host: 'docs.example.com'
+    }).active,
+    false
+  );
+  assert.equal(
+    resolveEffectiveDarkState({
+      globalMode: 'light',
+      rememberPerSite: true,
+      siteOverrides: { 'news.example.com': 'dark' },
+      host: 'news.example.com'
+    }).active,
+    true
+  );
+  // Remember per-site OFF ignores saved persistent overrides, still honors session override
+  assert.equal(
+    resolveEffectiveDarkState({
+      globalMode: 'dark',
+      rememberPerSite: false,
+      siteOverrides: { 'docs.example.com': 'light' },
+      host: 'docs.example.com'
+    }).active,
+    true
+  );
+  assert.equal(
+    resolveEffectiveDarkState({
+      globalMode: 'dark',
+      rememberPerSite: false,
+      sessionOverrides: { 'docs.example.com': 'light' },
+      host: 'docs.example.com'
+    }).active,
+    false
+  );
+});
+
+test('Pale Pastel Gradients: darken cleanly for dark text while preserving vivid brand gradients', () => {
+  const darkColorEngine = require('../content/dark-color-engine.js');
+  const palePastel = 'linear-gradient(135deg, #dbeafe, #fce7f3)';
+  const paleWarm = 'linear-gradient(90deg, #fef3c7, #fee2e2)';
+  const vividBrand = 'linear-gradient(90deg, #2563eb, #7c3aed)';
+
+  assert.equal(darkColorEngine.isPaleBackdropGradient(palePastel), true);
+  assert.equal(darkColorEngine.isChromaticGradient(palePastel), false);
+  assert.equal(darkColorEngine.isPaleBackdropGradient(paleWarm), true);
+  assert.equal(darkColorEngine.isChromaticGradient(vividBrand), true);
+
+  const transformedPastel = darkColorEngine.transformCssValue(palePastel, 'surface');
+  assert.notEqual(transformedPastel, palePastel);
+  const darkGradBg = darkColorEngine.estimateGradientEffectiveBg(transformedPastel);
+  assert.ok(darkGradBg && darkColorEngine.relativeLuminance(darkGradBg.r, darkGradBg.g, darkGradBg.b) < 0.08);
+  // Crisp off-white text on transformed pale gradient easily passes WCAG AAA (> 10:1)
+  assert.ok(darkColorEngine.contrastRatio({ r: 228, g: 231, b: 236, a: 1 }, darkGradBg) >= 10.0);
+
+  // Vivid brand gradient stays intact
+  assert.equal(darkColorEngine.transformCssValue(vividBrand, 'surface'), vividBrand);
+
+  // If a bright gradient somehow remains, estimateGradientEffectiveBg detects its high luminance
+  const brightEst = darkColorEngine.estimateGradientEffectiveBg(palePastel);
+  assert.ok(brightEst && darkColorEngine.relativeLuminance(brightEst.r, brightEst.g, brightEst.b) > 0.7);
+});
