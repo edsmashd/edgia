@@ -6,7 +6,7 @@ export const DARK_SESSION_OVERRIDES_KEY = 'edgier_dark_session_overrides';
 export function normalizeDarkModePref(raw) {
   const v = String(raw || '').trim().toLowerCase();
   if (v === 'light' || v === 'system' || v === 'dark') return v;
-  return 'dark';
+  return 'system';
 }
 
 export function hostMatchesDarkPattern(host, pattern) {
@@ -21,7 +21,7 @@ export function hostMatchesDarkPattern(host, pattern) {
 }
 
 export function resolveEffectiveDarkState({
-  globalMode = 'dark',
+  globalMode = 'system',
   systemPrefersDark = true,
   rememberPerSite = true,
   siteOverrides = {},

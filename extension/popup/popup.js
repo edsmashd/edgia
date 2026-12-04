@@ -263,7 +263,7 @@ async function refreshGoogleSummary() {
   $('google-email').textContent = cfg.defaultEmail || 'Not set';
 }
 
-let currentDarkModePref = 'dark';
+let currentDarkModePref = 'system';
 let currentRememberPerSite = true;
 
 async function syncHeaderDarkIcon(host, isLight) {
