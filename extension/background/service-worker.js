@@ -1128,6 +1128,12 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
       if (win && typeof win.id === 'number') {
         recentCreatedWindows.set(win.id, Date.now());
       }
+      if (win?.incognito) {
+        // Attempt DPAPI-keyed restore when an InPrivate window opens (PIN-locked stores wait for PIN unlock).
+        setTimeout(() => {
+          unlockAndRestoreInPrivateSessions(null).catch(() => {});
+        }, 400);
+      }
       syncProfileWindowCount();
     });
   }
@@ -1316,10 +1322,33 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
       if (!remaining.some((w) => !w.incognito)) {
         hasRestoredForWindowSession = false;
       }
+      if (!remaining.some((w) => Boolean(w.incognito))) {
+        await lockInPrivateSessionStore();
+      }
     } catch {
       // Ignore
     }
   });
+
+  if (chrome.cookies?.onChanged) {
+    chrome.cookies.onChanged.addListener((changeInfo) => {
+      try {
+        const c = changeInfo?.cookie;
+        if (!c || !c.storeId || c.storeId === '0') return;
+        if (!lastKnownIncognitoStoreId || c.storeId !== lastKnownIncognitoStoreId) return;
+        const cleanDomain = String(c.domain || '').replace(/^\./, '').toLowerCase();
+        if (!cleanDomain) return;
+        for (const origin of inPrivateOptedInOrigins) {
+          try {
+            const h = new URL(origin).hostname.toLowerCase();
+            if (h === cleanDomain || h.endsWith(`.${cleanDomain}`) || cleanDomain.endsWith(`.${h}`)) {
+              scheduleInPrivateSnapshot(origin);
+            }
+          } catch {}
+        }
+      } catch {}
+    });
+  }
 
   if (chrome.idle?.onStateChanged) {
     chrome.idle.onStateChanged.addListener(async (state) => {
@@ -1420,6 +1449,7 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
           } else {
             lockedCount = await lockAllPrivateWindows();
           }
+          await lockInPrivateSessionStore();
           sendResponse({ ok: true, lockedCount });
           return;
         }
@@ -1443,6 +1473,29 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
         }
         case 'EDGIER_VERIFY_PIN': {
           const res = await verifyPin(msg.pin);
+          if (res?.ok && res?.valid) {
+            unlockAndRestoreInPrivateSessions(msg.pin).catch(() => {});
+          }
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_INPRIVATE_SESSION_STATUS': {
+          const res = await getInPrivateSessionUiStatus(msg.tabId, msg.origin);
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_INPRIVATE_SESSION_TOGGLE': {
+          const res = await toggleInPrivateSiteSession(msg.tabId, msg.origin, msg.enable, msg.passphrase);
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_INPRIVATE_SESSION_RESTORE_NOW': {
+          const res = await unlockAndRestoreInPrivateSessions(msg.passphrase || null);
+          sendResponse(res);
+          return;
+        }
+        case 'EDGIER_INPRIVATE_SESSION_CLEAR_ALL': {
+          const res = await clearAllInPrivateSessions();
           sendResponse(res);
           return;
         }
@@ -2629,6 +2682,234 @@ async function startAgentCommandBridge() {
     agentBridgeRunning = false;
     scheduleAgentBridgeReconnect();
   }
+}
+
+// === Encrypted InPrivate Login Persistence (Mechanism A) ===
+// Hard isolation invariant: strictly reads/writes ONLY incognito cookie stores (never storeId "0").
+const inPrivateOptedInOrigins = new Set();
+const inPrivateSnapshotTimers = new Map();
+let lastKnownIncognitoStoreId = null;
+
+function normalizeHttpOrigin(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    return u.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export async function getIncognitoCookieStoreId(preferredTabId = null) {
+  if (!chrome?.cookies?.getAllCookieStores) return null;
+  try {
+    const stores = await chrome.cookies.getAllCookieStores();
+    if (typeof preferredTabId === 'number') {
+      const tab = await chrome.tabs.get(preferredTabId).catch(() => null);
+      if (tab?.incognito) {
+        const match = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(preferredTabId));
+        if (match && match.id !== '0') {
+          lastKnownIncognitoStoreId = match.id;
+          return match.id;
+        }
+      }
+    }
+    for (const store of stores) {
+      if (!store || store.id === '0') continue;
+      if (!Array.isArray(store.tabIds) || store.tabIds.length === 0) continue;
+      const firstTab = await chrome.tabs.get(store.tabIds[0]).catch(() => null);
+      if (firstTab?.incognito) {
+        lastKnownIncognitoStoreId = store.id;
+        return store.id;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+async function captureIncognitoCookiesForOrigin(origin, storeId) {
+  if (!storeId || storeId === '0') return [];
+  const rawCookies = await chrome.cookies.getAll({ url: origin, storeId }).catch(() => []);
+  return rawCookies.map((c) => ({
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path || '/',
+    secure: Boolean(c.secure),
+    http_only: Boolean(c.httpOnly),
+    same_site: c.sameSite || null,
+    expiration_date: typeof c.expirationDate === 'number' ? c.expirationDate : null,
+    host_only: Boolean(c.hostOnly)
+  }));
+}
+
+function scheduleInPrivateSnapshot(origin) {
+  const existing = inPrivateSnapshotTimers.get(origin);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(async () => {
+    inPrivateSnapshotTimers.delete(origin);
+    if (!inPrivateOptedInOrigins.has(origin)) return;
+    const storeId = await getIncognitoCookieStoreId();
+    if (!storeId || storeId === '0') return;
+    const cookies = await captureIncognitoCookiesForOrigin(origin, storeId);
+    if (!cookies.length) return;
+    await apiFetch('/v1/inprivate/sessions/save', {
+      method: 'POST',
+      body: { origin, cookies }
+    }).catch(() => {});
+  }, 1500);
+  inPrivateSnapshotTimers.set(origin, timer);
+}
+
+async function replayIncognitoSessions(sessions, storeId) {
+  if (!storeId || storeId === '0' || !Array.isArray(sessions)) return 0;
+  let restoredCookies = 0;
+  for (const site of sessions) {
+    const origin = normalizeHttpOrigin(site?.origin);
+    if (!origin || !Array.isArray(site?.cookies)) continue;
+    inPrivateOptedInOrigins.add(origin);
+    for (const c of site.cookies) {
+      if (!c || !c.name) continue;
+      const details = {
+        url: origin,
+        name: c.name,
+        value: String(c.value ?? ''),
+        path: c.path || '/',
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.http_only),
+        storeId
+      };
+      if (!c.host_only && c.domain && !String(c.name).startsWith('__Host-')) {
+        details.domain = c.domain;
+      }
+      if (c.same_site && ['no_restriction', 'lax', 'strict', 'unspecified'].includes(c.same_site)) {
+        details.sameSite = c.same_site;
+      }
+      if (typeof c.expiration_date === 'number' && Number.isFinite(c.expiration_date)) {
+        details.expirationDate = c.expiration_date;
+      }
+      try {
+        await chrome.cookies.set(details);
+        restoredCookies++;
+      } catch {
+        // Ignore single malformed/expired cookie
+      }
+    }
+  }
+  return restoredCookies;
+}
+
+async function unlockAndRestoreInPrivateSessions(passphrase = null) {
+  const storeId = await getIncognitoCookieStoreId();
+  if (!storeId || storeId === '0') {
+    return { ok: false, error: 'No active InPrivate window' };
+  }
+  const unlockRes = await apiFetch('/v1/inprivate/sessions/unlock', {
+    method: 'POST',
+    body: passphrase ? { passphrase } : {}
+  });
+  if (!unlockRes?.ok) {
+    return { ok: false, error: unlockRes?.data?.error || 'Store locked' };
+  }
+  const restoreRes = await apiFetch('/v1/inprivate/sessions/restore');
+  if (!restoreRes?.ok || !restoreRes.data?.ok) {
+    return { ok: false, error: restoreRes?.data?.error || 'Restore failed' };
+  }
+  const sessions = restoreRes.data.sessions || [];
+  const restoredCookies = await replayIncognitoSessions(sessions, storeId);
+  return { ok: true, siteCount: sessions.length, restoredCookies };
+}
+
+async function lockInPrivateSessionStore() {
+  inPrivateOptedInOrigins.clear();
+  for (const t of inPrivateSnapshotTimers.values()) clearTimeout(t);
+  inPrivateSnapshotTimers.clear();
+  lastKnownIncognitoStoreId = null;
+  await apiFetch('/v1/inprivate/sessions/lock', { method: 'POST' }).catch(() => {});
+}
+
+async function getInPrivateSessionUiStatus(tabId, rawOrigin) {
+  const tab = typeof tabId === 'number' ? await chrome.tabs.get(tabId).catch(() => null) : null;
+  if (!tab?.incognito) {
+    return { ok: true, inPrivate: false, locked: true, siteSaved: false, siteCount: 0, sites: [] };
+  }
+  const origin = normalizeHttpOrigin(rawOrigin || tab.url);
+  await getIncognitoCookieStoreId(tab.id);
+  const stRes = await apiFetch('/v1/inprivate/sessions/status');
+  if (!stRes?.ok || !stRes.data) {
+    return { ok: false, inPrivate: true, error: 'Shield offline' };
+  }
+  const st = stRes.data;
+  if (!st.locked && Array.isArray(st.sites)) {
+    inPrivateOptedInOrigins.clear();
+    for (const s of st.sites) {
+      if (s?.origin) inPrivateOptedInOrigins.add(s.origin.toLowerCase());
+    }
+  }
+  const siteSaved = Boolean(origin && !st.locked && (st.sites || []).some((s) => s.origin === origin));
+  return {
+    ok: true,
+    inPrivate: true,
+    origin,
+    initialized: Boolean(st.initialized),
+    locked: Boolean(st.locked),
+    siteSaved,
+    siteCount: Number(st.site_count || 0),
+    sites: st.sites || []
+  };
+}
+
+async function toggleInPrivateSiteSession(tabId, rawOrigin, enable, passphrase = null) {
+  const tab = typeof tabId === 'number' ? await chrome.tabs.get(tabId).catch(() => null) : null;
+  if (!tab?.incognito) {
+    return { ok: false, error: 'Only available in InPrivate windows' };
+  }
+  const origin = normalizeHttpOrigin(rawOrigin || tab.url);
+  if (!origin) return { ok: false, error: 'Open an http(s) site first' };
+  const storeId = await getIncognitoCookieStoreId(tab.id);
+  if (!storeId || storeId === '0') {
+    return { ok: false, error: 'Incognito cookie store unavailable' };
+  }
+
+  // Ensure store is unlocked first
+  const stRes = await apiFetch('/v1/inprivate/sessions/status');
+  if (stRes?.ok && stRes.data?.locked) {
+    const unlockRes = await apiFetch('/v1/inprivate/sessions/unlock', {
+      method: 'POST',
+      body: passphrase ? { passphrase } : {}
+    });
+    if (!unlockRes?.ok) {
+      return { ok: false, error: unlockRes?.data?.error || 'Unlock required' };
+    }
+  }
+
+  if (enable) {
+    const cookies = await captureIncognitoCookiesForOrigin(origin, storeId);
+    const saveRes = await apiFetch('/v1/inprivate/sessions/save', {
+      method: 'POST',
+      body: { origin, cookies }
+    });
+    if (!saveRes?.ok) {
+      return { ok: false, error: saveRes?.data?.error || 'Save failed' };
+    }
+    inPrivateOptedInOrigins.add(origin);
+    return { ok: true, enabled: true, cookieCount: cookies.length };
+  } else {
+    inPrivateOptedInOrigins.delete(origin);
+    await apiFetch('/v1/inprivate/sessions/delete', {
+      method: 'POST',
+      body: { origin }
+    });
+    return { ok: true, enabled: false };
+  }
+}
+
+async function clearAllInPrivateSessions() {
+  inPrivateOptedInOrigins.clear();
+  for (const t of inPrivateSnapshotTimers.values()) clearTimeout(t);
+  inPrivateSnapshotTimers.clear();
+  const res = await apiFetch('/v1/inprivate/sessions/clear', { method: 'POST' });
+  return { ok: Boolean(res?.ok) };
 }
 
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.webNavigation) {

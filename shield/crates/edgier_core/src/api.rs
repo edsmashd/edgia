@@ -68,6 +68,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/vault/entry/{id}", delete(delete_vault_entry))
         .route("/v1/vault/import", post(post_vault_import))
         .route("/v1/vault/export", get(get_vault_export))
+        .route("/v1/inprivate/sessions/status", get(get_inprivate_sessions_status))
+        .route("/v1/inprivate/sessions/unlock", post(post_inprivate_sessions_unlock))
+        .route("/v1/inprivate/sessions/lock", post(post_inprivate_sessions_lock))
+        .route("/v1/inprivate/sessions/save", post(post_inprivate_sessions_save))
+        .route("/v1/inprivate/sessions/restore", get(get_inprivate_sessions_restore))
+        .route("/v1/inprivate/sessions/delete", post(post_inprivate_sessions_delete))
+        .route("/v1/inprivate/sessions/clear", post(post_inprivate_sessions_clear))
         .route("/v1/media/detected", get(get_media_detected))
         .route("/v1/media/download", post(post_media_download))
         .route("/v1/media/downloads", get(get_media_downloads))
@@ -1477,4 +1484,109 @@ async fn post_filter_lists_update(State(state): State<Arc<AppState>>) -> Respons
         "lists": lists
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct InPrivateUnlockBody {
+    passphrase: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InPrivateSaveBody {
+    origin: String,
+    cookies: Vec<crate::inprivate_sessions::InPrivateCookie>,
+}
+
+#[derive(Deserialize)]
+struct InPrivateDeleteBody {
+    origin: String,
+}
+
+async fn get_inprivate_sessions_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.inprivate_sessions.status())
+}
+
+async fn post_inprivate_sessions_unlock(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<InPrivateUnlockBody>>,
+) -> Response {
+    let pass = body.as_ref().and_then(|b| b.passphrase.as_deref());
+    match state.inprivate_sessions.unlock(pass) {
+        Ok(status) => Json(json!({ "ok": true, "status": status })).into_response(),
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_inprivate_sessions_lock(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.inprivate_sessions.lock();
+    Json(json!({ "ok": true, "status": state.inprivate_sessions.status() }))
+}
+
+async fn post_inprivate_sessions_save(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<InPrivateSaveBody>,
+) -> Response {
+    match state.inprivate_sessions.save_site(&body.origin, body.cookies) {
+        Ok(site) => Json(json!({ "ok": true, "site": site })).into_response(),
+        Err(crate::inprivate_sessions::InPrivateSessionError::Locked) => (
+            StatusCode::LOCKED,
+            Json(json!({ "ok": false, "error": "inprivate session store is locked" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_inprivate_sessions_restore(State(state): State<Arc<AppState>>) -> Response {
+    match state.inprivate_sessions.get_all_sessions() {
+        Ok(sessions) => Json(json!({ "ok": true, "sessions": sessions })).into_response(),
+        Err(crate::inprivate_sessions::InPrivateSessionError::Locked) => (
+            StatusCode::LOCKED,
+            Json(json!({ "ok": false, "error": "inprivate session store is locked" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_inprivate_sessions_delete(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<InPrivateDeleteBody>,
+) -> Response {
+    match state.inprivate_sessions.delete_site(&body.origin) {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(crate::inprivate_sessions::InPrivateSessionError::Locked) => (
+            StatusCode::LOCKED,
+            Json(json!({ "ok": false, "error": "inprivate session store is locked" })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_inprivate_sessions_clear(State(state): State<Arc<AppState>>) -> Response {
+    match state.inprivate_sessions.clear_all() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }

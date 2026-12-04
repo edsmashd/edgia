@@ -91,6 +91,14 @@ impl EdgierPaths {
         self.root.join("vault.enc")
     }
 
+    pub fn inprivate_sessions_path(&self) -> PathBuf {
+        self.root.join("inprivate-sessions.enc")
+    }
+
+    pub fn inprivate_sessions_key_path(&self) -> PathBuf {
+        self.root.join("inprivate-sessions.key")
+    }
+
     pub fn zap_rules_path(&self) -> PathBuf {
         self.rules_dir.join("zap-rules.json")
     }

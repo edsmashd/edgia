@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod cname;
 pub mod filter;
+pub mod inprivate_sessions;
 pub mod media_accel;
 pub mod media_dl;
 pub mod paths;
