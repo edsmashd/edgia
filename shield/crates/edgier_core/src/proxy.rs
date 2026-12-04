@@ -7,7 +7,7 @@ use crate::media_accel::{
 };
 use crate::protocol::{resolve_site_level, EdgierConfig, ProxyMode, SiteProtectionLevel};
 use crate::quarantine::render_quarantine_html;
-use crate::scrub::{decode_body, scrub_html, update_scrubbed_headers};
+use crate::scrub::{decode_body, scrub_html};
 use crate::state::AppState;
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -665,6 +665,12 @@ async fn handle_http_exchange(
     let zap_rules = Arc::clone(&*state.zap_rules.read().expect("zap_rules lock poisoned"));
     let is_doc_dest = is_html_document_dest(req.headers());
     let is_ws_upgrade = is_websocket_upgrade(req.method(), req.headers());
+    let client_accepts_gzip = req
+        .headers()
+        .get(http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false);
 
     let path_and_query = req
         .uri()
@@ -1079,20 +1085,35 @@ async fn handle_http_exchange(
 
         let scrub_res = tokio::task::spawn_blocking(move || {
             decode_body(&raw_for_task, enc.as_deref()).map(|decoded| {
-                scrub_html(
+                let (scrubbed, st) = scrub_html(
                     &decoded,
                     &full_url_owned,
                     &host_owned,
                     &*filter_arc,
                     &zap_arc,
                     &overrides_arc,
-                )
+                );
+                let did_modify = st.shadow_scripts_stripped > 0
+                    || st.ads_blocked > 0
+                    || st.trackers_blocked > 0
+                    || st.inline_scrubbed;
+                if !did_modify {
+                    return (None, st, None);
+                }
+                if client_accepts_gzip && scrubbed.len() >= 1024 {
+                    if let Some(gz) = crate::scrub::encode_gzip_fast(&scrubbed) {
+                        if gz.len() < scrubbed.len() {
+                            return (Some(gz), st, Some("gzip"));
+                        }
+                    }
+                }
+                (Some(scrubbed), st, None)
             })
         })
         .await;
 
         let final_bytes = match scrub_res {
-            Ok(Ok((scrubbed, st))) => {
+            Ok(Ok((Some(out_bytes), st, out_enc))) => {
                 if st.shadow_scripts_stripped > 0
                     || st.ads_blocked > 0
                     || st.trackers_blocked > 0
@@ -1126,9 +1147,15 @@ async fn handle_http_exchange(
                         ),
                     );
                 }
-                update_scrubbed_headers(&mut resp_headers, scrubbed.len(), st.inline_scrubbed);
-                Bytes::from(scrubbed)
+                crate::scrub::update_scrubbed_headers_with_encoding(
+                    &mut resp_headers,
+                    out_bytes.len(),
+                    st.inline_scrubbed,
+                    out_enc,
+                );
+                Bytes::from(out_bytes)
             }
+            // Nothing modified or decode error: preserve original compressed upstream bytes & headers intact!
             _ => raw_bytes,
         };
 

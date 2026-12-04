@@ -71,6 +71,7 @@
 
   const fetchedSheetCache = new Map();
   const pendingSheetFetches = new Set();
+  const sheetChunkCache = new WeakMap();
   const inlineIdMap = new WeakMap();
   const inlineRawMap = new WeakMap();
   let inlineCounter = 0;
@@ -590,11 +591,16 @@
     const targets = document.body.querySelectorAll(
       'p, li, td, th, dt, dd, h1, h2, h3, h4, h5, h6, a, button, [role="button"], label, small, strong, em, blockquote, code, pre, input, select, textarea, span, div, .badge, .pill, .tag, .alert, .banner'
     );
-    const limit = Math.min(targets.length, 600);
+    const limit = Math.min(targets.length, 250);
+    const tStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const rescueColorBuckets = new Map();
     const rescueRules = [];
 
     for (let i = 0; i < limit; i++) {
+      if ((i & 15) === 15) {
+        const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStart;
+        if (elapsed > 14) break;
+      }
       const el = targets[i];
       if (!el || el.closest('[data-edgier-no-dark]')) continue;
       if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vp-controls, .vjs-control-bar, .plyr__controls, mux-player, media-controller, .wistia_chrome, .video-player, [role="progressbar"]')) continue;
@@ -736,12 +742,30 @@
         }
 
         if (rules) {
-          collectRulesFromList(rules, chunks);
+          const cached = sheetChunkCache.get(sheet);
+          if (cached && cached.len === rules.length) {
+            if (cached.css) chunks.push(cached.css);
+          } else {
+            const localChunks = [];
+            collectRulesFromList(rules, localChunks);
+            const joined = localChunks.join('\n');
+            sheetChunkCache.set(sheet, { len: rules.length, css: joined });
+            if (joined) chunks.push(joined);
+          }
         } else if (sheet.href) {
           const cachedSheet = fetchedSheetCache.get(sheet.href);
           if (cachedSheet) {
             try {
-              collectRulesFromList(cachedSheet.cssRules, chunks);
+              const cached = sheetChunkCache.get(cachedSheet);
+              if (cached && cached.len === cachedSheet.cssRules.length) {
+                if (cached.css) chunks.push(cached.css);
+              } else {
+                const localChunks = [];
+                collectRulesFromList(cachedSheet.cssRules, localChunks);
+                const joined = localChunks.join('\n');
+                sheetChunkCache.set(cachedSheet, { len: cachedSheet.cssRules.length, css: joined });
+                if (joined) chunks.push(joined);
+              }
             } catch {
               // Ignore malformed parsed stylesheet
             }
@@ -908,6 +932,8 @@
     return false;
   }
 
+  let lastSheetCount = 0;
+
   function applyModeFromStorage(data, sessData) {
     lastLocalData = data || {};
     lastSessionData = sessData || {};
@@ -928,7 +954,20 @@
       ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
     }
     startObserver();
-    rebuildDynamicDarkCss();
+    if (document.readyState === 'loading' && document.styleSheets.length === 0) {
+      return;
+    }
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        if (!isExcluded) {
+          lastSheetCount = document.styleSheets.length;
+          rebuildDynamicDarkCss(false);
+        }
+      });
+    } else {
+      lastSheetCount = document.styleSheets.length;
+      rebuildDynamicDarkCss(false);
+    }
   }
 
   function readAndApplyStorage() {
@@ -1019,11 +1058,26 @@
 
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', () => {
-        if (!isExcluded) rebuildDynamicDarkCss();
+        if (!isExcluded) {
+          const runDcl = () => {
+            if (!isExcluded) {
+              lastSheetCount = document.styleSheets.length;
+              rebuildDynamicDarkCss(false);
+            }
+          };
+          if (typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(runDcl);
+          } else {
+            runDcl();
+          }
+        }
       }, { once: true });
     }
     window.addEventListener('load', () => {
-      if (!isExcluded) rebuildDynamicDarkCss();
+      if (!isExcluded && (document.styleSheets.length !== lastSheetCount || !document.getElementById(DYNAMIC_STYLE_ID))) {
+        lastSheetCount = document.styleSheets.length;
+        scheduleRebuild();
+      }
     }, { once: true });
   }
 
