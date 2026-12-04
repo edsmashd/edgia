@@ -459,17 +459,20 @@ $extDir = Join-Path $repoRoot 'extension'
 $extFound = Test-Path -LiteralPath $extDir
 $darkExtDir = Join-Path $repoRoot 'extension-dark-toggle'
 $darkExtFound = Test-Path -LiteralPath $darkExtDir
+$pinExtDir = Join-Path $repoRoot 'extension-pin-tab'
+$pinExtFound = Test-Path -LiteralPath $pinExtDir
 $closeExtDir = Join-Path $repoRoot 'extension-close-tab'
 $closeExtFound = Test-Path -LiteralPath $closeExtDir
 $extDirs = @($extDir)
 if ($darkExtFound) { $extDirs += $darkExtDir }
+if ($pinExtFound) { $extDirs += $pinExtDir }
 if ($closeExtFound) { $extDirs += $closeExtDir }
 $fathomExtDir = Resolve-FathomExtensionDir -DataDir $dataDir -SkipStage:$DryRun
 if ($fathomExtDir) { $extDirs += $fathomExtDir }
 $loadExtValue = $extDirs -join ','
 
 $pinnedExtensionIds = @()
-foreach ($idRelPath in @('shared\extension-identity.json', 'shared\dark-toggle-identity.json', 'shared\close-tab-identity.json')) {
+foreach ($idRelPath in @('shared\extension-identity.json', 'shared\dark-toggle-identity.json', 'shared\pin-tab-identity.json', 'shared\close-tab-identity.json')) {
     $idFullPath = Join-Path $repoRoot $idRelPath
     if (Test-Path -LiteralPath $idFullPath) {
         try {

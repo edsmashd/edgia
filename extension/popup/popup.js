@@ -981,8 +981,8 @@ async function refreshAccountIsolation() {
   setSwitch(toggle, windowIsolatePromptEnabled);
   if (sub) {
     sub.textContent = windowIsolatePromptEnabled
-      ? 'Prompt to separate account on new window'
-      : 'Keep sign-ins automatically on torn-out tabs';
+      ? 'Keep other windows signed in when signing out'
+      : 'Sign out applies across all windows in this profile';
   }
   if (badge) {
     badge.textContent = res.currentAccount?.label

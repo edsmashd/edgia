@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Edgia Pin Tab",
+  "version": "0.1.0",
+  "description": "1-click toolbar Pin / Unpin Tab button right next to Close Tab.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3UH6eNn8vIEH02WblwlYKzriVgw2/UeiLfJmkNTrWQ9oEe1Lquz3ztcYlMNhhPbOjPF9CNevq28L7Lg4/aUa7bpQkbOvuXATJRxy6ixZqqqGZJTPg/XiUgzv2AzLdSLBFzrSHMSNomI85JFLXDOSglm98sCW826FkjUF4rmR2SY3NvH5q1dJ3c88RKUKOThfjpvVEboj+JLHHYC4X+wncV/YHCkMd6Kyti5lnZk7K7uzixiIpQHwqqHelGXYcDtQcPryJjD1FkIvHogRKaUp6rxbiHTaYz4aGfarLEl6dzwt/zxpvJq2lXB3vGCYHdqKRKs/y4eSyxG96n+rlVtmXQIDAQAB",
+  "incognito": "spanning",
+  "icons": {
+    "16": "icons/pin16.png",
+    "48": "icons/pin48.png"
+  },
+  "action": {
+    "default_title": "Pin tab",
+    "default_icon": {
+      "16": "icons/pin16.png",
+      "48": "icons/pin48.png"
+    }
+  },
+  "permissions": [
+    "tabs"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}
