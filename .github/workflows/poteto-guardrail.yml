@@ -1,0 +1,20 @@
+name: Poteto Guardrail
+
+on:
+  push:
+    branches-ignore:
+      - "archive/**"
+  pull_request:
+
+jobs:
+  poteto-guardrail:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Self-test guardrail
+        run: python .github/scripts/poteto_guardrail.py --self-test
+      - name: Check repository prose & instruction hygiene
+        run: python .github/scripts/poteto_guardrail.py

@@ -126,7 +126,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\launcher\edgier-launch.ps1 -Agen
 
 ## For AI Agents: Download, Build & Connect
 
-Full copy-paste setup, isolation flags, MCP tool schemas, and safety rules live in **[AGENTS.md](AGENTS.md)**.
+Full copy-paste setup, isolation flags, MCP tool schemas, and safety rules live in **[docs/MCP_SETUP.md](docs/MCP_SETUP.md)**.
 
 **Quick MCP client snippet** (read `<TOKEN>` from `%LOCALAPPDATA%\Edgier\auth.token`):
 
