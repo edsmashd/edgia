@@ -32,14 +32,6 @@ www.gstatic.com
 *.webrtc.org
 *.stun.l.google.com
 
-# third-party note-taker (Meet companion + auth/sync)
-example.com
-*.example.com
-example.net
-*.example.net
-example.org
-*.example.org
-
 # WAF / Anti-Bot TLS-Attestation Challenges
 *.awswaf.com
 challenges.cloudflare.com

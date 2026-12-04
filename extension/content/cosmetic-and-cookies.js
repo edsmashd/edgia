@@ -137,7 +137,6 @@
     'teams.microsoft.com',
     'discord.com',
     'slack.com',
-    'example.com',
     'docs.google.com',
     'sheets.google.com',
     'slides.google.com',
