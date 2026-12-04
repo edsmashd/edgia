@@ -9,6 +9,14 @@ import {
   resolveSiteLevel,
   SITE_LEVELS
 } from '../shared/site-profile.js';
+import {
+  DARK_MODE_PREF_KEY,
+  DARK_REMEMBER_PER_SITE_KEY,
+  DARK_SITE_OVERRIDES_KEY,
+  DARK_SESSION_OVERRIDES_KEY,
+  normalizeDarkModePref,
+  resolveEffectiveDarkState
+} from '../shared/dark-mode-prefs.js';
 
 export const DEFAULT_GOOGLE_SERVICES = [
   'mail.google.com',
@@ -1159,12 +1167,13 @@ function scheduleAutoSyncPinnedTabs() {
             if (u.protocol === 'http:' || u.protocol === 'https:') host = u.hostname.toLowerCase();
           } catch {}
           if (!host) return;
-          const cur = await getDarkExcludedHosts();
-          const isLight = !cur.includes(host);
-          const next = isLight ? [...cur, host] : cur.filter((h) => h !== host);
-          await chrome.storage.local.set({ darkExcludedDomains: next, edgier_dark_excluded: next });
-          apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: next } }).catch(() => {});
-          chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_DARK_REAPPLY' }).catch(() => {});
+          const res = await toggleDarkModeForHost(host, true);
+          chrome.runtime.sendMessage('pijldokhmiahkjjkamcikbjacejpeaan', {
+            type: 'EDGIER_SYNC_DARK_ICON',
+            tabId: activeTab.id,
+            host,
+            isLight: Boolean(res.isLight)
+          }).catch(() => {});
           return;
         }
 
@@ -1935,6 +1944,74 @@ function scheduleAutoSyncPinnedTabs() {
     return true;
   });
 
+  async function getEffectiveDarkStateForHost(host, systemPrefersDark = true) {
+    const cleanHost = String(host || '').trim().toLowerCase();
+    const [local, sess] = await Promise.all([
+      chrome.storage.local.get([
+        DARK_MODE_PREF_KEY,
+        DARK_REMEMBER_PER_SITE_KEY,
+        DARK_SITE_OVERRIDES_KEY,
+        'darkExcludedDomains',
+        'edgier_dark_excluded',
+        'edgier_site_profiles'
+      ]),
+      chrome.storage.session?.get([DARK_SESSION_OVERRIDES_KEY]).catch(() => ({})) || Promise.resolve({})
+    ]);
+    const globalMode = normalizeDarkModePref(local[DARK_MODE_PREF_KEY]);
+    const rememberPerSite = local[DARK_REMEMBER_PER_SITE_KEY] !== false;
+    const siteOverrides = local[DARK_SITE_OVERRIDES_KEY] && typeof local[DARK_SITE_OVERRIDES_KEY] === 'object'
+      ? local[DARK_SITE_OVERRIDES_KEY]
+      : {};
+    const sessionOverrides = sess?.[DARK_SESSION_OVERRIDES_KEY] && typeof sess[DARK_SESSION_OVERRIDES_KEY] === 'object'
+      ? sess[DARK_SESSION_OVERRIDES_KEY]
+      : {};
+    const legacyExcluded = Array.isArray(local.darkExcludedDomains)
+      ? local.darkExcludedDomains
+      : (Array.isArray(local.edgier_dark_excluded) ? local.edgier_dark_excluded : []);
+    const siteTier = cleanHost ? resolveSiteLevel(cleanHost, local.edgier_site_profiles || {}) : 'aggressive';
+    const eff = resolveEffectiveDarkState({
+      globalMode,
+      systemPrefersDark,
+      rememberPerSite,
+      siteOverrides,
+      sessionOverrides,
+      legacyExcludedHosts: legacyExcluded,
+      siteProfileTier: siteTier,
+      host: cleanHost
+    });
+    return { eff, rememberPerSite, siteOverrides, sessionOverrides, legacyExcluded };
+  }
+
+  async function toggleDarkModeForHost(host, systemPrefersDark = true) {
+    const cleanHost = String(host || '').trim().toLowerCase();
+    const state = await getEffectiveDarkStateForHost(cleanHost, systemPrefersDark);
+    const nextIsLight = !state.eff.isLight;
+    const nextChoice = nextIsLight ? 'light' : 'dark';
+    let hosts = state.legacyExcluded;
+
+    if (state.rememberPerSite) {
+      const nextOverrides = { ...state.siteOverrides, [cleanHost]: nextChoice };
+      hosts = nextIsLight
+        ? (hosts.includes(cleanHost) ? hosts : [...hosts, cleanHost])
+        : hosts.filter((h) => h !== cleanHost);
+      await chrome.storage.local.set({
+        [DARK_SITE_OVERRIDES_KEY]: nextOverrides,
+        darkExcludedDomains: hosts,
+        edgier_dark_excluded: hosts
+      });
+      if (chrome.storage.session && state.sessionOverrides[cleanHost]) {
+        const nextSess = { ...state.sessionOverrides };
+        delete nextSess[cleanHost];
+        await chrome.storage.session.set({ [DARK_SESSION_OVERRIDES_KEY]: nextSess }).catch(() => {});
+      }
+      apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: hosts } }).catch(() => {});
+    } else if (chrome.storage.session) {
+      const nextSess = { ...state.sessionOverrides, [cleanHost]: nextChoice };
+      await chrome.storage.session.set({ [DARK_SESSION_OVERRIDES_KEY]: nextSess }).catch(() => {});
+    }
+    return { ok: true, isLight: nextIsLight, hosts };
+  }
+
   if (chrome.runtime?.onMessageExternal) {
     chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
       (async () => {
@@ -1944,7 +2021,13 @@ function scheduleAutoSyncPinnedTabs() {
         }
         if (msg.type === 'EDGIER_DARK_GET_HOSTS') {
           const hosts = await getDarkExcludedHosts();
-          sendResponse({ ok: true, hosts });
+          const host = String(msg.host || '').trim().toLowerCase();
+          if (host) {
+            const st = await getEffectiveDarkStateForHost(host, msg.systemPrefersDark !== false);
+            sendResponse({ ok: true, hosts, isLight: st.eff.isLight });
+          } else {
+            sendResponse({ ok: true, hosts });
+          }
           return;
         }
         if (msg.type === 'EDGIER_DARK_TOGGLE_HOST') {
@@ -1953,12 +2036,8 @@ function scheduleAutoSyncPinnedTabs() {
             sendResponse({ ok: false, error: 'Missing host' });
             return;
           }
-          const cur = await getDarkExcludedHosts();
-          const isLight = !cur.includes(host);
-          const next = isLight ? [...cur, host] : cur.filter((h) => h !== host);
-          await chrome.storage.local.set({ darkExcludedDomains: next, edgier_dark_excluded: next });
-          apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: next } }).catch(() => {});
-          sendResponse({ ok: true, isLight, hosts: next });
+          const res = await toggleDarkModeForHost(host, msg.systemPrefersDark !== false);
+          sendResponse(res);
           return;
         }
         if (msg.type === 'EDGIER_CONFIRM_CLOSE_PINNED_TAB') {

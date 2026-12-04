@@ -4,6 +4,14 @@ import {
   resolveSiteLevel,
   SITE_LEVEL_META
 } from '../shared/site-profile.js';
+import {
+  DARK_MODE_PREF_KEY,
+  DARK_REMEMBER_PER_SITE_KEY,
+  DARK_SITE_OVERRIDES_KEY,
+  DARK_SESSION_OVERRIDES_KEY,
+  normalizeDarkModePref,
+  resolveEffectiveDarkState
+} from '../shared/dark-mode-prefs.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -255,26 +263,94 @@ async function refreshGoogleSummary() {
   $('google-email').textContent = cfg.defaultEmail || 'Not set';
 }
 
+let currentDarkModePref = 'dark';
+let currentRememberPerSite = true;
+
+async function syncHeaderDarkIcon(host, isLight) {
+  if (!host || !activeTab?.id) return;
+  chrome.runtime.sendMessage('pijldokhmiahkjjkamcikbjacejpeaan', {
+    type: 'EDGIER_SYNC_DARK_ICON',
+    tabId: activeTab.id,
+    host,
+    isLight
+  }).catch(() => {});
+}
+
 async function refreshDarkToggle() {
   const host = getHostname(activeTab?.url);
-  const sw = $('dark-toggle');
-  const sub = $('dark-toggle-sub');
-  if (!host) {
-    sw.disabled = true;
-    setSwitch(sw, true);
-    if (sub) sub.textContent = 'Unavailable on internal browser pages';
-    return;
+  const [local, sess] = await Promise.all([
+    chrome.storage.local.get([
+      DARK_MODE_PREF_KEY,
+      DARK_REMEMBER_PER_SITE_KEY,
+      DARK_SITE_OVERRIDES_KEY,
+      'darkExcludedDomains',
+      'edgier_dark_excluded',
+      'edgier_site_profiles'
+    ]),
+    chrome.storage.session?.get([DARK_SESSION_OVERRIDES_KEY]).catch(() => ({})) || Promise.resolve({})
+  ]);
+
+  currentDarkModePref = normalizeDarkModePref(local[DARK_MODE_PREF_KEY]);
+  currentRememberPerSite = local[DARK_REMEMBER_PER_SITE_KEY] !== false;
+  const systemPrefersDark = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)').matches
+    : true;
+  const siteOverrides = local[DARK_SITE_OVERRIDES_KEY] && typeof local[DARK_SITE_OVERRIDES_KEY] === 'object'
+    ? local[DARK_SITE_OVERRIDES_KEY]
+    : {};
+  const sessionOverrides = sess?.[DARK_SESSION_OVERRIDES_KEY] && typeof sess[DARK_SESSION_OVERRIDES_KEY] === 'object'
+    ? sess[DARK_SESSION_OVERRIDES_KEY]
+    : {};
+  const legacyExcluded = Array.isArray(local.darkExcludedDomains)
+    ? local.darkExcludedDomains
+    : (Array.isArray(local.edgier_dark_excluded) ? local.edgier_dark_excluded : []);
+  const siteTier = host ? resolveSiteLevel(host, local.edgier_site_profiles || {}) : 'aggressive';
+
+  const eff = resolveEffectiveDarkState({
+    globalMode: currentDarkModePref,
+    systemPrefersDark,
+    rememberPerSite: currentRememberPerSite,
+    siteOverrides,
+    sessionOverrides,
+    legacyExcludedHosts: legacyExcluded,
+    siteProfileTier: siteTier,
+    host
+  });
+
+  for (const btn of document.querySelectorAll('#dark-mode-segment .seg-btn')) {
+    btn.classList.toggle('active', btn.dataset.darkMode === currentDarkModePref);
   }
-  sw.disabled = false;
-  const local = await chrome.storage.local.get(['darkExcludedDomains', 'edgier_dark_excluded']);
-  const list = local.darkExcludedDomains || local.edgier_dark_excluded || [];
-  const excluded = Array.isArray(list) && list.includes(host);
-  setSwitch(sw, !excluded);
-  if (sub) {
-    sub.textContent = excluded
-      ? `Light mode override active on ${host}`
-      : `Dark mode active on ${host}`;
+  setSwitch($('dark-remember-toggle'), currentRememberPerSite);
+  const remSub = $('dark-remember-sub');
+  if (remSub) {
+    remSub.textContent = currentRememberPerSite
+      ? 'Keep light/dark choice for each site'
+      : 'Header toggle applies to this session only';
   }
+
+  const pill = $('dark-site-pill');
+  const resetBtn = $('dark-reset-site-btn');
+  if (pill) {
+    if (!host) {
+      pill.textContent = currentDarkModePref === 'system'
+        ? `System · ${systemPrefersDark ? 'Dark' : 'Light'}`
+        : (currentDarkModePref === 'light' ? 'Light' : 'Dark');
+    } else if (eff.source === 'native-profile') {
+      pill.textContent = 'Native (Light)';
+    } else if (eff.source === 'site-override') {
+      pill.textContent = eff.isLight ? 'Light (saved)' : 'Dark (saved)';
+    } else if (eff.source === 'session-override') {
+      pill.textContent = eff.isLight ? 'Light (this tab)' : 'Dark (this tab)';
+    } else if (currentDarkModePref === 'system') {
+      pill.textContent = `System · ${eff.active ? 'Dark' : 'Light'}`;
+    } else {
+      pill.textContent = eff.active ? 'Dark' : 'Light';
+    }
+  }
+  if (resetBtn) {
+    resetBtn.classList.toggle('hidden', !host || !eff.hasSiteOverride);
+  }
+  await syncHeaderDarkIcon(host, eff.isLight);
 }
 
 async function refreshPrivateState() {
@@ -409,24 +485,50 @@ $('zap-btn').addEventListener('click', async () => {
   }
 });
 
-$('dark-toggle').addEventListener('click', async () => {
+for (const segBtn of document.querySelectorAll('#dark-mode-segment .seg-btn')) {
+  segBtn.addEventListener('click', async () => {
+    const nextMode = normalizeDarkModePref(segBtn.dataset.darkMode);
+    currentDarkModePref = nextMode;
+    await chrome.storage.local.set({ [DARK_MODE_PREF_KEY]: nextMode });
+    await refreshDarkToggle();
+    setMessage(`Dark mode set to ${nextMode === 'system' ? 'System' : (nextMode === 'light' ? 'Light' : 'Dark')}.`);
+  });
+}
+
+$('dark-remember-toggle')?.addEventListener('click', async () => {
+  const next = !currentRememberPerSite;
+  currentRememberPerSite = next;
+  await chrome.storage.local.set({ [DARK_REMEMBER_PER_SITE_KEY]: next });
+  await refreshDarkToggle();
+  setMessage(next ? 'Remembering per-site light/dark choices.' : 'Per-site dark overrides paused (session-only).');
+});
+
+$('dark-reset-site-btn')?.addEventListener('click', async () => {
   const host = getHostname(activeTab?.url);
   if (!host) return;
-  const local = await chrome.storage.local.get(['darkExcludedDomains', 'edgier_dark_excluded']);
-  const cur = Array.isArray(local.darkExcludedDomains)
+  const [local, sess] = await Promise.all([
+    chrome.storage.local.get([DARK_SITE_OVERRIDES_KEY, 'darkExcludedDomains', 'edgier_dark_excluded']),
+    chrome.storage.session?.get([DARK_SESSION_OVERRIDES_KEY]).catch(() => ({})) || Promise.resolve({})
+  ]);
+  const overrides = { ...(local[DARK_SITE_OVERRIDES_KEY] || {}) };
+  delete overrides[host];
+  const curExcl = Array.isArray(local.darkExcludedDomains)
     ? local.darkExcludedDomains
     : (Array.isArray(local.edgier_dark_excluded) ? local.edgier_dark_excluded : []);
-  const isLight = !cur.includes(host);
-  const next = isLight ? [...cur, host] : cur.filter((d) => d !== host);
-  await chrome.storage.local.set({ darkExcludedDomains: next, edgier_dark_excluded: next });
-  await apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: next } });
-  chrome.runtime.sendMessage('pijldokhmiahkjjkamcikbjacejpeaan', {
-    type: 'EDGIER_SYNC_DARK_ICON',
-    tabId: activeTab?.id,
-    host,
-    isLight
-  }).catch(() => {});
+  const nextExcl = curExcl.filter((d) => d !== host);
+  await chrome.storage.local.set({
+    [DARK_SITE_OVERRIDES_KEY]: overrides,
+    darkExcludedDomains: nextExcl,
+    edgier_dark_excluded: nextExcl
+  });
+  if (chrome.storage.session && sess?.[DARK_SESSION_OVERRIDES_KEY]) {
+    const nextSess = { ...sess[DARK_SESSION_OVERRIDES_KEY] };
+    delete nextSess[host];
+    await chrome.storage.session.set({ [DARK_SESSION_OVERRIDES_KEY]: nextSess }).catch(() => {});
+  }
+  apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: nextExcl } }).catch(() => {});
   await refreshDarkToggle();
+  setMessage(`Reset ${host} to global dark mode setting.`);
 });
 
 $('mark-private').addEventListener('click', async () => {

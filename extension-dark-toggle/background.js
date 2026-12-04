@@ -14,20 +14,29 @@ function hostFromUrl(urlStr) {
   }
 }
 
-async function queryCompanionHosts() {
+async function queryCompanionHostState(host) {
   try {
     const resp = await chrome.runtime.sendMessage(COMPANION_ID, {
-      type: 'EDGIER_DARK_GET_HOSTS'
+      type: 'EDGIER_DARK_GET_HOSTS',
+      host: host || ''
     });
-    if (resp?.ok && Array.isArray(resp.hosts)) {
-      await chrome.storage.local.set({ lightModeHosts: resp.hosts });
-      return resp.hosts;
+    if (resp?.ok) {
+      if (Array.isArray(resp.hosts)) {
+        await chrome.storage.local.set({ lightModeHosts: resp.hosts });
+      }
+      if (typeof resp.isLight === 'boolean') {
+        return resp.isLight;
+      }
+      if (Array.isArray(resp.hosts)) {
+        return Boolean(host && resp.hosts.includes(host));
+      }
     }
   } catch {
     // Companion waking up or unavailable; fall back to local cache
   }
   const res = await chrome.storage.local.get(['lightModeHosts']);
-  return Array.isArray(res.lightModeHosts) ? res.lightModeHosts : [];
+  const list = Array.isArray(res.lightModeHosts) ? res.lightModeHosts : [];
+  return Boolean(host && list.includes(host));
 }
 
 async function toggleCompanionHost(host) {
@@ -100,8 +109,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     await syncIcon(tabId, false, '');
     return;
   }
-  const list = await queryCompanionHosts();
-  const isLight = list.includes(host);
+  const isLight = await queryCompanionHostState(host);
   await applyTabColorScheme(tabId, isLight);
   await syncIcon(tabId, isLight, host);
 });
@@ -110,8 +118,8 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   try {
     const tab = await chrome.tabs.get(tabId);
     const host = hostFromUrl(tab?.url);
-    const list = await queryCompanionHosts();
-    await syncIcon(tabId, Boolean(host && list.includes(host)), host);
+    const isLight = host ? await queryCompanionHostState(host) : false;
+    await syncIcon(tabId, isLight, host);
   } catch {
     // Ignore
   }

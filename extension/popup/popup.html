@@ -79,6 +79,30 @@
       </div>
     </section>
 
+    <section class="group" id="dark-mode-group">
+      <div class="group-hdr row-between">
+        <span>Dark Mode</span>
+        <div class="site-tuning-actions">
+          <span id="dark-site-pill" class="sub-tag">Dark</span>
+          <button id="dark-reset-site-btn" class="btn-xs hidden" type="button" title="Reset this site to default">Reset</button>
+        </div>
+      </div>
+      <div class="site-tuning-body">
+        <div id="dark-mode-segment" class="segmented full-width" role="group" aria-label="Global dark mode">
+          <button type="button" class="seg-btn active" data-dark-mode="dark">Dark</button>
+          <button type="button" class="seg-btn" data-dark-mode="system">System</button>
+          <button type="button" class="seg-btn" data-dark-mode="light">Light</button>
+        </div>
+        <div class="setting-row" style="padding: 8px 0 2px; border-top: none;">
+          <div class="setting-copy">
+            <span class="setting-name">Remember per-site settings</span>
+            <span id="dark-remember-sub" class="setting-sub">Keep light/dark choice for each site</span>
+          </div>
+          <button id="dark-remember-toggle" class="switch on" role="switch" aria-checked="true" aria-label="Remember per-site dark mode settings"></button>
+        </div>
+      </div>
+    </section>
+
     <section class="group">
       <div class="setting-row">
         <div class="setting-copy">
@@ -107,13 +131,6 @@
           <span id="meet-qos-sub" class="setting-sub">Auto-boost active Meet calls</span>
         </div>
         <button id="meet-qos-btn" class="switch" role="switch" aria-checked="false" aria-label="Toggle Google Meet Priority"></button>
-      </div>
-      <div class="setting-row">
-        <div class="setting-copy">
-          <span class="setting-name">Site Dark Mode</span>
-          <span id="dark-toggle-sub" class="setting-sub">Global dark active</span>
-        </div>
-        <button id="dark-toggle" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Site Dark Mode"></button>
       </div>
       <div class="setting-row">
         <div class="setting-copy">
