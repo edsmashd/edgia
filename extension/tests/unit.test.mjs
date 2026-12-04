@@ -1394,7 +1394,7 @@ test('Pale Pastel Gradients: darken cleanly for dark text while preserving vivid
 
 import { isStartupExtensionOnboardingTab } from '../background/service-worker.js';
 
-test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs during boot window only', () => {
+test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs during boot window only', async () => {
   assert.equal(
     isStartupExtensionOnboardingTab({
       url: 'https://example.com/thank-you?source=extension',
