@@ -42,6 +42,7 @@ pub struct AppState {
     pub overrides: RwLock<Arc<BlocklistOverrides>>,
     pub counters: StatsCounters,
     pub recent_events: Mutex<VecDeque<StatsEvent>>,
+    pub last_stats_notify_ms: AtomicU64,
     pub stats_tx: broadcast::Sender<StatsPayload>,
     pub tls_ca: Arc<TlsCa>,
     pub filter: RwLock<Arc<PureFilterEngine>>,
@@ -94,6 +95,7 @@ impl AppState {
             overrides: RwLock::new(Arc::new(overrides)),
             counters: StatsCounters::default(),
             recent_events: Mutex::new(VecDeque::with_capacity(25)),
+            last_stats_notify_ms: AtomicU64::new(0),
             stats_tx,
             tls_ca,
             filter: RwLock::new(filter),
@@ -167,13 +169,31 @@ impl AppState {
             guard.push_front(ev);
         }
         if self.stats_tx.receiver_count() > 0 {
-            let _ = self.stats_tx.send(self.stats_snapshot());
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            let prev = self.last_stats_notify_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= 250
+                && self
+                    .last_stats_notify_ms
+                    .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let _ = self.stats_tx.send(self.stats_snapshot());
+            }
         }
     }
 
     pub fn notify_stats(&self) {
         if self.stats_tx.receiver_count() > 0 {
-            let _ = self.stats_tx.send(self.stats_snapshot());
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            let prev = self.last_stats_notify_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= 250
+                && self
+                    .last_stats_notify_ms
+                    .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let _ = self.stats_tx.send(self.stats_snapshot());
+            }
         }
     }
 

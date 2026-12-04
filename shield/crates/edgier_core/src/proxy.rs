@@ -468,7 +468,7 @@ async fn handle_outer_request(
 
 fn is_clean_static_cdn_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    matches!(
+    if matches!(
         h.as_str(),
         "cdn.mos.cms.futurecdn.net"
             | "static.independent.co.uk"
@@ -480,10 +480,54 @@ fn is_clean_static_cdn_host(host: &str) -> bool {
             | "yt3.ggpht.com"
             | "pbs.twimg.com"
             | "abs.twimg.com"
+            | "video.twimg.com"
             | "avatars.githubusercontent.com"
             | "media.licdn.com"
             | "static.licdn.com"
-    )
+            | "assets.skool.com"
+            | "assets2.skool.com"
+    ) {
+        return true;
+    }
+    // Clean video / media / workspace asset CDN suffixes (still checked against blocklist before bypass).
+    // Direct TCP tunnel avoids double-TLS overhead and preserves native HTTP/2 range-seek behavior
+    // on Google Drive video, YouTube, Loom, Vimeo, Mux, Wistia, X, and Skool embeds.
+    const CLEAN_MEDIA_SUFFIXES: &[&str] = &[
+        ".googleusercontent.com",
+        ".c.drive.google.com",
+        ".googlevideo.com",
+        ".ytimg.com",
+        ".ggpht.com",
+        ".vimeocdn.com",
+        ".mux.com",
+        ".wistia.com",
+        ".wistia.net",
+        ".b-cdn.net",
+        ".fbcdn.net",
+        ".cdninstagram.com",
+    ];
+    CLEAN_MEDIA_SUFFIXES.iter().any(|suf| h.ends_with(suf))
+}
+
+fn is_authenticated_or_signed_media(url: &str, ctx: &RequestContextHeaders) -> bool {
+    if ctx.cookie.is_some() || ctx.authorization.is_some() {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    for needle in [
+        "signature=",
+        "x-amz-signature=",
+        "policy=",
+        "expire=",
+        "expires=",
+        "token=",
+        "authuser=",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Response<ProxyBody> {
@@ -1321,7 +1365,7 @@ async fn handle_http_exchange(
                     state
                         .media_accel
                         .note_active_chunk(&full_url, start / PREFETCH_CHUNK_SIZE);
-                    if !meet_qos {
+                    if !meet_qos && !is_authenticated_or_signed_media(&full_url, &ctx_headers) {
                         spawn_range_prefetch(
                             Arc::clone(&state.media_accel),
                             full_url.clone(),
