@@ -910,7 +910,9 @@ async function fetchIsolatedAccountsContext() {
   };
 }
 
-const STARTUP_ONBOARDING_WINDOW_MS = 18000;
+const STARTUP_ONBOARDING_WINDOW_MS = 20000;
+const serviceWorkerBootAt = Date.now();
+let lastBrowserStartupAt = serviceWorkerBootAt;
 const STARTUP_ONBOARDING_PATH_RE = /(?:^|\/)(?:thank[-_]?you|thanks|welcome|installed|post[-_]?install|extension[-_]?installed|onboarding|getting[-_]?started|first[-_]?run|whats[-_]?new)(?:\.html?)?(?:[/?#]|$)/i;
 const STARTUP_ONBOARDING_QUERY_RE = /[?&](?:utm_source=extension|source=extension|installed=(?:1|true)|from=extension|extension_install=)/i;
 
@@ -953,11 +955,12 @@ async function closeStartupOnboardingTabSafely(tabId, windowId) {
   } catch {}
 }
 
-async function sweepStartupOnboardingTabs() {
-  if (!chrome?.tabs?.query) return;
+export async function sweepStartupOnboardingTabs() {
+  if (!chrome?.tabs?.query) return 0;
   const ownId = chrome.runtime?.id || '';
   const elapsed = Date.now() - lastBrowserStartupAt;
-  if (elapsed > STARTUP_ONBOARDING_WINDOW_MS) return;
+  if (elapsed > STARTUP_ONBOARDING_WINDOW_MS) return 0;
+  let closed = 0;
   try {
     const tabs = await chrome.tabs.query({});
     for (const tab of tabs) {
@@ -971,9 +974,11 @@ async function sweepStartupOnboardingTabs() {
         ownExtensionId: ownId
       })) {
         await closeStartupOnboardingTabSafely(tab.id, tab.windowId);
+        closed++;
       }
     }
   } catch {}
+  return closed;
 }
 
 function registerServiceWorkerListeners() {
@@ -990,6 +995,10 @@ function registerServiceWorkerListeners() {
   });
 
   chrome.runtime.onStartup.addListener(async () => {
+    lastBrowserStartupAt = Date.now();
+    sweepStartupOnboardingTabs();
+    setTimeout(() => sweepStartupOnboardingTabs(), 1500);
+    setTimeout(() => sweepStartupOnboardingTabs(), 4000);
     await loadRuntimeCaches();
     await bootstrapFromNativeHost();
     await refreshActionBadge();
@@ -1059,9 +1068,6 @@ function scheduleAutoSyncPinnedTabs() {
     }
   }, 800);
 }
-
-const serviceWorkerBootAt = Date.now();
-let lastBrowserStartupAt = serviceWorkerBootAt;
 
   if (chrome.tabs?.onCreated) {
     chrome.tabs.onCreated.addListener(async (tab) => {
@@ -1166,7 +1172,8 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
   }
   syncProfileWindowCount();
   sweepStartupOnboardingTabs();
-  setTimeout(() => sweepStartupOnboardingTabs(), 1800);
+  setTimeout(() => sweepStartupOnboardingTabs(), 1500);
+  setTimeout(() => sweepStartupOnboardingTabs(), 4000);
 
   if (chrome.windows?.onCreated) {
     chrome.windows.onCreated.addListener((win) => {
@@ -1181,14 +1188,16 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
       }
       syncProfileWindowCount();
   sweepStartupOnboardingTabs();
-  setTimeout(() => sweepStartupOnboardingTabs(), 1800);
+  setTimeout(() => sweepStartupOnboardingTabs(), 1500);
+  setTimeout(() => sweepStartupOnboardingTabs(), 4000);
     });
   }
   if (chrome.windows?.onRemoved) {
     chrome.windows.onRemoved.addListener(() => {
       syncProfileWindowCount();
   sweepStartupOnboardingTabs();
-  setTimeout(() => sweepStartupOnboardingTabs(), 1800);
+  setTimeout(() => sweepStartupOnboardingTabs(), 1500);
+  setTimeout(() => sweepStartupOnboardingTabs(), 4000);
     });
   }
   if (chrome.webNavigation?.onCreatedNavigationTarget) {
