@@ -1226,7 +1226,11 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
         }
 
         if (command === 'start-zap-picker') {
-          chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_START_ZAP' }).catch(() => {});
+          const delivered = await chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_START_ZAP' }).then(() => true).catch(() => false);
+          if (!delivered && chrome.scripting?.executeScript) {
+            await chrome.scripting.executeScript({ target: { tabId: activeTab.id }, files: ['content/zap-picker.js'] }).catch(() => {});
+            await chrome.tabs.sendMessage(activeTab.id, { type: 'EDGIER_START_ZAP' }).catch(() => {});
+          }
         }
       } catch {
         // Ignore command errors on privileged tabs
