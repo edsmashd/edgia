@@ -1292,12 +1292,22 @@ test('Logout-Triggered Window Isolation: detects sign-out controls accurately wi
 import { resolveEffectiveDarkState } from '../shared/dark-mode-prefs.js';
 
 test('Dark Mode Prefs: resolves Dark/System/Light and per-site memory toggle cleanly', () => {
-  // Default (omitted globalMode) follows System settings
-  assert.equal(resolveEffectiveDarkState({ systemPrefersDark: true, host: 'example.com' }).globalMode, 'system');
-  assert.equal(resolveEffectiveDarkState({ systemPrefersDark: true, host: 'example.com' }).active, true);
-  assert.equal(resolveEffectiveDarkState({ systemPrefersDark: false, host: 'example.com' }).active, false);
+  // Default (omitted globalMode) is Dark
+  assert.equal(resolveEffectiveDarkState({ host: 'example.com' }).globalMode, 'dark');
+  assert.equal(resolveEffectiveDarkState({ host: 'example.com' }).active, true);
   // Explicit global dark
   assert.equal(resolveEffectiveDarkState({ globalMode: 'dark', host: 'example.com' }).active, true);
+  // System mode allows per-site Day/Night toggle to override OS Light or Dark
+  assert.equal(
+    resolveEffectiveDarkState({
+      globalMode: 'system',
+      systemPrefersDark: false,
+      rememberPerSite: true,
+      siteOverrides: { 'example.com': 'dark' },
+      host: 'example.com'
+    }).active,
+    true
+  );
   // Global light
   assert.equal(resolveEffectiveDarkState({ globalMode: 'light', host: 'example.com' }).active, false);
   // Global system follows OS
@@ -1367,18 +1377,4 @@ test('Pale Pastel Gradients: darken cleanly for dark text while preserving vivid
   // If a bright gradient somehow remains, estimateGradientEffectiveBg detects its high luminance
   const brightEst = darkColorEngine.estimateGradientEffectiveBg(palePastel);
   assert.ok(brightEst && darkColorEngine.relativeLuminance(brightEst.r, brightEst.g, brightEst.b) > 0.7);
-});
-
-import { computePinToggleState } from '../../extension-pin-tab/background.js';
-
-test('Pin Tab Toolbar: switches cleanly between Pin and Unpin states', () => {
-  const unpinned = computePinToggleState({ id: 1, pinned: false });
-  assert.equal(unpinned.nextPinned, true);
-  assert.equal(unpinned.icon[16], 'icons/pin16.png');
-  assert.match(unpinned.title, /Pin tab/i);
-
-  const pinned = computePinToggleState({ id: 1, pinned: true });
-  assert.equal(pinned.nextPinned, false);
-  assert.equal(pinned.icon[16], 'icons/unpin16.png');
-  assert.match(pinned.title, /Unpin tab/i);
 });

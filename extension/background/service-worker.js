@@ -898,14 +898,14 @@ async function detectIsolatedProfileOnInstall() {
 
 async function fetchIsolatedAccountsContext() {
   const [local, apiRes] = await Promise.all([
-    chrome.storage.local.get(['edgier_isolated_account', 'edgier_window_isolate_prompt']),
+    chrome.storage.local.get(['edgier_isolated_account', 'edgier_isolate_on_logout']),
     apiFetch('/v1/accounts', { timeoutMs: 2000 }).catch(() => ({ ok: false }))
   ]);
   const accounts = apiRes.ok && Array.isArray(apiRes.data?.accounts) ? apiRes.data.accounts : [];
   return {
     accounts,
     currentAccount: local?.edgier_isolated_account || null,
-    promptEnabled: local?.edgier_window_isolate_prompt !== false,
+    promptEnabled: local?.edgier_isolate_on_logout !== false,
     shieldOnline: Boolean(apiRes.ok)
   };
 }
@@ -1944,13 +1944,14 @@ function scheduleAutoSyncPinnedTabs() {
     return true;
   });
 
-  async function getEffectiveDarkStateForHost(host, systemPrefersDark = true) {
+  async function getEffectiveDarkStateForHost(host, explicitSystemDark = null) {
     const cleanHost = String(host || '').trim().toLowerCase();
     const [local, sess] = await Promise.all([
       chrome.storage.local.get([
         DARK_MODE_PREF_KEY,
         DARK_REMEMBER_PER_SITE_KEY,
         DARK_SITE_OVERRIDES_KEY,
+        'edgier_system_prefers_dark',
         'darkExcludedDomains',
         'edgier_dark_excluded',
         'edgier_site_profiles'
@@ -1959,6 +1960,9 @@ function scheduleAutoSyncPinnedTabs() {
     ]);
     const globalMode = normalizeDarkModePref(local[DARK_MODE_PREF_KEY]);
     const rememberPerSite = local[DARK_REMEMBER_PER_SITE_KEY] !== false;
+    const systemPrefersDark = typeof explicitSystemDark === 'boolean'
+      ? explicitSystemDark
+      : (typeof local.edgier_system_prefers_dark === 'boolean' ? local.edgier_system_prefers_dark : true);
     const siteOverrides = local[DARK_SITE_OVERRIDES_KEY] && typeof local[DARK_SITE_OVERRIDES_KEY] === 'object'
       ? local[DARK_SITE_OVERRIDES_KEY]
       : {};
@@ -1982,9 +1986,9 @@ function scheduleAutoSyncPinnedTabs() {
     return { eff, rememberPerSite, siteOverrides, sessionOverrides, legacyExcluded };
   }
 
-  async function toggleDarkModeForHost(host, systemPrefersDark = true) {
+  async function toggleDarkModeForHost(host, explicitSystemDark = null, tabId = null) {
     const cleanHost = String(host || '').trim().toLowerCase();
-    const state = await getEffectiveDarkStateForHost(cleanHost, systemPrefersDark);
+    const state = await getEffectiveDarkStateForHost(cleanHost, explicitSystemDark);
     const nextIsLight = !state.eff.isLight;
     const nextChoice = nextIsLight ? 'light' : 'dark';
     let hosts = state.legacyExcluded;
@@ -2009,6 +2013,9 @@ function scheduleAutoSyncPinnedTabs() {
       const nextSess = { ...state.sessionOverrides, [cleanHost]: nextChoice };
       await chrome.storage.session.set({ [DARK_SESSION_OVERRIDES_KEY]: nextSess }).catch(() => {});
     }
+    if (typeof tabId === 'number') {
+      chrome.tabs.sendMessage(tabId, { type: 'EDGIER_DARK_REAPPLY' }).catch(() => {});
+    }
     return { ok: true, isLight: nextIsLight, hosts };
   }
 
@@ -2023,7 +2030,8 @@ function scheduleAutoSyncPinnedTabs() {
           const hosts = await getDarkExcludedHosts();
           const host = String(msg.host || '').trim().toLowerCase();
           if (host) {
-            const st = await getEffectiveDarkStateForHost(host, msg.systemPrefersDark !== false);
+            const explicitSys = typeof msg.systemPrefersDark === 'boolean' ? msg.systemPrefersDark : null;
+            const st = await getEffectiveDarkStateForHost(host, explicitSys);
             sendResponse({ ok: true, hosts, isLight: st.eff.isLight });
           } else {
             sendResponse({ ok: true, hosts });
@@ -2036,7 +2044,9 @@ function scheduleAutoSyncPinnedTabs() {
             sendResponse({ ok: false, error: 'Missing host' });
             return;
           }
-          const res = await toggleDarkModeForHost(host, msg.systemPrefersDark !== false);
+          const explicitSys = typeof msg.systemPrefersDark === 'boolean' ? msg.systemPrefersDark : null;
+          const tabId = typeof msg.tabId === 'number' ? msg.tabId : null;
+          const res = await toggleDarkModeForHost(host, explicitSys, tabId);
           sendResponse(res);
           return;
         }

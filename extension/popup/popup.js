@@ -263,7 +263,7 @@ async function refreshGoogleSummary() {
   $('google-email').textContent = cfg.defaultEmail || 'Not set';
 }
 
-let currentDarkModePref = 'system';
+let currentDarkModePref = 'dark';
 let currentRememberPerSite = true;
 
 async function syncHeaderDarkIcon(host, isLight) {
@@ -1049,7 +1049,7 @@ $('account-new-form')?.addEventListener('submit', async (e) => {
 async function init() {
   activeTab = await getActiveTab();
   renderPageSecurity();
-  await Promise.all([
+  await Promise.allSettled([
     refreshIncognitoBanner(),
     refreshShieldAndStats(),
     refreshSiteTuning(),

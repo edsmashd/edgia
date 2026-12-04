@@ -32,7 +32,6 @@ $copyDirs = @(
     'debloat',
     'extension',
     'extension-dark-toggle',
-    'extension-pin-tab',
     'extension-close-tab',
     'launcher',
     'shared'

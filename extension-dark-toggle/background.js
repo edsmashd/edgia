@@ -39,11 +39,12 @@ async function queryCompanionHostState(host) {
   return Boolean(host && list.includes(host));
 }
 
-async function toggleCompanionHost(host) {
+async function toggleCompanionHost(host, tabId = null) {
   try {
     const resp = await chrome.runtime.sendMessage(COMPANION_ID, {
       type: 'EDGIER_DARK_TOGGLE_HOST',
-      host
+      host,
+      tabId
     });
     if (resp?.ok && Array.isArray(resp.hosts)) {
       await chrome.storage.local.set({ lightModeHosts: resp.hosts });
@@ -97,7 +98,7 @@ async function syncIcon(tabId, isLight, host) {
 chrome.action.onClicked.addListener(async (tab) => {
   const host = hostFromUrl(tab?.url);
   if (!host || !tab?.id) return;
-  const { isLight } = await toggleCompanionHost(host);
+  const { isLight } = await toggleCompanionHost(host, tab.id);
   await applyTabColorScheme(tab.id, isLight);
   await syncIcon(tab.id, isLight, host);
 });

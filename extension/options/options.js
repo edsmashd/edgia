@@ -705,8 +705,8 @@ async function loadShieldConfigAndHealth() {
   $('pin-idle').value = Math.max(15, Number(pinCfg.idleSeconds) || 120);
   $('pin-minimize').checked = pinCfg.lockOnMinimize !== false;
   if ($('cfg-dark-mode-pref')) {
-    const rawPref = String(local.edgier_dark_mode_pref || 'system').toLowerCase();
-    $('cfg-dark-mode-pref').value = ['system', 'dark', 'light'].includes(rawPref) ? rawPref : 'system';
+    const rawPref = String(local.edgier_dark_mode_pref || 'dark').toLowerCase();
+    $('cfg-dark-mode-pref').value = ['system', 'dark', 'light'].includes(rawPref) ? rawPref : 'dark';
   }
   if ($('cfg-dark-remember-per-site')) {
     $('cfg-dark-remember-per-site').checked = local.edgier_dark_remember_per_site !== false;
