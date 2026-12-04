@@ -911,28 +911,69 @@ async function fetchIsolatedAccountsContext() {
 }
 
 const STARTUP_ONBOARDING_WINDOW_MS = 18000;
-const STARTUP_ONBOARDING_PATH_RE = /(?:^|\/)(?:thank[-_]?you|thanks|welcome|installed|post[-_]?install|extension[-_]?installed|onboarding|getting[-_]?started|first[-_]?run|whats[-_]?new)(?:[/?#]|$)/i;
+const STARTUP_ONBOARDING_PATH_RE = /(?:^|\/)(?:thank[-_]?you|thanks|welcome|installed|post[-_]?install|extension[-_]?installed|onboarding|getting[-_]?started|first[-_]?run|whats[-_]?new)(?:\.html?)?(?:[/?#]|$)/i;
 const STARTUP_ONBOARDING_QUERY_RE = /[?&](?:utm_source=extension|source=extension|installed=(?:1|true)|from=extension|extension_install=)/i;
 
 export function isStartupExtensionOnboardingTab({
   url = '',
   openerTabId = null,
   pinned = false,
-  msSinceStartup = 0
+  msSinceStartup = 0,
+  ownExtensionId = ''
 } = {}) {
   if (pinned) return false;
   if (typeof openerTabId === 'number' && openerTabId >= 0) return false;
   if (Number(msSinceStartup) > STARTUP_ONBOARDING_WINDOW_MS || Number(msSinceStartup) < 0) return false;
   const raw = String(url || '').trim();
-  if (!/^https?:\/\//i.test(raw)) return false;
+  const isExtScheme = /^(?:chrome-extension|extension):\/\//i.test(raw);
+  if (!isExtScheme && !/^https?:\/\//i.test(raw)) return false;
   try {
     const u = new URL(raw);
     const host = u.hostname.toLowerCase();
+    if (isExtScheme) {
+      if (ownExtensionId && host === String(ownExtensionId).toLowerCase()) return false;
+      return STARTUP_ONBOARDING_PATH_RE.test(u.pathname || '');
+    }
     if (host === 'localhost' || host === '127.0.0.1') return false;
     return STARTUP_ONBOARDING_PATH_RE.test(u.pathname) || STARTUP_ONBOARDING_QUERY_RE.test(u.search);
   } catch {
     return false;
   }
+}
+
+async function closeStartupOnboardingTabSafely(tabId, windowId) {
+  try {
+    if (typeof windowId === 'number') {
+      const winTabs = await chrome.tabs.query({ windowId }).catch(() => []);
+      if (winTabs.length <= 1) {
+        await chrome.tabs.create({ windowId, active: true }).catch(() => {});
+      }
+    }
+    await chrome.tabs.remove(tabId).catch(() => {});
+  } catch {}
+}
+
+async function sweepStartupOnboardingTabs() {
+  if (!chrome?.tabs?.query) return;
+  const ownId = chrome.runtime?.id || '';
+  const elapsed = Date.now() - lastBrowserStartupAt;
+  if (elapsed > STARTUP_ONBOARDING_WINDOW_MS) return;
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (!tab || tab.id == null) continue;
+      const rawUrl = String(tab.pendingUrl || tab.url || '').trim();
+      if (isStartupExtensionOnboardingTab({
+        url: rawUrl,
+        openerTabId: tab.openerTabId,
+        pinned: Boolean(tab.pinned),
+        msSinceStartup: elapsed,
+        ownExtensionId: ownId
+      })) {
+        await closeStartupOnboardingTabSafely(tab.id, tab.windowId);
+      }
+    }
+  } catch {}
 }
 
 function registerServiceWorkerListeners() {
@@ -1031,9 +1072,10 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
           url: rawTabUrl,
           openerTabId: tab.openerTabId,
           pinned: Boolean(tab.pinned),
-          msSinceStartup: Date.now() - lastBrowserStartupAt
+          msSinceStartup: Date.now() - lastBrowserStartupAt,
+          ownExtensionId: chrome.runtime?.id || ''
         })) {
-          await chrome.tabs.remove(tab.id).catch(() => {});
+          await closeStartupOnboardingTabSafely(tab.id, tab.windowId);
           return;
         }
         if (tab.openerTabId == null || tab.openerTabId < 0) return;
@@ -1068,9 +1110,10 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
         url: info.url,
         openerTabId: tab?.openerTabId,
         pinned: Boolean(tab?.pinned),
-        msSinceStartup: Date.now() - lastBrowserStartupAt
+        msSinceStartup: Date.now() - lastBrowserStartupAt,
+        ownExtensionId: chrome.runtime?.id || ''
       })) {
-        await chrome.tabs.remove(tabId).catch(() => {});
+        await closeStartupOnboardingTabSafely(tabId, tab?.windowId);
         return;
       }
       if (info.url && inPrivateBlankOpenerTabs.has(tabId)) {
@@ -1122,6 +1165,8 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
     }
   }
   syncProfileWindowCount();
+  sweepStartupOnboardingTabs();
+  setTimeout(() => sweepStartupOnboardingTabs(), 1800);
 
   if (chrome.windows?.onCreated) {
     chrome.windows.onCreated.addListener((win) => {
@@ -1135,11 +1180,15 @@ let lastBrowserStartupAt = serviceWorkerBootAt;
         }, 400);
       }
       syncProfileWindowCount();
+  sweepStartupOnboardingTabs();
+  setTimeout(() => sweepStartupOnboardingTabs(), 1800);
     });
   }
   if (chrome.windows?.onRemoved) {
     chrome.windows.onRemoved.addListener(() => {
       syncProfileWindowCount();
+  sweepStartupOnboardingTabs();
+  setTimeout(() => sweepStartupOnboardingTabs(), 1800);
     });
   }
   if (chrome.webNavigation?.onCreatedNavigationTarget) {
