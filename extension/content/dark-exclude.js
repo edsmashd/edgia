@@ -685,7 +685,27 @@
     }
   }
 
-  function rebuildDynamicDarkCss() {
+  let lastRescueAt = 0;
+  let rescueIdleHandle = null;
+
+  function scheduleComputedContrastRescue(force = false) {
+    const now = Date.now();
+    if (!force && now - lastRescueAt < 2500) return;
+    if (rescueIdleHandle !== null) return;
+    const run = () => {
+      rescueIdleHandle = null;
+      if (isExcluded || isNativeDark) return;
+      lastRescueAt = Date.now();
+      runComputedContrastRescue();
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      rescueIdleHandle = window.requestIdleCallback(run, { timeout: 500 });
+    } else {
+      rescueIdleHandle = setTimeout(run, 60);
+    }
+  }
+
+  function rebuildDynamicDarkCss(forceRescue = false) {
     if (isApplying || isExcluded) return;
     isApplying = true;
     try {
@@ -738,7 +758,7 @@
       }
 
       rebuildInlineStyles();
-      runComputedContrastRescue();
+      scheduleComputedContrastRescue(forceRescue);
       if (document.documentElement) {
         document.documentElement.dataset.edgierDarkState = 'oklch-dark';
       }
@@ -783,9 +803,12 @@
     if (rebuildTimer) clearTimeout(rebuildTimer);
     rebuildTimer = setTimeout(() => {
       rebuildTimer = null;
-      if (!isExcluded) rebuildDynamicDarkCss();
-    }, 120);
+      if (!isExcluded) rebuildDynamicDarkCss(false);
+    }, 450);
   }
+
+  const COLOR_STYLE_PROP_RE = /(?:color|background|border|outline|shadow|fill|stroke)/i;
+  const IGNORED_MUTATION_ANCESTOR_SEL = 'video, audio, .html5-video-player, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls, [role="progressbar"], [role="slider"]';
 
   function startObserver() {
     if (observer || !document.documentElement) return;
@@ -797,11 +820,17 @@
           if (m.attributeName === INLINE_ID_ATTR || m.attributeName === FG_RESCUE_ATTR || m.attributeName === RESCUE_COLOR_ATTR || m.attributeName === 'data-edgier-dark-state') continue;
           if (m.target && m.target.hasAttribute && m.target.hasAttribute(META_ATTR)) continue;
           if (isNativeDark && m.target !== document.documentElement && m.target !== document.body) continue;
+          if (m.target && m.target.closest && m.target.closest(IGNORED_MUTATION_ANCESTOR_SEL)) continue;
+          if (m.attributeName === 'style') {
+            const rawStyle = m.target?.getAttribute?.('style') || '';
+            if (!COLOR_STYLE_PROP_RE.test(rawStyle)) continue;
+          }
           shouldRebuild = true;
           break;
         }
         if (m.type === 'childList') {
           if (isNativeDark) continue;
+          if (m.target && m.target.closest && m.target.closest(IGNORED_MUTATION_ANCESTOR_SEL)) continue;
           const allOurs = (nodes) => Array.from(nodes || []).every(
             (n) => (n.id && OUR_STYLE_IDS.has(n.id)) || (n.getAttribute && n.getAttribute(META_ATTR) === '1')
           );
