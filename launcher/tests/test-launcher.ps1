@@ -103,6 +103,7 @@ Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--load-extensio
 Assert-True ($defaultJson.edge_args -contains '--enable-gpu-rasterization') 'missing --enable-gpu-rasterization'
 Assert-True (-not ($defaultJson.edge_args -contains '--enable-zero-copy')) 'must omit --enable-zero-copy on Windows'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--load-extension=*extension-dark-toggle*' }).Count -eq 1) 'missing extension-dark-toggle in --load-extension'
+Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--load-extension=*extension-pin-tab*' }).Count -eq 1) 'missing extension-pin-tab in --load-extension'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--load-extension=*extension-close-tab*' }).Count -eq 1) 'missing extension-close-tab in --load-extension'
 Assert-True (-not ($defaultJson.edge_args -contains '--remote-debugging-port=9222')) 'default must not include CDP port'
 Assert-True ($defaultJson.default_vertical_tabs.opened -eq $true) 'default_vertical_tabs.opened must be true'

@@ -1368,3 +1368,17 @@ test('Pale Pastel Gradients: darken cleanly for dark text while preserving vivid
   const brightEst = darkColorEngine.estimateGradientEffectiveBg(palePastel);
   assert.ok(brightEst && darkColorEngine.relativeLuminance(brightEst.r, brightEst.g, brightEst.b) > 0.7);
 });
+
+import { computePinToggleState } from '../../extension-pin-tab/background.js';
+
+test('Pin Tab Toolbar: switches cleanly between Pin and Unpin states', () => {
+  const unpinned = computePinToggleState({ id: 1, pinned: false });
+  assert.equal(unpinned.nextPinned, true);
+  assert.equal(unpinned.icon[16], 'icons/pin16.png');
+  assert.match(unpinned.title, /Pin tab/i);
+
+  const pinned = computePinToggleState({ id: 1, pinned: true });
+  assert.equal(pinned.nextPinned, false);
+  assert.equal(pinned.icon[16], 'icons/unpin16.png');
+  assert.match(pinned.title, /Unpin tab/i);
+});

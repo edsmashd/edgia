@@ -155,6 +155,7 @@ pub fn seed_isolated_profile_preferences(
             "pinned_extensions": [
                 ext_id,
                 "pijldokhmiahkjjkamcikbjacejpeaan",
+                "pnoibfblbpemcfapbjmagopdcnbmlmka",
                 "hiifmojjgnjlohnojnlmjpecnejhdkgp"
             ]
         }
