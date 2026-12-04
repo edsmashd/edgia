@@ -23,7 +23,7 @@ export const SITE_LEVEL_META = Object.freeze({
   }
 });
 
-/** Normalizes a host into a site-profile key (`www.skool.com` -> `skool.com`). */
+/** Normalizes a host into a site-profile key (`www.example.com` -> `example.com`). */
 export function normalizeSiteKey(raw) {
   let s = String(raw || '')
     .trim()

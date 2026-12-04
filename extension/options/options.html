@@ -40,7 +40,7 @@
       </label>
       <label class="field">
         <span>Default Startup Pinned Apps (one URL per line, locked in memory)</span>
-        <textarea id="sys-startup-urls" rows="5" placeholder="https://mail.google.com/mail/u/0/#inbox"></textarea>
+        <textarea id="sys-startup-urls" rows="5" placeholder="https://example.com/"></textarea>
       </label>
       <div class="actions">
         <button id="save-startup-system" class="btn primary">Save &amp; Apply</button>
@@ -158,9 +158,9 @@
         <strong>Normal</strong> (ad blocking only), or <strong>Native</strong> (zero restrictions, direct native Edge behavior).
       </p>
       <div class="field">
-        <span>Tune Site (hostname, e.g. <code>skool.com</code>)</span>
+        <span>Tune Site (hostname, e.g. <code>example.com</code>)</span>
         <div class="inline">
-          <input id="site-tune-host" type="text" placeholder="skool.com">
+          <input id="site-tune-host" type="text" placeholder="example.com">
           <select id="site-tune-level">
             <option value="lighter">Lighter</option>
             <option value="normal">Normal (Ads Only)</option>
@@ -179,7 +179,7 @@
       <h2>Popup &amp; New-Tab Permissions</h2>
       <label class="check">
         <input id="nav-enabled" type="checkbox" checked>
-        <span><strong>Enable Popup &amp; Redirect Guard</strong> &mdash; prompt before untrusted popups/redirects; built-in trusted apps (Google Calendar/Meet/Gmail/YouTube, X, Skool, ChatGPT, Zoom, Notion, Calendly) are allowed automatically unless denied below</span>
+        <span><strong>Enable Popup &amp; Redirect Guard</strong> &mdash; prompt before untrusted popups/redirects; built-in trusted apps (Google Calendar/Meet/Gmail/YouTube, X, ChatGPT, Zoom, Notion, Calendly) are allowed automatically unless denied below</span>
       </label>
       <div class="field">
         <span>Add Site Rule (hostname, e.g. <code>example.com</code>)</span>

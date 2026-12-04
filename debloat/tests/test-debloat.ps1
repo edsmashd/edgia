@@ -114,7 +114,7 @@ $expectedPolicies = [ordered]@{
     EdgeAssetDeliveryServiceEnabled             = @{ type = 'DWord'; value = 0 }
     ExperimentationAndConfigurationServiceControl = @{ type = 'DWord'; value = 0 }
     ExtensionDeveloperModeSettings              = @{ type = 'DWord'; value = 0 }
-    ExtensionInstallAllowlist                   = @{ type = 'StringList'; value = @('ednpmdiblmigkopkilpfnmmokcdpeiin', 'pijldokhmiahkjjkamcikbjacejpeaan', 'hiifmojjgnjlohnojnlmjpecnejhdkgp', 'nhocmlminaplaendbabmoemehbpgdemn') }
+    ExtensionInstallAllowlist                   = @{ type = 'StringList'; value = @('ednpmdiblmigkopkilpfnmmokcdpeiin', 'pijldokhmiahkjjkamcikbjacejpeaan', 'hiifmojjgnjlohnojnlmjpecnejhdkgp') }
     NewTabPageQuickLinksEnabled                 = @{ type = 'DWord'; value = 0 }
     NewTabPageAppLauncherEnabled                = @{ type = 'DWord'; value = 0 }
     NewTabPageBingChatEnabled                   = @{ type = 'DWord'; value = 0 }

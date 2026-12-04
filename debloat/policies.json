@@ -324,11 +324,10 @@
       "value": [
         "ednpmdiblmigkopkilpfnmmokcdpeiin",
         "pijldokhmiahkjjkamcikbjacejpeaan",
-        "hiifmojjgnjlohnojnlmjpecnejhdkgp",
-        "nhocmlminaplaendbabmoemehbpgdemn"
+        "hiifmojjgnjlohnojnlmjpecnejhdkgp"
       ],
       "category": "extensions",
-      "description": "Explicitly allowlist the three unpacked Edgia extension IDs plus Fathom AI Note Taker."
+      "description": "Allowlist the three unpacked Edgia extension IDs (Companion, dark toggle, and close-tab)."
     },
     {
       "name": "NewTabPageQuickLinksEnabled",

@@ -723,9 +723,9 @@ test('Dark Override: emits native color-scheme only light without CSS invert or 
   assert.equal(isProtectedControlSelector('media-time-range'), true);
   assert.equal(isProtectedControlSelector('.video-player .buffer-bar'), true);
 
-  assert.equal(hostMatchesPattern('www.skool.com', 'www.skool.com'), true);
-  assert.equal(hostMatchesPattern('sub.skool.com', 'skool.com'), true);
-  assert.equal(hostMatchesPattern('skool.com', 'www.skool.com'), false);
+  assert.equal(hostMatchesPattern('www.example.net', 'www.example.net'), true);
+  assert.equal(hostMatchesPattern('sub.example.net', 'example.net'), true);
+  assert.equal(hostMatchesPattern('example.net', 'www.example.net'), false);
   assert.equal(hostMatchesPattern('sub.example.com', '*.example.com'), true);
 });
 
@@ -839,18 +839,18 @@ test('YouTube Adblock: prunes player ad payloads and ad panels while keeping vid
 });
 
 test('Site Profiles: normalizes keys, resolves parent subdomains, and maps 4-tier capabilities', () => {
-  assert.equal(normalizeSiteKey('www.Skool.com.'), 'skool.com');
+  assert.equal(normalizeSiteKey('www.Example.net.'), 'example.net');
   assert.equal(normalizeSiteKey('*.meet.google.com'), 'meet.google.com');
   assert.equal(normalizeSiteKey('www.com'), 'www.com');
 
   const profiles = {
-    'skool.com': 'lighter',
+    'example.net': 'lighter',
     'google.com': 'normal',
     'meet.google.com': 'native',
     'legacy.example.org': 'native'
   };
-  assert.equal(resolveSiteLevel('www.skool.com', profiles), 'lighter');
-  assert.equal(resolveSiteLevel('api2.skool.com', profiles), 'lighter');
+  assert.equal(resolveSiteLevel('www.example.net', profiles), 'lighter');
+  assert.equal(resolveSiteLevel('api2.example.net', profiles), 'lighter');
   assert.equal(resolveSiteLevel('meet.google.com', profiles), 'native');
   assert.equal(resolveSiteLevel('docs.google.com', profiles), 'normal');
   assert.equal(resolveSiteLevel('app.legacy.example.org', profiles), 'native');
@@ -1017,7 +1017,7 @@ test('NewTab Settings: search engine resolution, placeholders, custom URLs, and 
   );
 
   // Direct URLs bypass search engines
-  assert.equal(resolveSearchTarget('https://skool.com/feed', { searchEngine: 'google' }), 'https://skool.com/feed');
+  assert.equal(resolveSearchTarget('https://example.net/feed', { searchEngine: 'google' }), 'https://example.net/feed');
   assert.equal(resolveSearchTarget('localhost:3000/test', { searchEngine: 'google' }), 'http://localhost:3000/test');
   assert.equal(resolveSearchTarget('github.com/openai', { searchEngine: 'google' }), 'https://github.com/openai');
   assert.equal(resolveSearchTarget('   ', { searchEngine: 'google' }), null);
@@ -1397,7 +1397,7 @@ import { isStartupExtensionOnboardingTab } from '../background/service-worker.js
 test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs during boot window only', async () => {
   assert.equal(
     isStartupExtensionOnboardingTab({
-      url: 'https://fathom.video/thank-you?source=extension',
+      url: 'https://example.com/thank-you?source=extension',
       openerTabId: null,
       pinned: false,
       msSinceStartup: 2500
@@ -1416,7 +1416,7 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
   // Never closes pinned tabs, user-opened tabs, or tabs opened after the 18s startup window
   assert.equal(
     isStartupExtensionOnboardingTab({
-      url: 'https://fathom.video/thank-you',
+      url: 'https://example.com/thank-you',
       openerTabId: null,
       pinned: true,
       msSinceStartup: 2500
@@ -1425,7 +1425,7 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
   );
   assert.equal(
     isStartupExtensionOnboardingTab({
-      url: 'https://fathom.video/thank-you',
+      url: 'https://example.com/thank-you',
       openerTabId: 42,
       pinned: false,
       msSinceStartup: 2500
@@ -1434,7 +1434,7 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
   );
   assert.equal(
     isStartupExtensionOnboardingTab({
-      url: 'https://fathom.video/thank-you',
+      url: 'https://example.com/thank-you',
       openerTabId: null,
       pinned: false,
       msSinceStartup: 30000
@@ -1443,7 +1443,7 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
   );
   assert.equal(
     isStartupExtensionOnboardingTab({
-      url: 'chrome-extension://nhocmlminaplaendbabmoemehbpgdemn/onboarding.html',
+      url: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/onboarding.html',
       openerTabId: null,
       pinned: false,
       msSinceStartup: 2500,
@@ -1480,7 +1480,7 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
     runtime: { id: 'edgia-own-id' },
     tabs: {
       query: async () => [
-        { id: 101, windowId: 1, url: 'chrome-extension://nhocmlminaplaendbabmoemehbpgdemn/onboarding.html', pinned: false },
+        { id: 101, windowId: 1, url: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/onboarding.html', pinned: false },
         { id: 102, windowId: 1, url: 'https://mail.google.com/mail/u/0/#inbox', pinned: true }
       ],
       create: async (opts) => { created.push(opts); },

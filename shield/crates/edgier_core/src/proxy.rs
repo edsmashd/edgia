@@ -2031,8 +2031,6 @@ fn is_streaming_app_host(host: &str) -> bool {
             | "twitter.com"
             | "chatgpt.com"
             | "claude.ai"
-            | "www.skool.com"
-            | "skool.com"
             | "github.com"
             | "notion.so"
             | "www.notion.so"

@@ -6,7 +6,7 @@ param(
     [switch]$AgentMode,
     [string]$SocksProxy = '',
     [string]$ProfileDir = (Join-Path $env:LOCALAPPDATA 'Edgier\profile'),
-    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;fathom.video;*.fathom.video;fathom.us;*.fathom.us;fathomhq.com;*.fathomhq.com;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
+    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
     [int]$ProxyPort = 18420,
     [int]$ApiPort = 18421,
     [switch]$StartupBoost,
@@ -205,14 +205,8 @@ $defaultTabSearch = [ordered]@{
     recently_closed_expanded = $false
 }
 
-$defaultStartupPinnedUrls = @(
-    'https://calendar.google.com/calendar/u/0/r/week',
-    'https://gemini.google.com/',
-    'https://chatgpt.com/',
-    'https://mail.google.com/mail/u/0/#inbox',
-    'https://x.com/home',
-    'https://github.com/'
-)
+# Empty until the user sets startup pinned URLs in Settings or config.json.
+$defaultStartupPinnedUrls = @()
 
 function Set-ObjPropIfMissing {
     param(
@@ -381,69 +375,6 @@ function Ensure-DefaultVerticalTabs {
     }
 }
 
-function Resolve-FathomExtensionDir {
-    param(
-        [string]$DataDir,
-        [switch]$SkipStage
-    )
-    $fathomId = 'nhocmlminaplaendbabmoemehbpgdemn'
-    $stagedDir = Join-Path (Join-Path $DataDir 'extensions') 'fathom'
-    $stagedManifest = Join-Path $stagedDir 'manifest.json'
-    $sourceRoot = $null
-    if ($env:LOCALAPPDATA) {
-        $edgeExtRoot = Join-Path $env:LOCALAPPDATA "Microsoft\Edge\User Data\Default\Extensions\$fathomId"
-        if (Test-Path -LiteralPath $edgeExtRoot) {
-            $verDir = Get-ChildItem -LiteralPath $edgeExtRoot -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json') } |
-                Select-Object -First 1
-            if ($verDir) {
-                $sourceRoot = $verDir.FullName
-            }
-        }
-    }
-
-    if ($SkipStage) {
-        if ((Test-Path -LiteralPath $stagedManifest) -or $sourceRoot) {
-            return $stagedDir
-        }
-        return $null
-    }
-
-    if ($sourceRoot) {
-        $sourceManifest = Join-Path $sourceRoot 'manifest.json'
-        $needsSync = -not (Test-Path -LiteralPath $stagedManifest)
-        if (-not $needsSync) {
-            try {
-                $srcVer = ((Get-Content -LiteralPath $sourceManifest -Raw) | ConvertFrom-Json).version
-                $dstVer = ((Get-Content -LiteralPath $stagedManifest -Raw) | ConvertFrom-Json).version
-                if ($srcVer -ne $dstVer) {
-                    $needsSync = $true
-                }
-            } catch {
-                $needsSync = $true
-            }
-        }
-        if ($needsSync) {
-            if (Test-Path -LiteralPath $stagedDir) {
-                Remove-Item -LiteralPath $stagedDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            New-Item -ItemType Directory -Path $stagedDir -Force | Out-Null
-            Get-ChildItem -LiteralPath $sourceRoot -Force | Where-Object { $_.Name -ne '_metadata' } | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagedDir $_.Name) -Recurse -Force
-            }
-        }
-        if (Test-Path -LiteralPath $stagedManifest) {
-            return $stagedDir
-        }
-    }
-
-    if (Test-Path -LiteralPath $stagedManifest) {
-        return $stagedDir
-    }
-    return $null
-}
-
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $dataDir = if ($env:EDGIER_DATA_DIR) { $env:EDGIER_DATA_DIR } else { Join-Path $env:LOCALAPPDATA 'Edgier' }
 $authTokenPath = Join-Path $dataDir 'auth.token'
@@ -464,8 +395,6 @@ $closeExtFound = Test-Path -LiteralPath $closeExtDir
 $extDirs = @($extDir)
 if ($darkExtFound) { $extDirs += $darkExtDir }
 if ($closeExtFound) { $extDirs += $closeExtDir }
-$fathomExtDir = Resolve-FathomExtensionDir -DataDir $dataDir -SkipStage:$DryRun
-if ($fathomExtDir) { $extDirs += $fathomExtDir }
 $loadExtValue = $extDirs -join ','
 
 $pinnedExtensionIds = @()
@@ -479,9 +408,6 @@ foreach ($idRelPath in @('shared\extension-identity.json', 'shared\dark-toggle-i
             }
         } catch {}
     }
-}
-if ($fathomExtDir) {
-    $pinnedExtensionIds += 'nhocmlminaplaendbabmoemehbpgdemn'
 }
 
 $healthUrl = "http://127.0.0.1:$ApiPort/health"

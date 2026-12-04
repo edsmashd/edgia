@@ -32,14 +32,6 @@ www.gstatic.com
 *.webrtc.org
 *.stun.l.google.com
 
-# Fathom AI Note Taker (Meet companion + auth/sync)
-fathom.video
-*.fathom.video
-fathom.us
-*.fathom.us
-fathomhq.com
-*.fathomhq.com
-
 # WAF / Anti-Bot TLS-Attestation Challenges
 *.awswaf.com
 challenges.cloudflare.com

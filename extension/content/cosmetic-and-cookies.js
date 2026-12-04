@@ -137,7 +137,6 @@
     'teams.microsoft.com',
     'discord.com',
     'slack.com',
-    'fathom.video',
     'docs.google.com',
     'sheets.google.com',
     'slides.google.com',

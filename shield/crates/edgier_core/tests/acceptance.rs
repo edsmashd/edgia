@@ -1396,7 +1396,7 @@ async fn system_startup_endpoint_reads_and_patches_isolated_config() {
     assert_eq!(initial["registry_backed"], false);
     assert_eq!(initial["startup_boost_enabled"], true);
     assert_eq!(initial["background_mode_enabled"], true);
-    assert_eq!(initial["startup_pinned_urls"].as_array().unwrap().len(), 6);
+    assert_eq!(initial["startup_pinned_urls"].as_array().unwrap().len(), 0);
 
     let patch_body = serde_json::json!({
         "startup_boost_enabled": false,
@@ -2322,11 +2322,11 @@ async fn https_mitm_websocket_upgrade_101_bidirectional_relay() {
 
     let upgraded_ws = hyper::upgrade::on(&mut ws_resp).await.unwrap();
     let mut ws_io = TokioIo::new(upgraded_ws);
-    ws_io.write_all(b"hello-skool").await.unwrap();
+    ws_io.write_all(b"hello-echo").await.unwrap();
     ws_io.flush().await.unwrap();
     let mut echoed = vec![0u8; 16];
     let n = ws_io.read(&mut echoed).await.unwrap();
-    assert_eq!(&echoed[..n], b"echo:hello-skool");
+    assert_eq!(&echoed[..n], b"echo:hello-echo");
 
     std::env::remove_var("EDGIER_TEST_UPSTREAM_CA");
     std::env::remove_var("EDGIER_TEST_HOST_MAP");

@@ -26,14 +26,8 @@ export const DEFAULT_GOOGLE_SERVICES = [
   'www.youtube.com'
 ];
 
-export const DEFAULT_STARTUP_PINNED_URLS = [
-  'https://calendar.google.com/calendar/u/0/r/week',
-  'https://gemini.google.com/',
-  'https://chatgpt.com/',
-  'https://mail.google.com/mail/u/0/#inbox',
-  'https://x.com/home',
-  'https://github.com/'
-];
+/** Empty until the user sets Startup Pinned Apps in Settings. */
+export const DEFAULT_STARTUP_PINNED_URLS = [];
 
 function normStartupHost(urlStr) {
   try {
@@ -219,10 +213,10 @@ export function isGoogleMeetCallUrl(urlStr) {
 
 const NAV_GUARD_TRUSTED_APP_DOMAINS = [
   'google.com', 'youtube.com', 'chatgpt.com', 'openai.com', 'x.com',
-  'twitter.com', 'skool.com', 'github.com', 'microsoft.com',
+  'twitter.com', 'github.com', 'microsoft.com',
   'microsoftonline.com', 'live.com', 'office.com', 'apple.com',
   'icloud.com', 'zoom.us', 'notion.so', 'figma.com', 'slack.com',
-  'discord.com', 'linear.app', 'loom.com', 'fathom.video', 'fathom.us', 'fathomhq.com', 'stripe.com',
+  'discord.com', 'linear.app', 'loom.com', 'stripe.com',
   'calendly.com', 'cal.com', 'claude.ai', 'anthropic.com',
   't.co', 'youtu.be', 'lnkd.in', 'g.co', 'goo.gl', 'aka.ms',
   'redd.it', 'out.reddit.com', 'bit.ly', 'tinyurl.com', 'amzn.to',
@@ -932,7 +926,7 @@ export function isStartupExtensionOnboardingTab({
     const host = u.hostname.toLowerCase();
     if (isExtScheme) {
       if (ownExtensionId && host === String(ownExtensionId).toLowerCase()) return false;
-      // Other extensions' onboarding/welcome pages (e.g. Fathom's onboarding.html) fire on every
+      // Other extensions' onboarding/welcome pages (for example onboarding.html) fire on every
       // --load-extension boot or self-reload, even after session restore — suppress regardless of boot timer.
       return STARTUP_ONBOARDING_PATH_RE.test(u.pathname || '');
     }
