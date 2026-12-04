@@ -924,8 +924,6 @@ export function isStartupExtensionOnboardingTab({
   ownExtensionId = ''
 } = {}) {
   if (pinned) return false;
-  if (typeof openerTabId === 'number' && openerTabId >= 0) return false;
-  if (Number(msSinceStartup) > STARTUP_ONBOARDING_WINDOW_MS || Number(msSinceStartup) < 0) return false;
   const raw = String(url || '').trim();
   const isExtScheme = /^(?:chrome-extension|extension):\/\//i.test(raw);
   if (!isExtScheme && !/^https?:\/\//i.test(raw)) return false;
@@ -934,8 +932,12 @@ export function isStartupExtensionOnboardingTab({
     const host = u.hostname.toLowerCase();
     if (isExtScheme) {
       if (ownExtensionId && host === String(ownExtensionId).toLowerCase()) return false;
+      // Other extensions' onboarding/welcome pages (for example onboarding.html) fire on every
+      // --load-extension boot or self-reload, even after session restore — suppress regardless of boot timer.
       return STARTUP_ONBOARDING_PATH_RE.test(u.pathname || '');
     }
+    if (typeof openerTabId === 'number' && openerTabId >= 0) return false;
+    if (Number(msSinceStartup) > STARTUP_ONBOARDING_WINDOW_MS || Number(msSinceStartup) < 0) return false;
     if (host === 'localhost' || host === '127.0.0.1') return false;
     return STARTUP_ONBOARDING_PATH_RE.test(u.pathname) || STARTUP_ONBOARDING_QUERY_RE.test(u.search);
   } catch {
