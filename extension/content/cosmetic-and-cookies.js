@@ -476,26 +476,41 @@
     }
   }
 
+  const AD_CANDIDATE_QUERY = [
+    '[class*="ad-" i]',
+    '[class*="-ad" i]',
+    '[class*="advert" i]',
+    '[class*="sponsor" i]',
+    '[class*="dfp" i]',
+    '[class*="gpt" i]',
+    '[class*="taboola" i]',
+    '[class*="outbrain" i]',
+    '[id*="ad-" i]',
+    '[id*="advert" i]',
+    '[id*="gpt-ad" i]',
+    '[id*="taboola" i]',
+    '[aria-label*="advert" i]',
+    '[data-testid*="ad-" i]'
+  ].join(', ');
+
   function hasNonAdVisibleContent(ancestor) {
     const media = ancestor.querySelectorAll('img, video, canvas, picture, form, input, button, h1, h2, h3, h4');
     for (const m of media) {
       if (m.closest('[data-edgier-collapsed="1"]') || m.matches(AD_SLOT_QUERY)) continue;
+      if (/^H[1-4]$/.test(m.tagName) || /^(FORM|INPUT|BUTTON)$/.test(m.tagName)) return true;
       const cs = window.getComputedStyle(m);
       if (cs.display === 'none' || cs.visibility === 'hidden') continue;
       const mr = m.getBoundingClientRect();
-      if (mr.width > 4 || mr.height > 4 || /^H[1-4]$/.test(m.tagName) || /^(FORM|INPUT|BUTTON)$/.test(m.tagName)) {
-        return true;
-      }
+      if (mr.width > 4 || mr.height > 4) return true;
     }
     const links = ancestor.querySelectorAll('a[href]');
     for (const a of links) {
       if (a.matches(AD_SLOT_QUERY) || a.closest(AD_SLOT_QUERY)) continue;
-      const cs = window.getComputedStyle(a);
-      if (cs.display !== 'none' && (a.innerText || '').trim().length > 0) return true;
+      if ((a.textContent || '').trim().length > 0) return true;
     }
     const paragraphs = ancestor.querySelectorAll('p');
     for (const p of paragraphs) {
-      if ((p.innerText || '').trim().length > 28) return true;
+      if ((p.textContent || '').trim().length > 28) return true;
     }
     return false;
   }
@@ -522,25 +537,29 @@
         if (['BODY', 'HTML', 'MAIN', 'ARTICLE', 'HEADER', 'NAV', 'FOOTER'].includes(tag)) break;
         if (!['DIV', 'ASIDE', 'SECTION'].includes(tag)) break;
         if (cur.querySelector('main, article, nav, header, footer')) break;
+        if (!isOnlyAdLabelText(cur.textContent || '')) break;
         if (hasNonAdVisibleContent(cur)) break;
-        if (!isOnlyAdLabelText(cur.innerText || '')) break;
         collapseElementBox(cur);
         cur = cur.parentElement;
       }
     }
 
-    // 2. Also collapse standalone ad-token boxes left empty or label-only
-    const nodes = document.querySelectorAll('div, section, aside');
-    for (const el of nodes) {
-      if (el.dataset && el.dataset.edgierCollapsed === '1') continue;
+    // 2. Targeted ad-token wrapper check (never scans all 5,000+ divs on the page)
+    const nodes = document.querySelectorAll(AD_CANDIDATE_QUERY);
+    const limit = Math.min(nodes.length, 80);
+    for (let i = 0; i < limit; i++) {
+      const el = nodes[i];
+      if (!el || el.dataset?.edgierCollapsed === '1') continue;
+      const tag = el.tagName.toUpperCase();
+      if (tag !== 'DIV' && tag !== 'SECTION' && tag !== 'ASIDE') continue;
       const cls = typeof el.className === 'string' ? el.className : '';
       const id = el.id || '';
       const hint = `${id} ${cls} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('data-testid') || ''}`;
       if (!EMPTY_AD_TOKEN_RE.test(hint)) continue;
       if (el.querySelector('main, article, nav, header, footer, h1, h2, p')) continue;
+      if (!isOnlyAdLabelText(el.textContent || '')) continue;
       const r = el.getBoundingClientRect();
       if (r.height < 60 || r.height > 620 || r.width < 120) continue;
-      if (!isOnlyAdLabelText(el.innerText || '')) continue;
       if (hasNonAdVisibleContent(el)) continue;
       collapseElementBox(el);
     }
@@ -549,29 +568,49 @@
   let collapseObsTimer = null;
   let collapseObserver = null;
 
+  function scheduleIdleCollapse() {
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(() => collapseEmptyAdSlots(), { timeout: 500 });
+    } else {
+      setTimeout(collapseEmptyAdSlots, 60);
+    }
+  }
+
   function ensureCollapseObserver() {
     if (collapseObserver || !document.body || isRealtimeAppHost(window.location.hostname)) return;
-    collapseObserver = new MutationObserver(() => {
+    collapseObserver = new MutationObserver((mutations) => {
       if (currentSiteLevel === 'native' || isRealtimeAppHost(window.location.hostname)) return;
+      let addedElem = false;
+      for (let i = 0; i < mutations.length; i++) {
+        if (mutations[i].addedNodes && mutations[i].addedNodes.length > 0) {
+          addedElem = true;
+          break;
+        }
+      }
+      if (!addedElem) return;
       if (collapseObsTimer) clearTimeout(collapseObsTimer);
-      collapseObsTimer = setTimeout(collapseEmptyAdSlots, 300);
+      collapseObsTimer = setTimeout(scheduleIdleCollapse, 800);
     });
     collapseObserver.observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => {
+      if (collapseObserver) {
+        collapseObserver.disconnect();
+        collapseObserver = null;
+      }
+    }, 10000);
   }
 
   function scheduleCookieHybrid() {
     const host = String(window.location.hostname || '').toLowerCase();
     if (!isRealtimeAppHost(host)) {
-      collapseEmptyAdSlots();
+      scheduleIdleCollapse();
       ensureCollapseObserver();
-      setTimeout(collapseEmptyAdSlots, 450);
-      setTimeout(collapseEmptyAdSlots, 1400);
-      window.addEventListener('load', () => collapseEmptyAdSlots(), { once: true });
+      window.addEventListener('load', () => scheduleIdleCollapse(), { once: true });
     }
     if (AUTH_CONSENT_SKIP_HOSTS.has(host)) return;
     runTier1Reject();
-    setTimeout(runTier1Reject, 350);
-    setTimeout(runTier2StubbornFallback, 900);
+    setTimeout(runTier1Reject, 500);
+    setTimeout(runTier2StubbornFallback, 1200);
   }
 
   if (document.readyState === 'loading') {

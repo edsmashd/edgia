@@ -128,11 +128,41 @@ else {
 # Step 6: Register Edgia as a Windows Default Browser Handler
 $defaultBrowserScript = Join-Path $repoRoot 'launcher\register-default-browser.ps1'
 if ($SkipDefaultBrowser) {
-    Write-Host "$prefix [6/6] Default browser handler: skipped (-SkipDefaultBrowser)"
+    Write-Host "$prefix [6/7] Default browser handler: skipped (-SkipDefaultBrowser)"
 }
 else {
-    Write-Host "$prefix [6/6] Default browser handler: running launcher\register-default-browser.ps1"
+    Write-Host "$prefix [6/7] Default browser handler: running launcher\register-default-browser.ps1"
     & $defaultBrowserScript -DryRun:$DryRun
+}
+
+# Step 7: Seed Community Filter Lists (Peter Lowe, HaGeZi Light, AdGuard DNS)
+$listsDir = Join-Path $dataDir 'rules\lists'
+$listSources = @(
+    @{ Name = 'peter-lowe-hosts.txt'; Url = 'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext' },
+    @{ Name = 'hagezi-light.txt';     Url = 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt' },
+    @{ Name = 'adguard-dns.txt';      Url = 'https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt' }
+)
+if ($DryRun) {
+    Write-Host "$prefix [7/7] Community filter lists: would seed 3 lists into '$listsDir'"
+}
+else {
+    Write-Host "$prefix [7/7] Community filter lists: seeding into '$listsDir'"
+    New-Item -ItemType Directory -Path $listsDir -Force | Out-Null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+    foreach ($src in $listSources) {
+        $dst = Join-Path $listsDir $src.Name
+        if (-not (Test-Path -LiteralPath $dst) -or ((Get-Item -LiteralPath $dst).Length -lt 1024)) {
+            try {
+                Invoke-WebRequest -Uri $src.Url -OutFile $dst -UseBasicParsing -TimeoutSec 20
+                Write-Host "  Downloaded $($src.Name)"
+            }
+            catch {
+                Write-Host "  WARN: could not fetch $($src.Name) (offline or blocked; retry in Settings -> Shield Filter Lists)"
+            }
+        }
+    }
 }
 
 Write-Host ""

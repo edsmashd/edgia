@@ -2,11 +2,13 @@ use crate::filter::{host_matches_pattern, BlockKind, FilterEngine, FilterVerdict
 use crate::protocol::{BlocklistOverrides, ZapRule, ZapRuleType};
 use brotli::Decompressor;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http::HeaderMap;
 use lol_html::{element, rewrite_str, text, RewriteStrSettings};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::rc::Rc;
 use url::Url;
 
@@ -254,9 +256,29 @@ pub fn scrub_html(
     (out_bytes, result_stats)
 }
 
+pub fn encode_gzip_fast(data: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(data.len() / 4), Compression::fast());
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
 pub fn update_scrubbed_headers(headers: &mut HeaderMap, new_len: usize, inline_scrubbed: bool) {
+    update_scrubbed_headers_with_encoding(headers, new_len, inline_scrubbed, None);
+}
+
+pub fn update_scrubbed_headers_with_encoding(
+    headers: &mut HeaderMap,
+    new_len: usize,
+    inline_scrubbed: bool,
+    encoding: Option<&str>,
+) {
     headers.remove(http::header::CONTENT_ENCODING);
     headers.remove(http::header::TRANSFER_ENCODING);
+    if let Some(enc) = encoding {
+        if let Ok(hv) = http::HeaderValue::from_str(enc) {
+            headers.insert(http::header::CONTENT_ENCODING, hv);
+        }
+    }
     headers.insert(
         http::header::CONTENT_LENGTH,
         http::HeaderValue::from_str(&new_len.to_string()).unwrap(),
