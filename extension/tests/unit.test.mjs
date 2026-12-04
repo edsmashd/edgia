@@ -927,26 +927,39 @@ test('Perceptual OKLCH Dark Engine: preserves vivid brand accents, elevates surf
     assert.ok(outOklch.C >= 0.08, `${hex} lost saturation -> ${outStr} (C=${outOklch.C.toFixed(3)})`);
   }
 
-  // Surface elevation hierarchy: white canvas < shaded card < panel
-  const baseCanvas = parseCssColor(transformSurfaceColor('#ffffff'));
-  const cardSurface = parseCssColor(transformSurfaceColor('#f1f5f9'));
+  // Industry-standard M3 / Fluent 2 / Apple HIG tonal elevation hierarchy:
+  // Off-white page canvas (#f4f2ee) < Elevated white card (#ffffff) < Search/input container (#edf3f8 / #e2e8f0)
+  const pageCanvas = parseCssColor(transformSurfaceColor('#f4f2ee'));
+  const cardSurface = parseCssColor(transformSurfaceColor('#ffffff'));
+  const searchSurface = parseCssColor(transformSurfaceColor('#edf3f8'));
   const panelSurface = parseCssColor(transformSurfaceColor('#e2e8f0'));
-  const lBase = rgbToOklch(baseCanvas.r, baseCanvas.g, baseCanvas.b).L;
+  const lCanvas = rgbToOklch(pageCanvas.r, pageCanvas.g, pageCanvas.b).L;
   const lCard = rgbToOklch(cardSurface.r, cardSurface.g, cardSurface.b).L;
+  const lSearch = rgbToOklch(searchSurface.r, searchSurface.g, searchSurface.b).L;
   const lPanel = rgbToOklch(panelSurface.r, panelSurface.g, panelSurface.b).L;
-  assert.ok(lBase >= 0.18 && lBase <= 0.23, `Unexpected base L=${lBase}`);
-  assert.ok(lCard > lBase && lPanel > lCard, `Surface elevation failed: ${lBase} -> ${lCard} -> ${lPanel}`);
+  assert.ok(lCanvas >= 0.17 && lCanvas <= 0.21, `Unexpected page canvas L=${lCanvas}`);
+  assert.ok(lCard > lCanvas, `White card (${lCard}) must float ABOVE off-white page canvas (${lCanvas})`);
+  assert.ok(lSearch > lCard && lPanel > lCard, `Inputs/panels (${lSearch}, ${lPanel}) must elevate cleanly above cards (${lCard})`);
+
+  // Translucent dark light-mode state layers & hairlines flip to white-on-dark
+  assert.match(transformSurfaceColor('rgba(0, 0, 0, 0.08)'), /^rgba\(255, 255, 255,/);
+  assert.match(transformBorderColor('rgba(0, 0, 0, 0.12)'), /^rgba\(255, 255, 255,/);
 
   // Readable off-white & muted ink on dark surfaces (>= 4.5:1 WCAG AA)
   const primaryText = parseCssColor(transformForegroundColor('#111827'));
   const mutedText = parseCssColor(transformForegroundColor('#6b7280'));
-  assert.ok(contrastRatio(primaryText, baseCanvas) >= 10, 'Primary text contrast too low');
+  assert.ok(contrastRatio(primaryText, pageCanvas) >= 10, 'Primary text contrast too low');
   assert.ok(contrastRatio(mutedText, cardSurface) >= 4.5, 'Muted text contrast on elevated card below 4.5:1');
 
   // Visible subtle borders (not invisible black or glaring white)
   const hairline = parseCssColor(transformBorderColor('#e5e7eb'));
   const lBorder = rgbToOklch(hairline.r, hairline.g, hairline.b).L;
   assert.ok(lBorder >= 0.34 && lBorder <= 0.48, `Border lightness out of range: ${lBorder}`);
+
+  // Strict custom prop role inference: does not scramble generic brand/palette tokens
+  assert.equal(inferCustomPropRole('--color-brand'), null);
+  assert.equal(inferCustomPropRole('--color-background-container'), 'surface');
+  assert.equal(inferCustomPropRole('--search-global-typeahead-bg'), 'surface');
 });
 
 test('Perceptual OKLCH Dark Engine: gradients, urls, vars, shadows, custom props, and native-dark detection', () => {

@@ -540,6 +540,15 @@
     }
 
     const { L, C, h } = rgbToOklch(parsed.r, parsed.g, parsed.b);
+
+    // 0. Translucent dark state-layer tints in light mode (e.g. rgba(0,0,0,0.06) hovers/wells)
+    // Material 3 / Fluent 2 / Apple HIG standard: flip to subtle white-on-dark state layers.
+    if (C < 0.03 && L < 0.28 && parsed.a > 0.004 && parsed.a <= 0.30) {
+      const out = formatRgba(255, 255, 255, clamp(parsed.a * 1.15, 0.04, 0.26));
+      cacheSet(key, out);
+      return out;
+    }
+
     let outL = L;
     let outC = C;
     let outH = h;
@@ -547,7 +556,7 @@
     // 1. Vivid brand accents, CTAs, saturated badges (C >= 0.075)
     if (C >= 0.075) {
       outH = h;
-      outC = Math.max(C * 0.96, C);
+      outC = Math.max(C * 0.92, 0.082);
       if (L >= 0.80 && C >= 0.13) {
         // Luminous yellow/lime/cyan fills (#facc15, #22d3ee) -> keep bright vibrancy so dark ink hits >= 8:1 contrast
         outL = clamp(L * 0.94, 0.76, 0.84);
@@ -558,40 +567,57 @@
         // Bright emerald/amber CTAs -> slight L restraint so white text remains legible while hue glows
         outL = clamp(0.54 + (L - 0.66) * 0.42, 0.52, 0.62);
       } else if (L >= 0.40) {
-        // Sweet spot (#2563eb, #dc2626, #7c3aed) -> preserve hue, chroma, and presence
+        // Sweet spot (#2563eb, #0a66c2, #dc2626, #7c3aed) -> preserve hue, chroma, and presence
         outL = clamp(L * 0.98, 0.43, 0.63);
       } else {
         // Deep saturated fill -> keep recognizable without turning pitch black
         outL = clamp(Math.max(L, 0.28), 0.26, 0.44);
       }
+    } else if (C >= 0.0075 && C < 0.050 && L >= 0.90) {
+      // 2a. Subtle tinted light controls / search boxes (e.g. LinkedIn #edf3f8, Slack/Google search pills)
+      // Material 3 Surface Container High: visibly distinct above #1b1f24 cards without garish tint.
+      outH = h;
+      outL = clamp(0.276 + (1.0 - L) * 0.22, 0.272, 0.305);
+      outC = clamp(C * 0.45, 0.008, 0.022);
     } else if (C >= 0.025 && L >= 0.62) {
-      // 2. Tinted pastel banners & callout backgrounds (info/error/success/warning)
+      // 2b. Tinted pastel banners & callout backgrounds (info/error/success/warning)
       outH = h;
       outL = clamp(0.24 + (1.0 - L) * 0.20, 0.22, 0.31);
-      outC = clamp(C * 0.78, 0.032, 0.082);
+      outC = clamp(C * 0.72, 0.028, 0.072);
     } else if (C >= 0.025) {
       // Dark/muted chromatic surface
       outH = h;
       outL = clamp(L, 0.20, 0.36);
-      outC = clamp(C * 0.9, 0.024, 0.085);
+      outC = clamp(C * 0.88, 0.022, 0.080);
+    } else if (L >= 0.985) {
+      // 3a. Pure white (#ffffff, #fcfcfc) -> Material 3 / Fluent 2 / Apple HIG Elevated Card Surface (#1b1f24)
+      // Floats cleanly ABOVE the recessed #121417 page canvas!
+      outL = 0.232;
+      outC = SLATE_CHROMA;
+      outH = SLATE_HUE;
+    } else if (L >= 0.945) {
+      // 3b. Off-white page canvas (#f4f2ee LinkedIn, #f3f4f6 Tailwind, #f8f9fa Google, #eaeded Amazon)
+      // Maps to deepest base canvas (#121417..#15181c) so white cards genuinely elevate above it!
+      const t = clamp((L - 0.945) / 0.040, 0, 1);
+      outL = 0.185 + t * 0.018;
+      outC = SLATE_CHROMA;
+      outH = SLATE_HUE;
     } else if (L >= 0.50) {
-      // 3. Light neutral surfaces -> deliberate cool-slate elevation hierarchy:
-      // Pure white (#fff, L~1.0) sits at base canvas #15171b (L=0.203),
-      // while shaded cards/headers (#f8fafc -> #d1d5db) step UP in L (0.215 -> 0.33)
-      // so stacked containers remain visibly layered instead of crushing into black.
-      const t = clamp((1.0 - L) / 0.50, 0, 1);
-      outL = 0.203 + t * 0.132;
-      outC = C >= 0.008 ? clamp(C * 0.85, 0.006, 0.022) : SLATE_CHROMA;
+      // 3c. Secondary grey surfaces / inputs / chips / recessed wells (#e5e7eb, #e2e8f0, #d1d5db)
+      // Maps to Surface Container High/Highest (L = 0.265 -> 0.335) above elevated cards.
+      const t = clamp((0.945 - L) / 0.445, 0, 1);
+      outL = 0.265 + t * 0.070;
+      outC = C >= 0.008 ? clamp(C * 0.70, 0.006, 0.018) : SLATE_CHROMA;
       outH = C >= 0.01 ? h : SLATE_HUE;
     } else if (L <= 0.14) {
-      // Already ultra-dark surface -> lift slightly off pure black onto #15171b floor
-      outL = 0.195;
+      // Already ultra-dark surface -> lift slightly off pure black onto #121417 floor
+      outL = 0.185;
       outC = SLATE_CHROMA;
       outH = SLATE_HUE;
     } else {
       // Already-dark mid/low slate surface -> preserve dark calibration
-      outL = clamp(L, 0.195, 0.36);
-      outC = C >= 0.01 ? clamp(C, 0.006, 0.022) : SLATE_CHROMA;
+      outL = clamp(L, 0.185, 0.36);
+      outC = C >= 0.01 ? clamp(C, 0.006, 0.020) : SLATE_CHROMA;
       outH = C >= 0.01 ? h : SLATE_HUE;
     }
 
@@ -675,6 +701,15 @@
     }
 
     const { L, C, h } = rgbToOklch(parsed.r, parsed.g, parsed.b);
+
+    // Translucent dark hairlines in light mode (e.g. rgba(0,0,0,0.08..0.25) card dividers)
+    // Flip to subtle white-on-dark Fluent/Material hairlines so cards stay crisp without muddy black seams.
+    if (C < 0.03 && L < 0.28 && parsed.a > 0.004 && parsed.a <= 0.35) {
+      const out = formatRgba(255, 255, 255, clamp(parsed.a * 1.25, 0.08, 0.28));
+      cacheSet(key, out);
+      return out;
+    }
+
     let outL = L;
     let outC = C;
     let outH = h;
@@ -685,18 +720,18 @@
       outL = clamp(L < 0.46 ? 0.56 : (L > 0.74 ? 0.66 : L), 0.48, 0.68);
       outC = clamp(C, 0.06, 0.22);
     } else if (L >= 0.55) {
-      // Light dividers (#e5e7eb, #cbd5e1) -> crisp visible slate border (L ~ 0.36-0.46)
+      // Light dividers (#e5e7eb, #cbd5e1) -> crisp visible slate border (L ~ 0.34-0.44)
       const t = clamp((1.0 - L) / 0.45, 0, 1);
-      outL = 0.36 + t * 0.11;
+      outL = 0.34 + t * 0.10;
       outC = BORDER_SLATE_CHROMA;
       outH = SLATE_HUE;
     } else if (L <= 0.24) {
-      // Near-black borders in light mode (#000 / #111) -> lift so visible against #15171b
+      // Near-black borders in light mode (#000 / #111) -> lift so visible against #121417/#1b1f24
       outL = 0.38;
       outC = BORDER_SLATE_CHROMA;
       outH = SLATE_HUE;
     } else {
-      outL = clamp(L, 0.34, 0.50);
+      outL = clamp(L, 0.34, 0.48);
       outC = BORDER_SLATE_CHROMA;
       outH = SLATE_HUE;
     }
@@ -960,17 +995,15 @@
   function inferCustomPropRole(propName) {
     if (typeof propName !== 'string') return null;
     const name = propName.toLowerCase();
+    // Strict semantic token matching (Material 3 / Fluent 2 / ArtDeco / Cloudscape):
+    // Never blindly mutate raw brand/palette/generic --color-* tokens.
     if (/(shadow|drop-shadow)/.test(name)) return 'shadow';
-    if (/(bg|background|surface|canvas|card|panel|popover|modal|drawer|header|nav|sidebar|overlay|badge|pill|chip|fill)/.test(name)) {
+    if (/(bg|background|surface|canvas|container|card|panel|popover|modal|drawer|header|nav|sidebar|typeahead|input)/.test(name)) {
       return 'surface';
     }
     if (/(border|stroke|divider|ring|outline|sep|hairline)/.test(name)) return 'border';
-    if (/(fg|text|ink|font|title|heading|label|muted|caption|placeholder|link|subtitle|copy|subtle|emphasized|disabled|inverted)/.test(name)) {
+    if (/(fg|text|ink|font|title|heading|label|muted|caption|placeholder|link|subtitle|copy|icon)/.test(name)) {
       return 'foreground';
-    }
-    if (/(?:^|[-_])color(?:[-_]|$)/.test(name)) return 'foreground';
-    if (/(accent|primary|secondary|brand|cta|progressive|destructive|success|warning|danger|error)/.test(name)) {
-      return 'surface';
     }
     return null;
   }
