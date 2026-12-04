@@ -510,7 +510,7 @@ fn is_clean_static_cdn_host(host: &str) -> bool {
 }
 
 fn is_authenticated_or_signed_media(url: &str, ctx: &RequestContextHeaders) -> bool {
-    if ctx.cookie.is_some() || ctx.authorization.is_some() {
+    if ctx.cookie.is_some() {
         return true;
     }
     let lower = url.to_ascii_lowercase();
