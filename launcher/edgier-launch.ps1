@@ -588,6 +588,33 @@ if (-not $extFound) {
     throw "Edgier extension directory not found at '$extDir'."
 }
 
+# Invalidate stale Edge Service Worker bytecode cache when Edgia Companion version changes
+# (only when no msedge process is currently holding the profile).
+try {
+    $manifestPath = Join-Path $extDir 'manifest.json'
+    $profileDefaultDir = Join-Path $dataDir 'profile\Default'
+    $swStampPath = Join-Path $profileDefaultDir 'sw-version.stamp'
+    $swCacheDir = Join-Path $profileDefaultDir 'Service Worker'
+    if ((Test-Path -LiteralPath $manifestPath) -and (Test-Path -LiteralPath $profileDefaultDir)) {
+        $extVer = [string]((Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).version)
+        $prevRaw = if (Test-Path -LiteralPath $swStampPath) { Get-Content -LiteralPath $swStampPath -Raw } else { '' }
+        $prevVer = ([string]$prevRaw).Trim()
+        if ($extVer -and ($extVer -ne $prevVer)) {
+            $edgeRunningNow = @(Get-Process -Name 'msedge' -ErrorAction SilentlyContinue).Count -gt 0
+            if (-not $edgeRunningNow) {
+                if (Test-Path -LiteralPath $swCacheDir) {
+                    Remove-Item -LiteralPath $swCacheDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                if (-not (Test-Path -LiteralPath $swCacheDir)) {
+                    Set-Content -LiteralPath $swStampPath -Value $extVer -Encoding ascii -NoNewline
+                }
+            }
+        }
+    }
+} catch {
+    # Non-fatal: continue launching even if stamp check cannot run
+}
+
 if ($shieldRunning -and ($null -ne $shieldHealth)) {
     $desktopProp = $shieldHealth.PSObject.Properties['desktop_name']
     $shieldDesktop = if ($null -ne $desktopProp -and $null -ne $desktopProp.Value) { [string]$desktopProp.Value } else { '' }

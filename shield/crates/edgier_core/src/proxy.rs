@@ -534,7 +534,7 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
         return Response::builder()
             .status(StatusCode::OK)
             .body(empty_body())
-            .unwrap();
+            .unwrap_or_else(|_| fallback_502());
     }
 
     if cfg.proxy_mode == ProxyMode::Passthrough {
@@ -611,7 +611,7 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
         return Response::builder()
             .status(StatusCode::OK)
             .body(empty_body())
-            .unwrap();
+            .unwrap_or_else(|_| fallback_502());
     }
 
     // Scrub mode: MITM TLS with per-host leaf certificate.
@@ -661,7 +661,7 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
     Response::builder()
         .status(StatusCode::OK)
         .body(empty_body())
-        .unwrap()
+        .unwrap_or_else(|_| fallback_502())
 }
 
 async fn tunnel_direct(
@@ -726,7 +726,7 @@ async fn handle_http_exchange(
             .header(http::header::CACHE_CONTROL, "no-store")
             .header("X-Edgier-Ntp", "1")
             .body(full_body(render_edgier_newtab_html()))
-            .unwrap();
+            .unwrap_or_else(|_| fallback_502());
     }
 
     if cfg.proxy_mode == ProxyMode::Scrub && !bypass {
@@ -806,7 +806,7 @@ async fn handle_http_exchange(
                             .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
                             .header(http::header::CACHE_CONTROL, "no-store")
                             .body(full_body(html))
-                            .unwrap();
+                            .unwrap_or_else(|_| fallback_502());
                     }
                     Err(err) => {
                         tracing::error!("failed to issue decision token: {err}");
@@ -878,7 +878,7 @@ async fn handle_http_exchange(
                             .header(http::header::LOCATION, cleaned_url)
                             .header(http::header::CACHE_CONTROL, "no-store")
                             .body(empty_body())
-                            .unwrap();
+                            .unwrap_or_else(|_| fallback_502());
                     } else if let Ok(parsed) = url::Url::parse(&cleaned_url) {
                         let new_pq = match parsed.query() {
                             Some(q) => format!("{}?{q}", parsed.path()),
@@ -929,7 +929,7 @@ async fn handle_http_exchange(
                     .header(http::header::CONTENT_LENGTH, len.to_string())
                     .header("X-Edgier-Cache", "HIT");
                 let builder = apply_cached_cors_headers(builder, &seg.cors);
-                return builder.body(full_body(seg.data)).unwrap();
+                return builder.body(full_body(seg.data)).unwrap_or_else(|_| fallback_502());
             }
         }
         if let Some(ref raw_range) = req_range_hdr {
@@ -961,7 +961,7 @@ async fn handle_http_exchange(
                             .header(http::header::CONTENT_LENGTH, slice.len().to_string())
                             .header("X-Edgier-Cache", "HIT");
                         let builder = apply_cached_cors_headers(builder, &cors);
-                        return builder.body(full_body(slice)).unwrap();
+                        return builder.body(full_body(slice)).unwrap_or_else(|_| fallback_502());
                     }
                 }
             }
@@ -1204,7 +1204,7 @@ async fn handle_http_exchange(
         for (k, v) in resp_headers.iter() {
             builder = builder.header(k, v);
         }
-        return builder.body(full_body(final_bytes)).unwrap();
+        return builder.body(full_body(final_bytes)).unwrap_or_else(|_| fallback_502());
     }
 
     // Small HLS playlist inspection (DRM check + lookahead segment prefetch + Media catalog)
@@ -1272,7 +1272,7 @@ async fn handle_http_exchange(
                     for (k, v) in resp_headers.iter() {
                         builder = builder.header(k, v);
                     }
-                    return builder.body(full_body(out_bytes)).unwrap();
+                    return builder.body(full_body(out_bytes)).unwrap_or_else(|_| fallback_502());
                 }
             }
         }
@@ -1280,7 +1280,7 @@ async fn handle_http_exchange(
         for (k, v) in resp_headers.iter() {
             builder = builder.header(k, v);
         }
-        return builder.body(full_body(raw_bytes)).unwrap();
+        return builder.body(full_body(raw_bytes)).unwrap_or_else(|_| fallback_502());
     }
 
     // Non-HTML streaming response: sniff non-DRM video & trigger 4K Range prefetch if 206
@@ -1345,7 +1345,7 @@ async fn handle_http_exchange(
                         for (k, v) in resp_headers.iter() {
                             builder = builder.header(k, v);
                         }
-                        return builder.body(teed_body).unwrap();
+                        return builder.body(teed_body).unwrap_or_else(|_| fallback_502());
                     }
                 }
             }
@@ -1357,7 +1357,7 @@ async fn handle_http_exchange(
     for (k, v) in resp_headers.iter() {
         builder = builder.header(k, v);
     }
-    builder.body(upstream_resp.into_body().boxed()).unwrap()
+    builder.body(upstream_resp.into_body().boxed()).unwrap_or_else(|_| fallback_502())
 }
 
 async fn send_via_socks_direct(
@@ -1605,7 +1605,7 @@ fn blocked_subresource_or_page(req: &Request<Incoming>, full_url: &str) -> Respo
             .status(StatusCode::NO_CONTENT)
             .header(http::header::CACHE_CONTROL, "no-store")
             .body(empty_body())
-            .unwrap()
+            .unwrap_or_else(|_| fallback_502())
     } else {
         simple_response(
             StatusCode::FORBIDDEN,
@@ -1887,7 +1887,7 @@ async fn handle_websocket_upgrade(
         for (k, v) in resp_headers.iter() {
             builder = builder.header(k, v);
         }
-        return builder.body(empty_body()).unwrap();
+        return builder.body(empty_body()).unwrap_or_else(|_| fallback_502());
     }
 
     strip_hop_by_hop_headers(&mut resp_headers);
@@ -1895,7 +1895,13 @@ async fn handle_websocket_upgrade(
     for (k, v) in resp_headers.iter() {
         builder = builder.header(k, v);
     }
-    builder.body(upstream_resp.into_body().boxed()).unwrap()
+    builder.body(upstream_resp.into_body().boxed()).unwrap_or_else(|_| fallback_502())
+}
+
+fn fallback_502() -> Response<ProxyBody> {
+    let mut fallback = Response::new(full_body(b"Bad Gateway".to_vec()));
+    *fallback.status_mut() = StatusCode::BAD_GATEWAY;
+    fallback
 }
 
 fn simple_response(status: StatusCode, content_type: &str, msg: &str) -> Response<ProxyBody> {
@@ -1903,7 +1909,7 @@ fn simple_response(status: StatusCode, content_type: &str, msg: &str) -> Respons
         .status(status)
         .header(http::header::CONTENT_TYPE, content_type)
         .body(full_body(msg.as_bytes().to_vec()))
-        .unwrap()
+        .unwrap_or_else(|_| fallback_502())
 }
 
 fn extract_host_port(uri: &Uri, headers: &HeaderMap, default_port: u16) -> (String, u16) {

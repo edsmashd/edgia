@@ -1350,19 +1350,21 @@ function scheduleAutoSyncPinnedTabs() {
     }
   });
 
-  chrome.windows.onFocusChanged.addListener(async () => {
-    if (!pinConfigCache.lockOnMinimize) return;
-    try {
-      const windows = await chrome.windows.getAll({ populate: false });
-      for (const win of windows) {
-        if ((win.incognito || markedPrivateWindows.has(win.id)) && win.state === 'minimized') {
-          await lockPrivateWindow(win.id);
+  if (chrome.windows?.onFocusChanged) {
+    chrome.windows.onFocusChanged?.addListener(async () => {
+      if (!pinConfigCache.lockOnMinimize) return;
+      try {
+        const windows = await chrome.windows.getAll({ populate: false });
+        for (const win of windows) {
+          if ((win.incognito || markedPrivateWindows.has(win.id)) && win.state === 'minimized') {
+            await lockPrivateWindow(win.id);
+          }
         }
+      } catch {
+        // Ignore
       }
-    } catch {
-      // Ignore
-    }
-  });
+    });
+  }
 
   if (chrome.windows?.onCreated) {
     chrome.windows.onCreated.addListener(async (win) => {
