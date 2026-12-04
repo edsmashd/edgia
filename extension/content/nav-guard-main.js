@@ -61,6 +61,52 @@
     return hostMatchesList(host, TRUSTED_APP_DOMAINS);
   }
 
+  const POPUP_AUTH_HOSTS = [
+    'accounts.google.com',
+    'login.microsoftonline.com',
+    'login.live.com',
+    'appleid.apple.com',
+    'checkout.stripe.com',
+    'paypal.com',
+    'auth0.com',
+    'okta.com',
+    'clerk.accounts.dev'
+  ];
+
+  function isPopupAuthOrCheckout(urlStr) {
+    try {
+      const u = new URL(String(urlStr || ''), 'http://localhost/');
+      const host = u.hostname.toLowerCase();
+      if (hostMatchesList(host, POPUP_AUTH_HOSTS)) return true;
+      const p = (u.pathname + u.search).toLowerCase();
+      if (/\/(oauth2?|authorize|sso|saml|signin|login\/oauth|checkout)\b/.test(p)) return true;
+    } catch {}
+    return false;
+  }
+
+  function hasModalPopupFeatures(features) {
+    const f = String(features || '');
+    return /\b(width|height|popup)\s*=/i.test(f);
+  }
+
+  function shouldKeepInCurrentTab(opts) {
+    if (!opts?.noAutoNewTabs) return false;
+    if (opts?.userRequestedNewTab) return false;
+    if (opts?.hasDownload) return false;
+    if (hasModalPopupFeatures(opts?.features)) return false;
+    const raw = String(opts?.targetUrl || '').trim();
+    if (!raw) return false;
+    let tgt;
+    try {
+      tgt = new URL(raw, String(opts?.currentUrl || 'http://localhost/'));
+    } catch {
+      return false;
+    }
+    if (tgt.protocol !== 'http:' && tgt.protocol !== 'https:') return false;
+    if (isPopupAuthOrCheckout(tgt.href)) return false;
+    return true;
+  }
+
   function evaluateNavAction(opts) {
     const enabled = opts?.enabled !== false;
     if (!enabled) return 'allow';
@@ -138,7 +184,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { evaluateNavAction };
+    module.exports = { evaluateNavAction, shouldKeepInCurrentTab };
   }
   if (!rootScope || typeof rootScope.document === 'undefined') {
     return;
@@ -194,6 +240,7 @@
   function readBridgeState() {
     const ds = doc.documentElement?.dataset || {};
     const enabled = ds.edgierNavGuard !== '0';
+    const noAutoNewTabs = ds.edgierNoAutoNewTabs !== '0';
     const isPrivate = ds.edgierPrivate === '1';
 
     const allowlist = parseDatasetList(ds.edgierNavAllowlist).filter(
@@ -210,7 +257,7 @@
       if (!denylist.includes(h)) denylist.push(h);
     }
 
-    return { enabled, isPrivate, allowlist, denylist };
+    return { enabled, noAutoNewTabs, isPrivate, allowlist, denylist };
   }
 
   function runWithBypass(fn) {
@@ -652,12 +699,29 @@
   rootScope.open = function edgierGuardedOpen(url, target, features) {
     const resolved = url ? String(url) : '';
     const isPopupTrigger = true;
+    const isTrusted = Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation();
+    const state = readBridgeState();
+    const keepSameTab =
+      isTrusted &&
+      shouldKeepInCurrentTab({
+        noAutoNewTabs: state.noAutoNewTabs,
+        userRequestedNewTab: Boolean(rootScope.event?.ctrlKey || rootScope.event?.metaKey || rootScope.event?.shiftKey),
+        features,
+        targetUrl: resolved,
+        currentUrl: rootScope.location.href,
+      });
     return decideAndHandle({
       targetUrl: resolved,
       isNewTab: isPopupTrigger,
-      isTrusted: Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation(),
+      isTrusted,
       kindLabel: 'Allow new tab?',
-      onAllow: () => origOpen(url, target, features),
+      onAllow: () => {
+        if (keepSameTab) {
+          rootScope.location.assign(new URL(resolved, rootScope.location.href).href);
+          return rootScope;
+        }
+        return origOpen(url, target, features);
+      },
     });
   };
 
@@ -714,12 +778,27 @@
         const state = readBridgeState();
         if (isBlank || state.isPrivate || !this.isConnected) {
           const isNewTab = isBlank || !this.isConnected;
+          const keepSameTab =
+            isBlank &&
+            shouldKeepInCurrentTab({
+              noAutoNewTabs: state.noAutoNewTabs,
+              userRequestedNewTab: Boolean(rootScope.event?.ctrlKey || rootScope.event?.metaKey || rootScope.event?.shiftKey),
+              hasDownload: this.hasAttribute('download'),
+              targetUrl: this.href,
+              currentUrl: rootScope.location.href,
+            });
           return decideAndHandle({
             targetUrl: this.href,
             isNewTab,
             isTrusted: Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation(),
             kindLabel: isNewTab ? 'Allow new tab?' : 'Allow external redirect?',
-            onAllow: () => origAnchorClick.apply(this, args),
+            onAllow: () => {
+              if (keepSameTab) {
+                rootScope.location.assign(this.href);
+                return;
+              }
+              return origAnchorClick.apply(this, args);
+            },
           });
         }
         return origAnchorClick.apply(this, args);
@@ -784,6 +863,21 @@
         denylist: state.denylist,
       });
       if (verdict === 'allow') {
+        if (
+          shouldKeepInCurrentTab({
+            noAutoNewTabs: state.noAutoNewTabs,
+            userRequestedNewTab: Boolean(event.ctrlKey || event.metaKey || event.shiftKey),
+            targetUrl: actionUrl,
+            currentUrl: rootScope.location.href,
+          })
+        ) {
+          if (submitter && typeof submitter.setAttribute === 'function' && submitter.hasAttribute('formtarget')) {
+            submitter.setAttribute('formtarget', '_self');
+          } else {
+            form.setAttribute('target', '_self');
+          }
+          return;
+        }
         emitPermitAsync(actionUrl);
         return;
       }
@@ -822,7 +916,9 @@
       if (!href) return;
 
       const targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
-      const isNewTab = targetAttr === '_blank' || targetAttr === '_new' || Boolean(event.ctrlKey || event.metaKey);
+      const userRequestedNewTab = Boolean(event.ctrlKey || event.metaKey || event.shiftKey);
+      const isForcedNewTab = isNewTabTarget(targetAttr);
+      const isNewTab = isForcedNewTab || userRequestedNewTab;
 
       const state = readBridgeState();
       const verdict = evaluateNavAction({
@@ -836,6 +932,21 @@
         denylist: state.denylist,
       });
       if (verdict === 'allow') {
+        if (
+          isForcedNewTab &&
+          event.button === 0 &&
+          shouldKeepInCurrentTab({
+            noAutoNewTabs: state.noAutoNewTabs,
+            userRequestedNewTab,
+            hasDownload: anchor.hasAttribute('download'),
+            targetUrl: anchor.href,
+            currentUrl: rootScope.location.href,
+          })
+        ) {
+          event.preventDefault();
+          rootScope.location.assign(anchor.href);
+          return;
+        }
         if (isNewTab) {
           emitPermitAsync(anchor.href);
         }

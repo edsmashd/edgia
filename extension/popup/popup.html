@@ -118,6 +118,13 @@
         </div>
         <button id="nav-guard-btn" class="switch on" role="switch" aria-checked="true" aria-label="Toggle Popup Guard"></button>
       </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Keep Links in Current Tab</span>
+          <span id="no-auto-tabs-sub" class="setting-sub">Only open new tabs on Ctrl/middle-click</span>
+        </div>
+        <button id="no-auto-tabs-btn" class="switch on" role="switch" aria-checked="true" aria-label="Keep links in current tab"></button>
+      </div>
       <button id="manage-nav-perms" class="setting-row action-row">
         <div class="setting-copy">
           <span class="setting-name">Popup &amp; New-Tab Permissions</span>
@@ -300,6 +307,24 @@
       <div class="btn-pair">
         <button id="mark-private" class="btn">Mark Window Private</button>
         <button id="lock-private" class="btn">Lock Private Now</button>
+      </div>
+    </section>
+
+    <section class="group hidden" id="inprivate-sessions-group">
+      <div class="group-hdr row-between">
+        <span>Encrypted InPrivate Logins</span>
+        <span id="inprivate-sessions-badge" class="sub-tag">0 saved</span>
+      </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">Keep signed in on this site</span>
+          <span id="inprivate-keep-sub" class="setting-sub">Encrypted separately; InPrivate only</span>
+        </div>
+        <button id="inprivate-keep-toggle" class="switch" role="switch" aria-checked="false" aria-label="Keep signed in for this site in InPrivate"></button>
+      </div>
+      <div class="btn-pair">
+        <button id="inprivate-restore-btn" class="btn">Restore Saved</button>
+        <button id="inprivate-clear-btn" class="btn">Clear All</button>
       </div>
     </section>
 

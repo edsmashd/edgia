@@ -92,6 +92,33 @@
 ||pagead2.googlesyndication.com^
 ||cdn.ampproject.org/v0/amp-ad
 ||prebid.org^
+||freyr.futurecdn.net^
+||cache.pythia.futureplc.com^
+||uk-script.dotmetrics.net^
+||dotmetrics.net^
+||sdk.mrf.io^
+||mrf.io^
+||vi.ml314.com^
+||ml314.com^
+||npttech.com^
+||s.skimresources.com^
+||skimresources.com^
+||viglink.com^
+||sovrn.com^
+||b.scorecardresearch.com^
+||cdn.brandmetrics.com^
+||collector.brandmetrics.com^
+||geo.privacymanager.io^
+||launchpad.privacymanager.io^
+||cmp.quantcast.com^
+||btloader.com^
+||script.4dex.io^
+||tag.bouncex.net^
+||assets.bounceexchange.com^
+||cdn.taboola.com^
+||widgets.outbrain.com^
+||gum.criteo.com^
+||static.criteo.net^
 
 ! === Cosmetic Seed Rules ===
 ##.ad-banner

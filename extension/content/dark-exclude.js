@@ -706,10 +706,27 @@
 
   let lastRescueAt = 0;
   let rescueIdleHandle = null;
+  let inlineIdleHandle = null;
+
+  function scheduleInlineStylesRebuild() {
+    if (inlineIdleHandle !== null) return;
+    const run = () => {
+      inlineIdleHandle = null;
+      if (isExcluded || isNativeDark) return;
+      rebuildInlineStyles();
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      inlineIdleHandle = window.requestIdleCallback(run, { timeout: 350 });
+    } else {
+      inlineIdleHandle = setTimeout(run, 40);
+    }
+  }
 
   function scheduleComputedContrastRescue(force = false) {
     const now = Date.now();
     if (!force && now - lastRescueAt < 2500) return;
+    // Defer contrast rescue until after document load so it never adds scriptMs/taskMs to critical page load.
+    if (!force && document.readyState !== 'complete') return;
     if (rescueIdleHandle !== null) return;
     const run = () => {
       rescueIdleHandle = null;
@@ -718,9 +735,9 @@
       runComputedContrastRescue();
     };
     if (typeof window.requestIdleCallback === 'function') {
-      rescueIdleHandle = window.requestIdleCallback(run, { timeout: 500 });
+      rescueIdleHandle = window.requestIdleCallback(run, { timeout: 1200 });
     } else {
-      rescueIdleHandle = setTimeout(run, 60);
+      rescueIdleHandle = setTimeout(run, 120);
     }
   }
 
@@ -794,7 +811,7 @@
         removeElById(DYNAMIC_STYLE_ID);
       }
 
-      rebuildInlineStyles();
+      scheduleInlineStylesRebuild();
       scheduleComputedContrastRescue(forceRescue);
       if (document.documentElement) {
         document.documentElement.dataset.edgierDarkState = 'oklch-dark';
@@ -1087,9 +1104,12 @@
       }, { once: true });
     }
     window.addEventListener('load', () => {
-      if (!isExcluded && (document.styleSheets.length !== lastSheetCount || !document.getElementById(DYNAMIC_STYLE_ID))) {
-        lastSheetCount = document.styleSheets.length;
-        scheduleRebuild();
+      if (!isExcluded) {
+        if (document.styleSheets.length !== lastSheetCount || !document.getElementById(DYNAMIC_STYLE_ID)) {
+          lastSheetCount = document.styleSheets.length;
+          scheduleRebuild();
+        }
+        scheduleComputedContrastRescue(false);
       }
     }, { once: true });
   }

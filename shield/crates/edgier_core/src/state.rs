@@ -1,6 +1,7 @@
 use crate::auth::{load_or_create_auth_token, DecisionTokenStore};
 use crate::cname::CnameResolver;
 use crate::filter::PureFilterEngine;
+use crate::inprivate_sessions::InPrivateSessionManager;
 use crate::media_accel::MediaAccelerator;
 use crate::media_dl::MediaDownloader;
 use crate::paths::{atomic_write, EdgierPaths};
@@ -48,6 +49,7 @@ pub struct AppState {
     pub quarantine: QuarantineEngine,
     pub decision_tokens: DecisionTokenStore,
     pub vault: VaultManager,
+    pub inprivate_sessions: InPrivateSessionManager,
     pub media_accel: Arc<MediaAccelerator>,
     pub media_dl: Arc<MediaDownloader>,
     pub meet_priority_active: AtomicBool,
@@ -73,6 +75,10 @@ impl AppState {
         let quarantine = QuarantineEngine::load(&paths.rdap_cache_path());
         let decision_tokens = DecisionTokenStore::new()?;
         let vault = VaultManager::new(paths.vault_path(), config.vault_idle_seconds);
+        let inprivate_sessions = InPrivateSessionManager::new(
+            paths.inprivate_sessions_path(),
+            paths.inprivate_sessions_key_path(),
+        );
         let media_accel = Arc::new(MediaAccelerator::new());
         let media_dl = Arc::new(MediaDownloader::new());
         let accounts = crate::accounts::AccountManager::load(paths.accounts_path());
@@ -95,6 +101,7 @@ impl AppState {
             quarantine,
             decision_tokens,
             vault,
+            inprivate_sessions,
             media_accel,
             media_dl,
             meet_priority_active: AtomicBool::new(false),

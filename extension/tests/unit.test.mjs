@@ -1451,3 +1451,83 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
     false
   );
 });
+
+test('shouldKeepInCurrentTab prevents forced new tabs unless user explicitly requests one or OAuth popup', async () => {
+  const { shouldKeepInCurrentTab } = require('../content/nav-guard-main.js');
+  assert.equal(typeof shouldKeepInCurrentTab, 'function');
+
+  // Plain left-click on a target=_blank article stays in current tab
+  assert.equal(
+    shouldKeepInCurrentTab({
+      noAutoNewTabs: true,
+      userRequestedNewTab: false,
+      hasDownload: false,
+      targetUrl: 'https://example.org/article',
+      currentUrl: 'https://news.example.com/'
+    }),
+    true
+  );
+
+  // User Ctrl/Middle/Shift-click ALWAYS opens a new tab
+  assert.equal(
+    shouldKeepInCurrentTab({
+      noAutoNewTabs: true,
+      userRequestedNewTab: true,
+      hasDownload: false,
+      targetUrl: 'https://example.org/article',
+      currentUrl: 'https://news.example.com/'
+    }),
+    false
+  );
+
+  // OAuth / Checkout popups and explicit width/height modals are exempted
+  assert.equal(
+    shouldKeepInCurrentTab({
+      noAutoNewTabs: true,
+      userRequestedNewTab: false,
+      targetUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+      currentUrl: 'https://app.example.com/'
+    }),
+    false
+  );
+  assert.equal(
+    shouldKeepInCurrentTab({
+      noAutoNewTabs: true,
+      userRequestedNewTab: false,
+      features: 'width=500,height=600',
+      targetUrl: 'https://app.example.com/share',
+      currentUrl: 'https://app.example.com/'
+    }),
+    false
+  );
+  // Disabled setting allows automatic new tabs
+  assert.equal(
+    shouldKeepInCurrentTab({
+      noAutoNewTabs: false,
+      userRequestedNewTab: false,
+      targetUrl: 'https://example.org/article',
+      currentUrl: 'https://news.example.com/'
+    }),
+    false
+  );
+});
+
+test('dnr-adblock-rules.json uses strict valid MV3 ResourceType values and never blocks main_frame', () => {
+  const fsMod = require('node:fs');
+  const rulesPath = new URL('../background/dnr-adblock-rules.json', import.meta.url);
+  const rules = JSON.parse(fsMod.readFileSync(rulesPath, 'utf8'));
+  assert.ok(Array.isArray(rules) && rules.length >= 1000, `expected >= 1000 DNR rules, got ${rules.length}`);
+  const validTypes = new Set([
+    'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object',
+    'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'webtransport', 'webbundle', 'other'
+  ]);
+  for (const r of rules) {
+    assert.ok(Number.isInteger(r.id) && r.id >= 1);
+    assert.equal(r.action?.type, 'block');
+    assert.ok(typeof r.condition?.urlFilter === 'string' && r.condition.urlFilter.length >= 4);
+    assert.ok(Array.isArray(r.condition?.resourceTypes) && r.condition.resourceTypes.length > 0);
+    for (const rt of r.condition.resourceTypes) {
+      assert.ok(validTypes.has(rt), `invalid or main_frame DNR resourceType: ${rt}`);
+    }
+  }
+});

@@ -14,6 +14,7 @@
   }
 
   let globalNavEnabled = DEFAULT_ENABLED;
+  let globalNoAutoNewTabs = true;
   let currentSiteLevel = 'aggressive';
 
   function resolveSiteLevel(hostname, profiles) {
@@ -35,11 +36,14 @@
     return 'aggressive';
   }
 
-  function publishDataset({ enabled, isPrivate, allowlist, denylist, siteLevel }) {
+  function publishDataset({ enabled, noAutoNewTabs, isPrivate, allowlist, denylist, siteLevel }) {
     const root = document.documentElement;
     if (!root) return;
     if (typeof enabled === 'boolean') {
       globalNavEnabled = enabled;
+    }
+    if (typeof noAutoNewTabs === 'boolean') {
+      globalNoAutoNewTabs = noAutoNewTabs;
     }
     if (typeof siteLevel === 'string') {
       currentSiteLevel = siteLevel;
@@ -47,6 +51,7 @@
     root.dataset.edgierSiteLevel = currentSiteLevel;
     const effectiveNav = globalNavEnabled && currentSiteLevel !== 'normal' && currentSiteLevel !== 'native';
     root.dataset.edgierNavGuard = effectiveNav ? '1' : '0';
+    root.dataset.edgierNoAutoNewTabs = globalNoAutoNewTabs && currentSiteLevel !== 'native' ? '1' : '0';
     if (typeof isPrivate === 'boolean') {
       root.dataset.edgierPrivate = isPrivate ? '1' : '0';
     }
@@ -62,6 +67,7 @@
     typeof chrome !== 'undefined' && Boolean(chrome.extension?.inIncognitoContext);
   publishDataset({
     enabled: DEFAULT_ENABLED,
+    noAutoNewTabs: true,
     isPrivate: initialIncognito,
     allowlist: [],
     denylist: [],
@@ -70,12 +76,13 @@
 
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     chrome.storage.local
-      .get(['edgier_nav_guard_enabled', 'edgier_nav_guard_allowlist', 'edgier_nav_guard_denylist', 'edgier_site_profiles'])
+      .get(['edgier_nav_guard_enabled', 'edgier_no_auto_new_tabs', 'edgier_nav_guard_allowlist', 'edgier_nav_guard_denylist', 'edgier_site_profiles'])
       .then((res) => {
         const enabled =
           typeof res.edgier_nav_guard_enabled === 'boolean'
             ? res.edgier_nav_guard_enabled
             : DEFAULT_ENABLED;
+        const noAutoNewTabs = res.edgier_no_auto_new_tabs !== false;
         const allowlist = Array.isArray(res.edgier_nav_guard_allowlist)
           ? res.edgier_nav_guard_allowlist
           : [];
@@ -83,7 +90,7 @@
           ? res.edgier_nav_guard_denylist
           : [];
         const siteLevel = resolveSiteLevel(window.location.hostname, res.edgier_site_profiles);
-        publishDataset({ enabled, allowlist, denylist, siteLevel });
+        publishDataset({ enabled, noAutoNewTabs, allowlist, denylist, siteLevel });
       })
       .catch(() => {});
 
@@ -92,6 +99,11 @@
       if (changes.edgier_nav_guard_enabled) {
         publishDataset({
           enabled: changes.edgier_nav_guard_enabled.newValue !== false,
+        });
+      }
+      if (changes.edgier_no_auto_new_tabs) {
+        publishDataset({
+          noAutoNewTabs: changes.edgier_no_auto_new_tabs.newValue !== false,
         });
       }
       if (changes.edgier_site_profiles) {

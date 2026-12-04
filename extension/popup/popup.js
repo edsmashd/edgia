@@ -798,6 +798,105 @@ $('nav-guard-btn')?.addEventListener('click', async () => {
   }
 });
 
+async function refreshNoAutoNewTabsPill() {
+  const sw = $('no-auto-tabs-btn');
+  const sub = $('no-auto-tabs-sub');
+  if (!sw) return;
+  try {
+    const res = await chrome.storage.local.get(['edgier_no_auto_new_tabs']);
+    const enabled = res.edgier_no_auto_new_tabs !== false;
+    setSwitch(sw, enabled);
+    if (sub) {
+      sub.textContent = enabled
+        ? 'Only open new tabs on Ctrl/middle-click'
+        : 'Sites may open links in new tabs automatically';
+    }
+  } catch {}
+}
+
+$('no-auto-tabs-btn')?.addEventListener('click', async () => {
+  const res = await chrome.storage.local.get(['edgier_no_auto_new_tabs']).catch(() => ({}));
+  const next = res.edgier_no_auto_new_tabs === false;
+  await chrome.storage.local.set({ edgier_no_auto_new_tabs: next });
+  await refreshNoAutoNewTabsPill();
+});
+
+async function refreshInPrivateSessionsUi() {
+  const group = $('inprivate-sessions-group');
+  const toggle = $('inprivate-keep-toggle');
+  const badge = $('inprivate-sessions-badge');
+  const sub = $('inprivate-keep-sub');
+  if (!group || !toggle) return;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.incognito) {
+      group.classList.add('hidden');
+      return;
+    }
+    group.classList.remove('hidden');
+    const origin = tab.url ? new URL(tab.url).origin : '';
+    const st = await chrome.runtime.sendMessage({
+      type: 'EDGIER_INPRIVATE_SESSION_STATUS',
+      tabId: tab.id,
+      origin
+    });
+    if (!st?.ok || !st.inPrivate) {
+      if (sub) sub.textContent = st?.error || 'Shield offline';
+      return;
+    }
+    setSwitch(toggle, Boolean(st.siteSaved));
+    if (badge) {
+      badge.textContent = st.locked ? 'Locked' : `${st.siteCount || 0} saved`;
+    }
+    if (sub) {
+      sub.textContent = st.siteSaved
+        ? 'Encrypted snapshot auto-restores in InPrivate'
+        : 'Encrypted separately; InPrivate only';
+    }
+  } catch {
+    group.classList.add('hidden');
+  }
+}
+
+$('inprivate-keep-toggle')?.addEventListener('click', async () => {
+  const toggle = $('inprivate-keep-toggle');
+  if (!toggle) return;
+  const wantEnable = !toggle.classList.contains('on');
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.incognito) return;
+    const origin = tab.url ? new URL(tab.url).origin : '';
+    const res = await chrome.runtime.sendMessage({
+      type: 'EDGIER_INPRIVATE_SESSION_TOGGLE',
+      tabId: tab.id,
+      origin,
+      enable: wantEnable
+    });
+    if (res?.ok) {
+      await refreshInPrivateSessionsUi();
+      setMessage(wantEnable ? `Saved encrypted InPrivate login (${res.cookieCount || 0} cookies).` : 'Removed saved InPrivate login for this site.');
+    } else {
+      setMessage(res?.error || 'Could not update InPrivate login.');
+    }
+  } catch {}
+});
+
+$('inprivate-restore-btn')?.addEventListener('click', async () => {
+  const res = await chrome.runtime.sendMessage({ type: 'EDGIER_INPRIVATE_SESSION_RESTORE_NOW' }).catch(() => null);
+  await refreshInPrivateSessionsUi();
+  if (res?.ok) {
+    setMessage(`Restored ${res.siteCount || 0} InPrivate site(s) (${res.restoredCookies || 0} cookies). Reload tab if needed.`);
+  } else {
+    setMessage(res?.error || 'Nothing to restore or store is locked.');
+  }
+});
+
+$('inprivate-clear-btn')?.addEventListener('click', async () => {
+  const res = await chrome.runtime.sendMessage({ type: 'EDGIER_INPRIVATE_SESSION_CLEAR_ALL' }).catch(() => null);
+  await refreshInPrivateSessionsUi();
+  setMessage(res?.ok ? 'Cleared all encrypted InPrivate logins.' : 'Could not clear InPrivate logins.');
+});
+
 $('manage-nav-perms')?.addEventListener('click', async () => {
   await chrome.runtime.sendMessage({ type: 'EDGIER_OPEN_NAV_SETTINGS' }).catch(() => {
     chrome.tabs.create({ url: chrome.runtime.getURL('options/options.html#nav-permissions') });
@@ -1067,6 +1166,8 @@ async function init() {
     refreshQualityToggle(),
     refreshMeetPill(),
     refreshNavGuardPill(),
+    refreshNoAutoNewTabsPill(),
+    refreshInPrivateSessionsUi(),
     refreshUxToggles(),
     refreshMediaPipeline()
   ]);
