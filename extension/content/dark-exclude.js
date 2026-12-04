@@ -875,7 +875,7 @@
       }
     }
 
-    const globalMode = String(data?.edgier_dark_mode_pref || 'system').toLowerCase();
+    const globalMode = String(data?.edgier_dark_mode_pref || 'dark').toLowerCase();
     if (globalMode === 'light') return true;
     if (globalMode === 'system') return !getSystemPrefersDark();
     return false;
@@ -929,9 +929,20 @@
     });
   }
 
+  function persistSystemPrefersDark(val) {
+    if (chrome?.storage?.local?.set) {
+      chrome.storage.local.set({ edgier_system_prefers_dark: Boolean(val) }, () => {
+        void chrome.runtime?.lastError;
+      });
+    }
+  }
+
   function bootstrap() {
-    // Immediate zero-FOUC dark canvas only when OS is in dark mode and page has no authored dark meta
-    if (getSystemPrefersDark() && !detectPageAuthoredColorScheme()) {
+    const osDark = getSystemPrefersDark();
+    persistSystemPrefersDark(osDark);
+
+    // Immediate zero-FOUC dark canvas unless page authored its own dark meta
+    if (!detectPageAuthoredColorScheme()) {
       setDarkMeta('dark');
       ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
     }
@@ -939,13 +950,25 @@
     if (typeof window.matchMedia === 'function') {
       systemPrefersDarkMql = window.matchMedia('(prefers-color-scheme: dark)');
       const onSystemThemeChange = () => {
-        if (String(lastLocalData?.edgier_dark_mode_pref || 'system').toLowerCase() === 'system') {
+        persistSystemPrefersDark(systemPrefersDarkMql.matches);
+        if (String(lastLocalData?.edgier_dark_mode_pref || 'dark').toLowerCase() === 'system') {
           applyModeFromStorage(lastLocalData, lastSessionData);
         }
       };
       if (typeof systemPrefersDarkMql.addEventListener === 'function') {
         systemPrefersDarkMql.addEventListener('change', onSystemThemeChange);
       }
+    }
+
+    if (chrome?.runtime?.onMessage) {
+      chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+        if (msg && msg.type === 'EDGIER_DARK_REAPPLY') {
+          readAndApplyStorage();
+          sendResponse({ ok: true });
+          return false;
+        }
+        return false;
+      });
     }
 
     readAndApplyStorage();
