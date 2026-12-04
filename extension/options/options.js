@@ -695,6 +695,8 @@ async function loadShieldConfigAndHealth() {
 
   const local = await chrome.storage.local.get([
     'edgier_pin_config',
+    'edgier_dark_mode_pref',
+    'edgier_dark_remember_per_site',
     'darkExcludedDomains',
     'edgier_dark_excluded',
     'edgier_bypass_mitm'
@@ -702,6 +704,13 @@ async function loadShieldConfigAndHealth() {
   const pinCfg = local.edgier_pin_config || {};
   $('pin-idle').value = Math.max(15, Number(pinCfg.idleSeconds) || 120);
   $('pin-minimize').checked = pinCfg.lockOnMinimize !== false;
+  if ($('cfg-dark-mode-pref')) {
+    const rawPref = String(local.edgier_dark_mode_pref || 'system').toLowerCase();
+    $('cfg-dark-mode-pref').value = ['system', 'dark', 'light'].includes(rawPref) ? rawPref : 'system';
+  }
+  if ($('cfg-dark-remember-per-site')) {
+    $('cfg-dark-remember-per-site').checked = local.edgier_dark_remember_per_site !== false;
+  }
 
   let darkList = local.darkExcludedDomains || local.edgier_dark_excluded || [];
   let bypassList = local.edgier_bypass_mitm || [];
@@ -933,7 +942,11 @@ $('save-llm').addEventListener('click', async () => {
 $('save-lists').addEventListener('click', async () => {
   const bypass = parseLines($('cfg-bypass').value);
   const darkExcluded = parseLines($('cfg-dark-excluded').value).map((d) => d.toLowerCase());
+  const darkModePref = $('cfg-dark-mode-pref')?.value || 'system';
+  const rememberPerSite = $('cfg-dark-remember-per-site') ? Boolean($('cfg-dark-remember-per-site').checked) : true;
   await chrome.storage.local.set({
+    edgier_dark_mode_pref: darkModePref,
+    edgier_dark_remember_per_site: rememberPerSite,
     edgier_bypass_mitm: bypass,
     darkExcludedDomains: darkExcluded,
     edgier_dark_excluded: darkExcluded
@@ -945,7 +958,7 @@ $('save-lists').addEventListener('click', async () => {
       dark_excluded: darkExcluded
     }
   });
-  showMsg('lists-msg', res.ok ? 'Lists synced to Shield and storage.' : 'Saved locally (Shield offline).');
+  showMsg('lists-msg', res.ok ? 'Dark mode & lists synced to Shield and storage.' : 'Saved locally (Shield offline).');
 });
 
 $('save-bridge').addEventListener('click', async () => {

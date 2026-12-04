@@ -1292,7 +1292,11 @@ test('Logout-Triggered Window Isolation: detects sign-out controls accurately wi
 import { resolveEffectiveDarkState } from '../shared/dark-mode-prefs.js';
 
 test('Dark Mode Prefs: resolves Dark/System/Light and per-site memory toggle cleanly', () => {
-  // Default global dark
+  // Default (omitted globalMode) follows System settings
+  assert.equal(resolveEffectiveDarkState({ systemPrefersDark: true, host: 'example.com' }).globalMode, 'system');
+  assert.equal(resolveEffectiveDarkState({ systemPrefersDark: true, host: 'example.com' }).active, true);
+  assert.equal(resolveEffectiveDarkState({ systemPrefersDark: false, host: 'example.com' }).active, false);
+  // Explicit global dark
   assert.equal(resolveEffectiveDarkState({ globalMode: 'dark', host: 'example.com' }).active, true);
   // Global light
   assert.equal(resolveEffectiveDarkState({ globalMode: 'light', host: 'example.com' }).active, false);

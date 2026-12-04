@@ -875,7 +875,7 @@
       }
     }
 
-    const globalMode = String(data?.edgier_dark_mode_pref || 'dark').toLowerCase();
+    const globalMode = String(data?.edgier_dark_mode_pref || 'system').toLowerCase();
     if (globalMode === 'light') return true;
     if (globalMode === 'system') return !getSystemPrefersDark();
     return false;
@@ -930,8 +930,8 @@
   }
 
   function bootstrap() {
-    // Immediate zero-FOUC dark canvas unless page authored its own dark meta
-    if (!detectPageAuthoredColorScheme()) {
+    // Immediate zero-FOUC dark canvas only when OS is in dark mode and page has no authored dark meta
+    if (getSystemPrefersDark() && !detectPageAuthoredColorScheme()) {
       setDarkMeta('dark');
       ensureStyleEl(BASE_STYLE_ID, buildBaseDarkCss());
     }
@@ -939,7 +939,7 @@
     if (typeof window.matchMedia === 'function') {
       systemPrefersDarkMql = window.matchMedia('(prefers-color-scheme: dark)');
       const onSystemThemeChange = () => {
-        if (String(lastLocalData?.edgier_dark_mode_pref || 'dark').toLowerCase() === 'system') {
+        if (String(lastLocalData?.edgier_dark_mode_pref || 'system').toLowerCase() === 'system') {
           applyModeFromStorage(lastLocalData, lastSessionData);
         }
       };

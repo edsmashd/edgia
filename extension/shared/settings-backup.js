@@ -106,7 +106,7 @@ export function buildSettingsBackupPayload({ storageLocal = {}, shieldConfig = n
     isolate_on_logout: storageLocal.edgier_isolate_on_logout !== false,
     dark_mode_pref: ['dark', 'system', 'light'].includes(storageLocal.edgier_dark_mode_pref)
       ? storageLocal.edgier_dark_mode_pref
-      : 'dark',
+      : 'system',
     dark_remember_per_site: storageLocal.edgier_dark_remember_per_site !== false,
     dark_site_overrides: storageLocal.edgier_dark_site_overrides && typeof storageLocal.edgier_dark_site_overrides === 'object'
       ? { ...storageLocal.edgier_dark_site_overrides }
@@ -196,7 +196,7 @@ export function validateSettingsBackupPayload(raw) {
     edgier_nav_guard_allowlist: cleanStringList(s.nav_guard_allowlist || [], true),
     edgier_nav_guard_denylist: cleanStringList(s.nav_guard_denylist || [], true),
     edgier_isolate_on_logout: s.isolate_on_logout !== false,
-    edgier_dark_mode_pref: ['dark', 'system', 'light'].includes(s.dark_mode_pref) ? s.dark_mode_pref : 'dark',
+    edgier_dark_mode_pref: ['dark', 'system', 'light'].includes(s.dark_mode_pref) ? s.dark_mode_pref : 'system',
     edgier_dark_remember_per_site: s.dark_remember_per_site !== false,
     edgier_dark_site_overrides: s.dark_site_overrides && typeof s.dark_site_overrides === 'object'
       ? { ...s.dark_site_overrides }

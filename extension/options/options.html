@@ -323,7 +323,21 @@
 
     <!-- 5. MITM Bypass & Dark Mode Exclusions -->
     <section class="card">
-      <h2>MITM Bypass &amp; Dark Mode Exclusions</h2>
+      <h2>Dark Mode &amp; MITM Bypass</h2>
+      <div class="subgrid">
+        <label class="field">
+          <span>Default Dark Mode</span>
+          <select id="cfg-dark-mode-pref">
+            <option value="system">System (follows Windows theme)</option>
+            <option value="dark">Dark (always on)</option>
+            <option value="light">Light (always off)</option>
+          </select>
+        </label>
+      </div>
+      <label class="check">
+        <input id="cfg-dark-remember-per-site" type="checkbox" checked>
+        <span>Remember per-site light/dark choices when toggled</span>
+      </label>
       <label class="field">
         <span>MITM Bypass Hosts (one per line)</span>
         <textarea id="cfg-bypass" rows="4" placeholder="accounts.google.com&#10;*.microsoftonline.com"></textarea>
