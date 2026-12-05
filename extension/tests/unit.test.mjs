@@ -42,7 +42,8 @@ const {
   pickBestYouTubeQuality,
   parseHeightHint,
   pickBestLevelIndex,
-  findBufferedGapJumpTarget
+  findBufferedGapJumpTarget,
+  findBufferedStallNudgeTarget
 } = require('../content/video-quality-main.js');
 const { evaluateNavAction } = require('../content/nav-guard-main.js');
 const { buildOnlyLightCss, buildVideoPlayerControlsFixCss, hostMatchesPattern, isProtectedControlSelector } = require('../content/dark-exclude.js');
@@ -273,6 +274,11 @@ test('Video Quality: defaults to 1080p, falls back cleanly, and honors 0=Auto', 
   assert.equal(findBufferedGapJumpTarget(10.0, [[0, 25.0]]), null);
   assert.equal(findBufferedGapJumpTarget(10.0, [[15.0, 40.0]]), null);
   assert.equal(findBufferedGapJumpTarget(10.0, [[10.5, 10.7]]), null);
+
+  // Buffered-stall decoder unstick nudge (when status bar shows loaded ahead yet video stalls)
+  assert.equal(findBufferedStallNudgeTarget(10.0, [[0, 45.0]]), 10.08);
+  assert.equal(findBufferedStallNudgeTarget(10.0, [[0, 10.5]]), null);
+  assert.equal(findBufferedStallNudgeTarget(10.0, [[12.0, 40.0]]), null);
 });
 
 test('Meet QoS: detects active Google Meet call URLs and skips idle landing page', () => {

@@ -517,11 +517,19 @@ fn is_authenticated_or_signed_media(url: &str, ctx: &RequestContextHeaders) -> b
     for needle in [
         "signature=",
         "x-amz-signature=",
+        "sig=",
         "policy=",
         "expire=",
         "expires=",
         "token=",
         "authuser=",
+        "auth=",
+        "hash=",
+        "md5=",
+        "hmac=",
+        "hdnts=",
+        "validto=",
+        "validfrom=",
     ] {
         if lower.contains(needle) {
             return true;
@@ -951,8 +959,11 @@ async fn handle_http_exchange(
         .map(ToString::to_string);
 
     // 6. Serve warm HLS segment or 4K video Range chunk directly from localhost RAM
+    // Skip cache/prefetch for cookie-authenticated or signed-token media to avoid CDN throttling,
+    // single-use token burn, or Normal<->InPrivate cache collisions.
     let meet_qos = state.meet_priority_active.load(Ordering::Relaxed);
-    if method == Method::GET && !is_native {
+    let signed_or_auth_media = is_authenticated_or_signed_media(&full_url, &ctx_headers);
+    if method == Method::GET && !is_native && !signed_or_auth_media {
         if req_range_hdr.is_none() && is_hls_segment_url(&full_url) {
             if let Some(seg) = state.media_accel.try_get_hls_segment(&full_url) {
                 if !meet_qos {
@@ -1289,7 +1300,7 @@ async fn handle_http_exchange(
         );
         if !drm {
             let all_segs = extract_hls_segment_urls(&full_url, &text, 2000);
-            if !all_segs.is_empty() {
+            if !all_segs.is_empty() && !signed_or_auth_media {
                 state.media_accel.record_hls_playlist_order(&all_segs);
                 if !meet_qos {
                     let initial_segs: Vec<String> =
@@ -1343,7 +1354,12 @@ async fn handle_http_exchange(
             ctx_headers.clone(),
         );
 
-        if status == StatusCode::OK && req_range_hdr.is_none() && is_hls_segment_url(&full_url) && !meet_qos {
+        if status == StatusCode::OK
+            && req_range_hdr.is_none()
+            && is_hls_segment_url(&full_url)
+            && !meet_qos
+            && !signed_or_auth_media
+        {
             let next_segs = state.media_accel.next_hls_segments(&full_url);
             if !next_segs.is_empty() {
                 spawn_hls_prefetch(
