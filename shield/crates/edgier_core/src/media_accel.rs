@@ -1,17 +1,43 @@
 use bytes::{Bytes, BytesMut};
 use dashmap::{DashMap, DashSet};
 use moka::sync::Cache;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use url::Url;
 
 pub const PREFETCH_CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB aligned chunks
-pub const MAX_CACHED_CHUNKS: u64 = 32; // 128 MiB bounded ceiling
-pub const MAX_HLS_SEGMENTS: u64 = 32;
+pub const MAX_CACHED_CHUNKS: u64 = 48; // 192 MiB bounded ceiling (6-stream lookahead + pinned chunk 0)
+pub const MAX_HLS_SEGMENTS: u64 = 48;
 pub const MAX_HLS_SEGMENT_BYTES: usize = 12 * 1024 * 1024;
-pub const PREFETCH_AHEAD_CHUNKS: u64 = 3;
+pub const PREFETCH_AHEAD_CHUNKS: u64 = 6;
+pub const MAX_ADAPTIVE_STREAMS: u64 = 6;
 pub const HLS_PREFETCH_AHEAD: usize = 6;
+pub const THROTTLED_THROUGHPUT_BPS: u64 = 2_500_000; // < 2.5 MB/s single-stream -> ramp 1->2->4->6
+pub const FAST_THROUGHPUT_BPS: u64 = 6_000_000;      // >= 6.0 MB/s single-stream -> stay lean at 2
+pub const BACKOFF_DURATION_SECS: u64 = 60;
+
+#[derive(Debug, Clone)]
+pub struct AdaptiveStreamState {
+    pub target_streams: u64,
+    pub ema_bps: u64,
+    pub completed_chunks: u64,
+    pub backoff_until: Option<Instant>,
+    pub seek_generation: u64,
+}
+
+impl Default for AdaptiveStreamState {
+    fn default() -> Self {
+        Self {
+            target_streams: 1,
+            ema_bps: 0,
+            completed_chunks: 0,
+            backoff_until: None,
+            seek_generation: 0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CachedCorsHeaders {
@@ -62,10 +88,14 @@ pub struct MediaAccelerator {
     pub hls_segments: Cache<String, CachedHlsSegment>,
     pub hls_next_segments: Cache<String, Vec<String>>,
     pub latest_chunk_per_url: DashMap<String, u64>,
+    pub adaptive_state: DashMap<String, AdaptiveStreamState>,
     pub in_flight_chunks: DashSet<(String, u64)>,
     pub in_flight_hls: DashSet<String>,
     pub range_prefetch_sem: Arc<Semaphore>,
     pub hls_prefetch_sem: Arc<Semaphore>,
+    pub adaptive_ramp_events: AtomicU64,
+    pub adaptive_backoff_events: AtomicU64,
+    pub seek_cancel_events: AtomicU64,
 }
 
 impl MediaAccelerator {
@@ -88,15 +118,100 @@ impl MediaAccelerator {
                 .time_to_live(Duration::from_secs(300))
                 .build(),
             latest_chunk_per_url: DashMap::new(),
+            adaptive_state: DashMap::new(),
             in_flight_chunks: DashSet::new(),
             in_flight_hls: DashSet::new(),
-            range_prefetch_sem: Arc::new(Semaphore::new(2)),
-            hls_prefetch_sem: Arc::new(Semaphore::new(4)),
+            range_prefetch_sem: Arc::new(Semaphore::new(MAX_ADAPTIVE_STREAMS as usize)),
+            hls_prefetch_sem: Arc::new(Semaphore::new(MAX_ADAPTIVE_STREAMS as usize)),
+            adaptive_ramp_events: AtomicU64::new(0),
+            adaptive_backoff_events: AtomicU64::new(0),
+            seek_cancel_events: AtomicU64::new(0),
         }
     }
 
     pub fn note_active_chunk(&self, url: &str, chunk_idx: u64) {
-        self.latest_chunk_per_url.insert(url.to_string(), chunk_idx);
+        let prev = self.latest_chunk_per_url.insert(url.to_string(), chunk_idx);
+        if let Some(prev_idx) = prev {
+            if chunk_idx.abs_diff(prev_idx) > 2 {
+                let mut entry = self.adaptive_state.entry(url.to_string()).or_default();
+                entry.seek_generation = entry.seek_generation.saturating_add(1);
+                self.seek_cancel_events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn is_in_backoff(&self, url: &str) -> bool {
+        self.adaptive_state
+            .get(url)
+            .and_then(|st| st.backoff_until)
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    pub fn effective_streams(&self, url: &str) -> u64 {
+        let Some(st) = self.adaptive_state.get(url) else {
+            return 1;
+        };
+        if let Some(until) = st.backoff_until {
+            if Instant::now() < until {
+                return 1;
+            }
+        }
+        st.target_streams.clamp(1, MAX_ADAPTIVE_STREAMS)
+    }
+
+    pub fn current_seek_generation(&self, url: &str) -> u64 {
+        self.adaptive_state
+            .get(url)
+            .map(|st| st.seek_generation)
+            .unwrap_or(0)
+    }
+
+    pub fn record_chunk_success(&self, url: &str, bytes: u64, elapsed: Duration) -> u64 {
+        let elapsed_ms = (elapsed.as_millis() as u64).max(1);
+        let bps = bytes.saturating_mul(1000) / elapsed_ms;
+        let mut st = self.adaptive_state.entry(url.to_string()).or_default();
+        if let Some(until) = st.backoff_until {
+            if Instant::now() < until {
+                st.target_streams = 1;
+                return 1;
+            }
+            st.backoff_until = None;
+        }
+        st.ema_bps = if st.completed_chunks == 0 {
+            bps
+        } else {
+            (st.ema_bps.saturating_mul(3).saturating_add(bps)) / 4
+        };
+        st.completed_chunks = st.completed_chunks.saturating_add(1);
+
+        let prev = st.target_streams;
+        let next = if st.ema_bps < THROTTLED_THROUGHPUT_BPS {
+            // Single stream is throttled (< 2.5 MB/s): ramp 1 -> 2 -> 4 -> 6
+            match prev {
+                0 | 1 => 2,
+                2 => 4,
+                _ => MAX_ADAPTIVE_STREAMS,
+            }
+        } else if st.ema_bps < FAST_THROUGHPUT_BPS {
+            // Moderate speed (2.5 - 6 MB/s): gentle 3-stream lookahead
+            (prev + 1).min(3)
+        } else {
+            // Fast CDN (>= 6 MB/s): stay lean at 2 streams (zero waste)
+            2
+        };
+        st.target_streams = next.clamp(1, MAX_ADAPTIVE_STREAMS);
+        if st.target_streams > prev {
+            self.adaptive_ramp_events.fetch_add(1, Ordering::Relaxed);
+        }
+        st.target_streams
+    }
+
+    pub fn record_host_pushback(&self, url: &str) {
+        let mut st = self.adaptive_state.entry(url.to_string()).or_default();
+        st.target_streams = 1;
+        st.backoff_until = Some(Instant::now() + Duration::from_secs(BACKOFF_DURATION_SECS));
+        self.adaptive_backoff_events.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_hls_playlist_order(&self, segments: &[String]) {
@@ -556,7 +671,9 @@ pub fn spawn_range_prefetch(
     socks_upstream: Option<String>,
 ) {
     let max_chunk_idx = (total_bytes.saturating_sub(1)) / PREFETCH_CHUNK_SIZE;
-    for offset in 1..=PREFETCH_AHEAD_CHUNKS {
+    let ahead = accel.effective_streams(&url).clamp(1, MAX_ADAPTIVE_STREAMS);
+    let spawn_gen = accel.current_seek_generation(&url);
+    for offset in 1..=ahead {
         let idx = start_chunk_idx + offset;
         if idx > max_chunk_idx {
             break;
@@ -571,17 +688,20 @@ pub fn spawn_range_prefetch(
         let socks_c = socks_upstream.clone();
         tokio::spawn(async move {
             if let Ok(_permit) = accel_c.range_prefetch_sem.acquire().await {
-                let stale = accel_c
-                    .latest_chunk_per_url
-                    .get(&url_c)
-                    .map(|cur| idx <= *cur || idx > *cur + PREFETCH_AHEAD_CHUNKS)
-                    .unwrap_or(false);
+                let seeked = accel_c.current_seek_generation(&url_c) != spawn_gen;
+                let stale = seeked
+                    || accel_c
+                        .latest_chunk_per_url
+                        .get(&url_c)
+                        .map(|cur| idx != 0 && (idx <= *cur || idx > *cur + MAX_ADAPTIVE_STREAMS))
+                        .unwrap_or(false);
                 if !stale {
                     let byte_start = idx * PREFETCH_CHUNK_SIZE;
                     let byte_end = ((idx + 1) * PREFETCH_CHUNK_SIZE - 1).min(total_bytes - 1);
                     let expected_len = byte_end - byte_start + 1;
                     let range_val = format!("bytes={byte_start}-{byte_end}");
-                    if let Ok(resp) = crate::proxy::fetch_upstream_simple(
+                    let t0 = Instant::now();
+                    match crate::proxy::fetch_upstream_simple(
                         "GET",
                         &url_c,
                         Some(&range_val),
@@ -590,7 +710,7 @@ pub fn spawn_range_prefetch(
                     )
                     .await
                     {
-                        if resp.status == 206 {
+                        Ok(resp) if resp.status == 206 => {
                             if let Some((cs, ce, ct_total)) =
                                 resp.content_range.as_deref().and_then(parse_content_range)
                             {
@@ -611,9 +731,37 @@ pub fn spawn_range_prefetch(
                                             resp.cors,
                                         );
                                     }
+                                    let prev_streams = accel_c.effective_streams(&url_c);
+                                    let next_streams =
+                                        accel_c.record_chunk_success(&url_c, expected_len, t0.elapsed());
+                                    // If adaptive ramp unlocked more streams, immediately fill the new lookahead window
+                                    if next_streams > prev_streams
+                                        && accel_c.current_seek_generation(&url_c) == spawn_gen
+                                    {
+                                        let cur_active = accel_c
+                                            .latest_chunk_per_url
+                                            .get(&url_c)
+                                            .map(|v| *v)
+                                            .unwrap_or(start_chunk_idx);
+                                        spawn_range_prefetch(
+                                            Arc::clone(&accel_c),
+                                            url_c.clone(),
+                                            cur_active,
+                                            total_bytes,
+                                            hdrs_c,
+                                            socks_c,
+                                        );
+                                    }
                                 }
                             }
                         }
+                        Ok(resp) if matches!(resp.status, 403 | 429 | 503) => {
+                            accel_c.record_host_pushback(&url_c);
+                        }
+                        Err(_) => {
+                            accel_c.record_host_pushback(&url_c);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -628,7 +776,17 @@ pub fn spawn_hls_prefetch(
     headers: RequestContextHeaders,
     socks_upstream: Option<String>,
 ) {
-    for seg_url in segment_urls {
+    let host_key = segment_urls
+        .first()
+        .and_then(|u| Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(|h| format!("hls://{h}")))
+        .unwrap_or_else(|| "hls://default".to_string());
+    let limit = if accel.is_in_backoff(&host_key) {
+        1
+    } else {
+        segment_urls.len().min(HLS_PREFETCH_AHEAD)
+    };
+    for seg_url in segment_urls.into_iter().take(limit) {
         if accel.hls_segments.get(&seg_url).is_some()
             || !accel.in_flight_hls.insert(seg_url.clone())
         {
@@ -637,9 +795,11 @@ pub fn spawn_hls_prefetch(
         let accel_c = Arc::clone(&accel);
         let hdrs_c = headers.clone();
         let socks_c = socks_upstream.clone();
+        let hk = host_key.clone();
         tokio::spawn(async move {
             if let Ok(_permit) = accel_c.hls_prefetch_sem.acquire().await {
-                if let Ok(resp) = crate::proxy::fetch_upstream_simple(
+                let t0 = Instant::now();
+                match crate::proxy::fetch_upstream_simple(
                     "GET",
                     &seg_url,
                     None,
@@ -648,7 +808,8 @@ pub fn spawn_hls_prefetch(
                 )
                 .await
                 {
-                    if resp.status == 200 && resp.body.len() <= MAX_HLS_SEGMENT_BYTES {
+                    Ok(resp) if resp.status == 200 && resp.body.len() <= MAX_HLS_SEGMENT_BYTES => {
+                        let byte_len = resp.body.len() as u64;
                         let ct = resp
                             .content_type
                             .unwrap_or_else(|| "video/mp2t".to_string());
@@ -660,7 +821,15 @@ pub fn spawn_hls_prefetch(
                                 data: resp.body,
                             },
                         );
+                        accel_c.record_chunk_success(&hk, byte_len, t0.elapsed());
                     }
+                    Ok(resp) if matches!(resp.status, 403 | 429 | 503) => {
+                        accel_c.record_host_pushback(&hk);
+                    }
+                    Err(_) => {
+                        accel_c.record_host_pushback(&hk);
+                    }
+                    _ => {}
                 }
             }
             accel_c.in_flight_hls.remove(&seg_url);
@@ -670,7 +839,11 @@ pub fn spawn_hls_prefetch(
 
 #[cfg(test)]
 mod tests {
-    use super::reorder_hls_master_for_height;
+    use super::{
+        reorder_hls_master_for_height, MediaAccelerator, MAX_ADAPTIVE_STREAMS, PREFETCH_CHUNK_SIZE,
+    };
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     #[test]
     fn hls_master_reorders_1080p_using_name_or_uri_when_resolution_missing() {
@@ -689,5 +862,49 @@ mod tests {
             .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
             .unwrap();
         assert_eq!(first_uri, "streams/1080p/index.m3u8");
+    }
+
+    #[test]
+    fn adaptive_stream_ramps_1_to_6_on_throttled_host_and_backs_off_on_pushback() {
+        let accel = MediaAccelerator::new();
+        let url = "https://cdn.example.com/movie.mp4";
+        assert_eq!(accel.effective_streams(url), 1);
+
+        // Simulate throttled 1 MB/s chunks (4 MiB in 4s) -> ramps 1 -> 2 -> 4 -> 6
+        assert_eq!(accel.record_chunk_success(url, PREFETCH_CHUNK_SIZE, Duration::from_secs(4)), 2);
+        assert_eq!(accel.record_chunk_success(url, PREFETCH_CHUNK_SIZE, Duration::from_secs(4)), 4);
+        assert_eq!(
+            accel.record_chunk_success(url, PREFETCH_CHUNK_SIZE, Duration::from_secs(4)),
+            MAX_ADAPTIVE_STREAMS
+        );
+        assert_eq!(accel.effective_streams(url), 6);
+        assert!(accel.adaptive_ramp_events.load(Ordering::Relaxed) >= 3);
+
+        // Host pushback (429/403/503) immediately clamps back to 1 stream
+        accel.record_host_pushback(url);
+        assert_eq!(accel.effective_streams(url), 1);
+        assert_eq!(accel.adaptive_backoff_events.load(Ordering::Relaxed), 1);
+        // Remains clamped at 1 during backoff window even if a chunk completes
+        assert_eq!(accel.record_chunk_success(url, PREFETCH_CHUNK_SIZE, Duration::from_secs(4)), 1);
+    }
+
+    #[test]
+    fn adaptive_stream_stays_lean_on_fast_cdn_and_cancels_on_seek() {
+        let accel = MediaAccelerator::new();
+        let url = "https://fast-cdn.example.com/clip.mp4";
+
+        // 4 MiB in 200ms = 20 MB/s -> stays lean at 2 streams
+        assert_eq!(accel.record_chunk_success(url, PREFETCH_CHUNK_SIZE, Duration::from_millis(200)), 2);
+        assert_eq!(accel.record_chunk_success(url, PREFETCH_CHUNK_SIZE, Duration::from_millis(200)), 2);
+
+        // Sequential playback (0 -> 1 -> 2) does not trigger seek cancellation
+        accel.note_active_chunk(url, 0);
+        accel.note_active_chunk(url, 1);
+        assert_eq!(accel.current_seek_generation(url), 0);
+
+        // Seeking forward (1 -> 12) bumps generation to cancel stale in-flight chunks
+        accel.note_active_chunk(url, 12);
+        assert_eq!(accel.current_seek_generation(url), 1);
+        assert_eq!(accel.seek_cancel_events.load(Ordering::Relaxed), 1);
     }
 }
