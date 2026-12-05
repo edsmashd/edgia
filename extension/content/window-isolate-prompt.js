@@ -4,9 +4,7 @@
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return;
   }
-  if (window !== window.top) {
-    return;
-  }
+  const isTopFrame = window === window.top;
 
   const HOST_ID = 'edgier-window-isolate-host';
   let activeTimer = null;
@@ -36,6 +34,7 @@
   }
 
   function showIsolationPrompt(payload) {
+    if (!isTopFrame) return;
     removePrompt();
     if (!document.documentElement) return;
     pausedByUser = false;
@@ -419,14 +418,16 @@
     armDismissTimer(host);
   }
 
-  const LOGOUT_TEXT_RE = /^(?:sign\s*out|log\s*out|sign\s*out\s+of\s+all\s+accounts?|log\s*out\s+of\s+all\s+accounts?)$/i;
+  const LOGOUT_TEXT_RE = /^(?:sign\s*out|log\s*out|signout|logout)(?:\s+(?:of|from)\b|\s*@|\s*\(|$)/i;
   const LOGOUT_URL_RE = /(?:^|\/)(?:logout|log-out|log_out|signout|sign-out|sign_out)(?:[/?#]|$)/i;
 
-  function isLogoutActionElement({ href = '', text = '', ariaLabel = '' } = {}) {
+  function isLogoutActionElement({ href = '', text = '', ariaLabel = '', testId = '' } = {}) {
     const cleanText = String(text || '').replace(/\s+/g, ' ').trim();
     const cleanAria = String(ariaLabel || '').replace(/\s+/g, ' ').trim();
-    if (cleanText && LOGOUT_TEXT_RE.test(cleanText)) return true;
-    if (cleanAria && LOGOUT_TEXT_RE.test(cleanAria)) return true;
+    const cleanTestId = String(testId || '').trim();
+    if (cleanText && cleanText.length <= 64 && LOGOUT_TEXT_RE.test(cleanText)) return true;
+    if (cleanAria && cleanAria.length <= 64 && LOGOUT_TEXT_RE.test(cleanAria)) return true;
+    if (cleanTestId && /(?:^|[_-])(?:logout|log_out|signout|sign_out)(?:$|[_-])/i.test(cleanTestId)) return true;
     const rawHref = String(href || '').trim();
     if (rawHref && !rawHref.startsWith('javascript:') && !rawHref.startsWith('#')) {
       try {
@@ -444,6 +445,8 @@
     try {
       const u = new URL(String(currentHref || ''));
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      // Google account switcher iframe lives on ogs.google.com; let service worker use senderTab.url instead
+      if (u.hostname.toLowerCase() === 'ogs.google.com') return '';
       return `${u.origin}/`;
     } catch {
       return '';
@@ -476,29 +479,61 @@
   }
   syncLogoutIsolationPrefs();
 
-  document.addEventListener('click', (e) => {
-    if (!isolateOnLogoutEnabled || profileWindowCount <= 1) return;
-    if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
-    const target = e.target instanceof Element ? e.target : null;
-    if (!target) return;
-    const clickable = target.closest('a[href], button, [role="menuitem"], [role="button"], input[type="submit"]');
-    if (!clickable) return;
-    const matched = isLogoutActionElement({
-      href: clickable.getAttribute('href') || clickable.getAttribute('data-href') || '',
-      text: clickable.textContent || clickable.getAttribute('value') || '',
-      ariaLabel: clickable.getAttribute('aria-label') || clickable.getAttribute('title') || ''
-    });
-    if (!matched) return;
+  function findLogoutTarget(startEl) {
+    if (!(startEl instanceof Element)) return null;
+    const clickable = startEl.closest(
+      'a[href], button, [role="menuitem"], [role="button"], [role="option"], [role="link"], input[type="submit"], [data-testid*="logout" i], [data-testid*="signout" i]'
+    );
+    const candidates = [];
+    if (clickable) candidates.push(clickable);
+    let cur = startEl;
+    for (let depth = 0; cur && depth < 3; depth += 1) {
+      if (!candidates.includes(cur)) candidates.push(cur);
+      cur = cur.parentElement;
+    }
+    for (const el of candidates) {
+      if (isLogoutActionElement({
+        href: el.getAttribute('href') || el.getAttribute('data-href') || '',
+        text: el.textContent || el.getAttribute('value') || '',
+        ariaLabel: el.getAttribute('aria-label') || el.getAttribute('title') || '',
+        testId: el.getAttribute('data-testid') || ''
+      })) {
+        return el;
+      }
+    }
+    return null;
+  }
 
-    // Prevent logging out the shared profile so other open windows keep their sign-in.
-    // Hand this window off to a fresh state-separate profile window at the site's origin.
+  let lastLogoutInterceptAt = 0;
+
+  function triggerIsolatedLogout(e) {
     e.preventDefault();
     e.stopImmediatePropagation();
-    const targetUrl = resolveIsolatedLogoutUrl(window.location.href);
+    const now = Date.now();
+    if (now - lastLogoutInterceptAt < 1000) return;
+    lastLogoutInterceptAt = now;
+    const targetUrl = isTopFrame ? resolveIsolatedLogoutUrl(window.location.href) : '';
     chrome.runtime.sendMessage({
       type: 'EDGIER_ISOLATE_ON_LOGOUT',
       url: targetUrl
     }).catch(() => {});
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!isolateOnLogoutEnabled || profileWindowCount <= 1) return;
+    if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!findLogoutTarget(e.target)) return;
+    triggerIsolatedLogout(e);
+  }, true);
+
+  document.addEventListener('submit', (e) => {
+    if (!isolateOnLogoutEnabled || profileWindowCount <= 1) return;
+    const form = e.target instanceof HTMLFormElement ? e.target : null;
+    if (!form) return;
+    const action = form.getAttribute('action') || '';
+    if (isLogoutActionElement({ href: action })) {
+      triggerIsolatedLogout(e);
+    }
   }, true);
 
   window.__edgierShowIsolatePrompt = showIsolationPrompt;

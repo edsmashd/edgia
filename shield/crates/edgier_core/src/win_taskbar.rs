@@ -182,6 +182,13 @@ mod win32_impl {
             uTimeout: u32,
             lpdwResult: *mut usize,
         ) -> isize;
+        fn GetAsyncKeyState(vKey: i32) -> i16;
+    }
+
+    const VK_LBUTTON: i32 = 0x01;
+
+    fn is_left_mouse_button_down() -> bool {
+        unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
     }
 
     const UOI_NAME: i32 = 2;
@@ -336,6 +343,10 @@ mod win32_impl {
         hicon_small: isize,
         icon_applied_hwnds: &mut HashSet<(isize, u32)>,
     ) {
+        // Fast O(1) skip: never issue cross-process Shell COM / SendMessage RPC on already-stamped HWNDs
+        if icon_applied_hwnds.contains(&(hwnd, pid)) {
+            return;
+        }
         unsafe {
             let mut raw_store: *mut c_void = null_mut();
             let hr = SHGetPropertyStoreForWindow(
@@ -454,8 +465,17 @@ mod win32_impl {
 
         let mut pid_cache: HashMap<u32, bool> = HashMap::new();
         let mut icon_applied_hwnds: HashSet<(isize, u32)> = HashSet::new();
+        let mut first_seen_hwnds: HashMap<isize, std::time::Instant> = HashMap::new();
 
         loop {
+            // Never stamp or send WM_SETICON while the user is actively dragging a tab/window!
+            // Cross-process SHGetPropertyStoreForWindow + SendMessageTimeoutW during WM_ENTERSIZEMOVE
+            // stalls Edge's modal drag loop and causes severe tab tear-off lag.
+            if is_left_mouse_button_down() {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
             let mut candidates: Vec<(isize, u32)> = Vec::new();
             unsafe {
                 let _ = EnumWindows(enum_cb, &mut candidates as *mut Vec<(isize, u32)> as isize);
@@ -465,6 +485,8 @@ mod win32_impl {
             pid_cache.retain(|p, _| active_pids.contains(p));
             let active_hwnds: HashSet<(isize, u32)> = candidates.iter().copied().collect();
             icon_applied_hwnds.retain(|pair| active_hwnds.contains(pair));
+            let active_hwnd_ids: HashSet<isize> = candidates.iter().map(|(h, _)| *h).collect();
+            first_seen_hwnds.retain(|h, _| active_hwnd_ids.contains(h));
 
             let has_unknown_pid = candidates.iter().any(|(_, p)| !pid_cache.contains_key(p));
             if has_unknown_pid {
@@ -474,9 +496,21 @@ mod win32_impl {
                 }
             }
 
+            let now = std::time::Instant::now();
             for (hwnd, pid) in candidates {
                 if !pid_cache.get(&pid).copied().unwrap_or(false) {
                     continue;
+                }
+                if icon_applied_hwnds.contains(&(hwnd, pid)) {
+                    continue;
+                }
+                // Let newly torn-out windows settle for 400ms before stamping taskbar identity
+                let seen_at = *first_seen_hwnds.entry(hwnd).or_insert(now);
+                if now.duration_since(seen_at) < Duration::from_millis(400) {
+                    continue;
+                }
+                if is_left_mouse_button_down() {
+                    break;
                 }
                 ensure_hwnd_stamped(
                     hwnd,
@@ -489,7 +523,7 @@ mod win32_impl {
                 );
             }
 
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(750));
         }
     }
 }

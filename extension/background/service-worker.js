@@ -1171,6 +1171,15 @@ function scheduleAutoSyncPinnedTabs() {
   setTimeout(() => sweepStartupOnboardingTabs(), 1500);
   setTimeout(() => sweepStartupOnboardingTabs(), 4000);
 
+  let windowCountSyncTimer = null;
+  function scheduleSyncProfileWindowCount(delayMs = 350) {
+    if (windowCountSyncTimer) clearTimeout(windowCountSyncTimer);
+    windowCountSyncTimer = setTimeout(() => {
+      windowCountSyncTimer = null;
+      syncProfileWindowCount();
+    }, delayMs);
+  }
+
   if (chrome.windows?.onCreated) {
     chrome.windows.onCreated.addListener((win) => {
       if (win && typeof win.id === 'number') {
@@ -1182,18 +1191,13 @@ function scheduleAutoSyncPinnedTabs() {
           unlockAndRestoreInPrivateSessions(null).catch(() => {});
         }, 400);
       }
-      syncProfileWindowCount();
-  sweepStartupOnboardingTabs();
-  setTimeout(() => sweepStartupOnboardingTabs(), 1500);
-  setTimeout(() => sweepStartupOnboardingTabs(), 4000);
+      // Debounce window-count sync so tearing a tab out into a new window does zero work mid-drag
+      scheduleSyncProfileWindowCount(400);
     });
   }
   if (chrome.windows?.onRemoved) {
     chrome.windows.onRemoved.addListener(() => {
-      syncProfileWindowCount();
-  sweepStartupOnboardingTabs();
-  setTimeout(() => sweepStartupOnboardingTabs(), 1500);
-  setTimeout(() => sweepStartupOnboardingTabs(), 4000);
+      scheduleSyncProfileWindowCount(300);
     });
   }
   if (chrome.webNavigation?.onCreatedNavigationTarget) {
@@ -2025,7 +2029,18 @@ function scheduleAutoSyncPinnedTabs() {
             width: typeof win.width === 'number' ? win.width : null,
             height: typeof win.height === 'number' ? win.height : null
           } : null;
-          const cleanUrl = sanitizeHttpUrlForNewWindow(msg.url || senderTab.url || '');
+          let rawTargetUrl = msg.url || senderTab.url || '';
+          try {
+            const parsed = new URL(rawTargetUrl);
+            if (parsed.hostname.toLowerCase() === 'ogs.google.com' && senderTab.url) {
+              rawTargetUrl = new URL(senderTab.url).origin + '/';
+            } else {
+              rawTargetUrl = `${parsed.origin}/`;
+            }
+          } catch {
+            // Keep rawTargetUrl fallback
+          }
+          const cleanUrl = sanitizeHttpUrlForNewWindow(rawTargetUrl);
           const res = await apiFetch('/v1/accounts/open', {
             method: 'POST',
             body: {
