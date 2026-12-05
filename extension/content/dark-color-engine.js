@@ -305,10 +305,14 @@
 
     const darkInk = { r: 20, g: 22, b: 26, a: 1 };
     const lightInk = { r: 228, g: 231, b: 236, a: 1 };
+    const pureWhite = { r: 255, g: 255, b: 255, a: 1 };
     const { L, C, h } = rgbToOklch(fg.r, fg.g, fg.b);
     const crDarkMax = contrastRatio(darkInk, bg);
     const crLightMax = contrastRatio(lightInk, bg);
-    const goLight = crLightMax >= crDarkMax;
+    const crWhiteMax = contrastRatio(pureWhite, bg);
+    // Prefer halation-free #e4e7ec on dark surfaces; step up to #ffffff on mid-luminance saturated brand surfaces when needed to meet WCAG 2.1 AA
+    const bestLight = crLightMax >= minContrast ? lightInk : (crWhiteMax > crLightMax ? pureWhite : lightInk);
+    const goLight = Math.max(crLightMax, crWhiteMax) >= crDarkMax;
 
     if (C >= 0.045) {
       const limitL = goLight ? 0.94 : 0.16;
@@ -334,7 +338,7 @@
       // Relax chroma along exact hue h while maintaining theme legibility
       let cLo = 0.008;
       let cHi = C;
-      let bestC = goLight ? lightInk : darkInk;
+      let bestC = goLight ? bestLight : darkInk;
       for (let step = 0; step < 10; step++) {
         const cMid = (cLo + cHi) * 0.5;
         const cand = oklchToRgb(goLight ? 0.915 : 0.19, cMid, h);
@@ -348,7 +352,7 @@
       return formatRgba(bestC.r, bestC.g, bestC.b, 1);
     }
 
-    const chosen = goLight ? lightInk : darkInk;
+    const chosen = goLight ? bestLight : darkInk;
     return formatRgba(chosen.r, chosen.g, chosen.b, 1);
   }
 
@@ -921,12 +925,15 @@
   function estimateGradientEffectiveBg(bgImageStr) {
     if (typeof bgImageStr !== 'string' || !/gradient\(/i.test(bgImageStr)) return null;
     const tokens = extractColorTokens(bgImageStr);
-    // Also capture named colors like white / ivory / aliceblue inside gradients
+    // Also capture named colors like white / ivory / aliceblue / transparent inside gradients
     const namedMatches = bgImageStr.match(NAMED_REGEX) || [];
     for (const nm of namedMatches) {
       const p = parseCssColor(nm);
       if (p) tokens.push(p);
     }
+    // Partial/underline gradients (e.g. linear-gradient(transparent calc(100% - 2px), #ff1423 2px))
+    // are decorative overlays, NOT opaque backgrounds — let caller resolve the true parent surface.
+    if (tokens.some((p) => p.a <= 0.05)) return null;
     const visible = tokens.filter((p) => p.a >= 0.25);
     if (!visible.length) return null;
     const baseDark = { r: 21, g: 23, b: 27, a: 1 };
@@ -971,9 +978,41 @@
     return C < 0.045 && L < 0.42;
   }
 
+  function transformColorWithVarAlpha(value, role) {
+    // Handle modern CSS / Tailwind v3+ colors with literal channels and var() alpha:
+    // e.g. rgb(255 255 255 / var(--tw-bg-opacity)), rgba(17, 24, 39, var(--tw-text-opacity)), hsl(220 14% 96% / var(--op))
+    if (typeof value !== 'string' || !/\bvar\(/i.test(value)) return value;
+    let out = value.replace(
+      /\b(rgba?)\(\s*([\d.]+%?)\s*[,\s]\s*([\d.]+%?)\s*[,\s]\s*([\d.]+%?)\s*(?:\/|,)\s*(var\([^)]+\))\s*\)/gi,
+      (match, _fn, c1, c2, c3, varAlpha) => {
+        const r = parseRgbChannel(c1);
+        const g = parseRgbChannel(c2);
+        const b = parseRgbChannel(c3);
+        if ([r, g, b].some(Number.isNaN)) return match;
+        const transformed = parseCssColor(transformColorToken(`rgb(${r}, ${g}, ${b})`, role));
+        if (!transformed) return match;
+        return `rgb(${transformed.r} ${transformed.g} ${transformed.b} / ${varAlpha})`;
+      }
+    );
+    out = out.replace(
+      /\b(hsla?)\(\s*([\d.]+(?:deg|rad|grad|turn)?)\s*[,\s]\s*([\d.]+%)\s*[,\s]\s*([\d.]+%)\s*(?:\/|,)\s*(var\([^)]+\))\s*\)/gi,
+      (match, _fn, hStr, sStr, lStr, varAlpha) => {
+        const h = parseAngleDeg(hStr);
+        const s = parseFloat(sStr);
+        const l = parseFloat(lStr);
+        if ([h, s, l].some(Number.isNaN)) return match;
+        const { r, g, b } = hslToRgb(h, s, l);
+        const transformed = parseCssColor(transformColorToken(`rgb(${r}, ${g}, ${b})`, role));
+        if (!transformed) return match;
+        return `rgb(${transformed.r} ${transformed.g} ${transformed.b} / ${varAlpha})`;
+      }
+    );
+    return out;
+  }
+
   function transformCssValue(value, role = 'surface') {
     if (typeof value !== 'string' || !value.trim()) return value;
-    const trimmed = value.trim();
+    const trimmed = transformColorWithVarAlpha(value.trim(), role);
 
     if (role === 'surface' && /gradient\(/i.test(trimmed)) {
       if (isChromaticGradient(trimmed)) {

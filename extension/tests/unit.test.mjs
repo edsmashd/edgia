@@ -1017,6 +1017,20 @@ test('Perceptual OKLCH Dark Engine: gradients, urls, vars, shadows, custom props
   assert.match(varPreserved, /^var\(--surface-bg,/);
   assert.doesNotMatch(varPreserved, /#ffffff/);
 
+  // Tailwind v3+ literal RGB/HSL with var() alpha channel transforms channels while preserving var() alpha
+  const twBg = transformCssValue('rgb(255 255 255 / var(--tw-bg-opacity))', 'surface');
+  assert.match(twBg, /^rgb\(\d+\s+\d+\s+\d+\s*\/\s*var\(--tw-bg-opacity\)\)$/);
+  assert.doesNotMatch(twBg, /255\s+255\s+255/);
+  const twFg = transformCssValue('rgb(17 24 39 / var(--tw-text-opacity))', 'foreground');
+  assert.match(twFg, /^rgb\(\d+\s+\d+\s+\d+\s*\/\s*var\(--tw-text-opacity\)\)$/);
+  assert.doesNotMatch(twFg, /17\s+24\s+39/);
+
+  // Mid-luminance brand surface falls back to #ffffff when #e4e7ec falls shy of 4.5:1
+  const brandBlue = { r: 21, g: 112, b: 174, a: 1 };
+  const brandFg = ensureReadableForeground({ r: 228, g: 231, b: 236, a: 1 }, brandBlue, 4.7);
+  assert.equal(brandFg, '#ffffff');
+  assert.ok(contrastRatio(parseCssColor(brandFg), brandBlue) >= 4.5);
+
   const shadow = transformShadowValue('0 4px 12px rgba(0, 0, 0, 0.08)');
   assert.match(shadow, /rgba\(4, 6, 11,/);
 
