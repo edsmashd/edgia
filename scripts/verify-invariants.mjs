@@ -209,6 +209,33 @@ check('perf_pass4_lock', () => {
   return `DNR=${rules.length} rules + CDN tunnel + deferred dark-mode rescue locked`;
 });
 
+// 9. Dark Mode WCAG 2.1 AA (ISO/IEC 40500) Permanent Enforcement
+await checkAsync('dark_mode_wcag_aa_enforcement', async () => {
+  const darkJs = fs.readFileSync(path.join(REPO, 'extension', 'content', 'dark-exclude.js'), 'utf8');
+  if (/Math\.min\([^,]+,\s*250\)/.test(darkJs)) {
+    throw new Error('dark-exclude.js regressed to 250-element cap that abandons main page contrast rescue');
+  }
+  if (!darkJs.includes('createTreeWalker') || !darkJs.includes('evaluateElementContrast')) {
+    throw new Error('dark-exclude.js missing full-page TreeWalker + container-first WCAG contrast rescue');
+  }
+  const engineMod = await import(pathToFileURL(path.join(REPO, 'extension', 'content', 'dark-color-engine.js')).href);
+  const eng = engineMod.default || globalThis.__edgierDarkColor;
+  for (const tok of ['--color-base', '--color-emphasized', '--color-subtle', '--bs-body-color', '--md-sys-color-on-surface', '--card-foreground']) {
+    if (eng.inferCustomPropRole(tok) !== 'foreground') {
+      throw new Error(`Design-system foreground token ${tok} not classified as foreground`);
+    }
+  }
+  const darkSurface = eng.parseCssColor(eng.transformSurfaceColor('#ffffff'));
+  for (const hex of ['#202122', '#000000', '#54595d', '#3366cc']) {
+    const fg = eng.parseCssColor(eng.transformForegroundColor(hex));
+    const cr = eng.contrastRatio(fg, darkSurface);
+    if (cr < 4.5) {
+      throw new Error(`Foreground ${hex} failed WCAG 2.1 AA contrast (${cr.toFixed(2)}:1 < 4.5:1)`);
+    }
+  }
+  return 'WCAG 2.1 AA contrast >= 4.5:1 + design-system tokens + full-page chunked rescue verified';
+});
+
 const passed = results.filter((r) => r.ok).length;
 const total = results.length;
 const rate = +(passed / total).toFixed(4);

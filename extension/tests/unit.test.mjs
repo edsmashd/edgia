@@ -958,8 +958,49 @@ test('Perceptual OKLCH Dark Engine: preserves vivid brand accents, elevates surf
 
   // Strict custom prop role inference: does not scramble generic brand/palette tokens
   assert.equal(inferCustomPropRole('--color-brand'), null);
+  assert.equal(inferCustomPropRole('--color-blue-500'), null);
   assert.equal(inferCustomPropRole('--color-background-container'), 'surface');
+  assert.equal(inferCustomPropRole('--background-color-base'), 'surface');
+  assert.equal(inferCustomPropRole('--background-color-neutral-subtle'), 'surface');
+  assert.equal(inferCustomPropRole('--border-color-base'), 'border');
+  assert.equal(inferCustomPropRole('--border-color-subtle'), 'border');
   assert.equal(inferCustomPropRole('--search-global-typeahead-bg'), 'surface');
+
+  // International design-system foreground tokens (Wikimedia Codex, Bootstrap 5, Material 3, Fluent 2, shadcn/Radix)
+  const fgTokens = [
+    '--color-base',
+    '--color-emphasized',
+    '--color-subtle',
+    '--color-disabled',
+    '--color-progressive',
+    '--color-visited',
+    '--bs-body-color',
+    '--bs-heading-color',
+    '--bs-emphasis-color',
+    '--md-sys-color-on-surface',
+    '--md-sys-color-on-background',
+    '--colorNeutralForeground1',
+    '--card-foreground',
+    '--popover-foreground',
+    '--header-text-color'
+  ];
+  for (const tok of fgTokens) {
+    assert.equal(inferCustomPropRole(tok), 'foreground', `Expected ${tok} to infer as foreground`);
+  }
+
+  // CSS Color 4 computed format parsing: color(srgb r g b / a)
+  const srgbParsed = parseCssColor('color(srgb 0.125 0.129 0.133)');
+  assert.ok(srgbParsed && Math.abs(srgbParsed.r - 32) <= 1 && Math.abs(srgbParsed.g - 33) <= 1 && Math.abs(srgbParsed.b - 34) <= 1);
+
+  // WCAG 2.1 AA (ISO/IEC 40500) compliance: every Wikipedia Codex light-mode text token must hit >= 4.5:1 on dark card & canvas
+  const codexInks = ['#202122', '#000000', '#54595d', '#72777d', '#3366cc', '#795cb2', '#d73333'];
+  for (const ink of codexInks) {
+    const lifted = parseCssColor(transformForegroundColor(ink));
+    const crCard = contrastRatio(lifted, cardSurface);
+    const crCanvas = contrastRatio(lifted, pageCanvas);
+    assert.ok(crCard >= 4.5, `Codex ink ${ink} -> ${transformForegroundColor(ink)} failed WCAG AA on card (${crCard.toFixed(2)}:1)`);
+    assert.ok(crCanvas >= 4.5, `Codex ink ${ink} -> ${transformForegroundColor(ink)} failed WCAG AA on canvas (${crCanvas.toFixed(2)}:1)`);
+  }
 });
 
 test('Perceptual OKLCH Dark Engine: gradients, urls, vars, shadows, custom props, and native-dark detection', () => {

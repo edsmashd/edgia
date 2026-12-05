@@ -502,6 +502,36 @@
       return { r, g, b, a };
     }
 
+    if (fn === 'color') {
+      // CSS Color 4 computed format: color(srgb r g b / a) or color(srgb-linear r g b / a)
+      const slashParts = body.split('/');
+      const parts = slashParts[0].trim().split(/\s+/);
+      if (parts.length < 4) return null;
+      const space = parts[0].toLowerCase();
+      if (space === 'srgb' || space === 'srgb-linear') {
+        const parseUnit = (tok) => {
+          const t = String(tok).trim();
+          const num = parseFloat(t);
+          if (!Number.isFinite(num)) return NaN;
+          return t.endsWith('%') ? num / 100 : num;
+        };
+        const c1 = parseUnit(parts[1]);
+        const c2 = parseUnit(parts[2]);
+        const c3 = parseUnit(parts[3]);
+        if ([c1, c2, c3].some(Number.isNaN)) return null;
+        const a = slashParts.length > 1 ? parseAlphaToken(slashParts[1]) : 1;
+        if (space === 'srgb-linear') {
+          return { r: linearToSrgb(c1), g: linearToSrgb(c2), b: linearToSrgb(c3), a };
+        }
+        return {
+          r: clamp(Math.round(c1 * 255), 0, 255),
+          g: clamp(Math.round(c2 * 255), 0, 255),
+          b: clamp(Math.round(c3 * 255), 0, 255),
+          a
+        };
+      }
+    }
+
     return null;
   }
 
@@ -995,13 +1025,45 @@
   function inferCustomPropRole(propName) {
     if (typeof propName !== 'string') return null;
     const name = propName.toLowerCase();
-    // Strict semantic token matching (Material 3 / Fluent 2 / ArtDeco / Cloudscape):
-    // Never blindly mutate raw brand/palette/generic --color-* tokens.
+    // Strict semantic token matching (Material 3 / Fluent 2 / Codex / Bootstrap / Primer / shadcn):
+    // Never blindly mutate raw brand/palette tokens (e.g. --color-brand, --color-blue-500).
     if (/(shadow|drop-shadow)/.test(name)) return 'shadow';
-    if (/(bg|background|surface|canvas|container|card|panel|popover|modal|drawer|header|nav|sidebar|typeahead|input)/.test(name)) {
+
+    // 1. Material 3 / W3C "on-*" tokens are ALWAYS foreground ink placed on top of a surface
+    if (/(?:^|-)on-(?:surface|background|primary|secondary|tertiary|error|warning|info|success|container|canvas|card|dark|light)(?:$|-)/.test(name)) {
+      return 'foreground';
+    }
+
+    const hasExplicitSurfaceWord = /(?:^|-)(?:bg|background|surface|canvas)(?:$|-)/.test(name);
+    const hasExplicitBorderWord = /(?:^|-)(?:border|stroke|divider|ring|outline|sep|hairline)(?:$|-)/.test(name);
+
+    // 2. Explicit foreground/text tokens (e.g. --card-foreground, --popover-foreground, --header-text-color)
+    // take precedence over generic container words (card/popover/header/input), but NOT over --background-* or --border-*
+    if (!hasExplicitSurfaceWord && !hasExplicitBorderWord) {
+      if (/(?:^|-)(?:fg|foreground|fgcolor|text|ink|font|title|heading|label|muted|caption|placeholder|link|subtitle|copy|icon)(?:$|-)/.test(name)) {
+        return 'foreground';
+      }
+      // Wikimedia Codex, Bootstrap 5, Fluent 2 semantic foreground tokens (e.g. --color-base, --color-subtle, --bs-body-color)
+      if (/(?:^|-)color-(?:base|emphasized|emphasis|subtle|muted|disabled|progressive|destructive|visited|inverted|content|body|default|neutral-foreground)(?:$|-)/.test(name)) {
+        return 'foreground';
+      }
+      if (/neutralforeground/.test(name)) {
+        return 'foreground';
+      }
+      if (/(?:^|-)(?:body|heading|emphasis|secondary|tertiary)-color(?:$|-)/.test(name)) {
+        return 'foreground';
+      }
+    }
+
+    // 3. Surfaces (including --background-color-base, --background-color-neutral-subtle, --card-bg, etc.)
+    if (hasExplicitSurfaceWord || /(bg|background|surface|canvas|container|card|panel|popover|modal|drawer|header|nav|sidebar|typeahead|input)/.test(name)) {
       return 'surface';
     }
-    if (/(border|stroke|divider|ring|outline|sep|hairline)/.test(name)) return 'border';
+    // 4. Borders (including --border-color-base, --border-color-subtle, etc.)
+    if (hasExplicitBorderWord || /(border|stroke|divider|ring|outline|sep|hairline)/.test(name)) {
+      return 'border';
+    }
+    // 5. Fallback foreground match
     if (/(fg|text|ink|font|title|heading|label|muted|caption|placeholder|link|subtitle|copy|icon)/.test(name)) {
       return 'foreground';
     }

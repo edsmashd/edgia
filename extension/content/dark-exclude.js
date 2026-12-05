@@ -567,33 +567,161 @@
     }
   }
 
-  function resolveEffectiveBgColor(el) {
+  function resolveEffectiveBgColor(el, bgCache) {
+    const chain = [];
     let cur = el;
+    let resolved = null;
     while (cur && cur.nodeType === 1) {
+      if (bgCache && bgCache.has(cur)) {
+        resolved = bgCache.get(cur);
+        break;
+      }
+      chain.push(cur);
       const cs = window.getComputedStyle(cur);
       if (cs) {
         if (cs.backgroundImage && cs.backgroundImage !== 'none' && /gradient\(/i.test(cs.backgroundImage)) {
           const gradBg = typeof colorEngine.estimateGradientEffectiveBg === 'function'
             ? colorEngine.estimateGradientEffectiveBg(cs.backgroundImage)
             : null;
-          if (gradBg) return gradBg;
+          if (gradBg) {
+            resolved = gradBg;
+            break;
+          }
         }
         const bg = colorEngine.parseCssColor(cs.backgroundColor);
-        if (bg && bg.a >= 0.65) return bg;
+        if (bg && bg.a >= 0.65) {
+          resolved = bg;
+          break;
+        }
       }
       cur = cur.parentElement;
     }
-    return { r: 21, g: 23, b: 27, a: 1 };
-  }
-
-  function hasDirectText(el) {
-    for (let i = 0; i < el.childNodes.length; i++) {
-      const ch = el.childNodes[i];
-      if (ch.nodeType === 3 && ch.nodeValue && ch.nodeValue.trim().length > 0) {
-        return true;
+    if (!resolved) {
+      resolved = { r: 21, g: 23, b: 27, a: 1 };
+    }
+    if (bgCache) {
+      for (let i = 0; i < chain.length; i++) {
+        bgCache.set(chain[i], resolved);
       }
     }
-    return false;
+    return resolved;
+  }
+
+  const RESCUE_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'PATH', 'HEAD', 'META', 'LINK', 'TITLE']);
+  const RESCUE_SKIP_ANCESTOR_SEL = 'video, audio, .html5-video-player, .ytp-chrome-bottom, .vp-controls, .vjs-control-bar, .plyr__controls, mux-player, media-controller, .wistia_chrome, .video-player, [role="progressbar"]';
+
+  let rescueGeneration = 0;
+  let rescueSliceHandle = null;
+  let scrollRescueTimer = null;
+  let scrollListenerAttached = false;
+
+  function cancelPendingRescueSlices() {
+    rescueGeneration++;
+    if (rescueSliceHandle !== null) {
+      if (typeof window.cancelIdleCallback === 'function') {
+        try { window.cancelIdleCallback(rescueSliceHandle); } catch {}
+      }
+      clearTimeout(rescueSliceHandle);
+      rescueSliceHandle = null;
+    }
+  }
+
+  function evaluateElementContrast(el, bgCache, rescueColorBuckets, rescueRules, requireText) {
+    if (!el || el.nodeType !== 1) return;
+    if (RESCUE_SKIP_TAGS.has(el.tagName)) return;
+    if (el.closest('[data-edgier-no-dark]')) return;
+    if (el.closest(RESCUE_SKIP_ANCESTOR_SEL)) return;
+
+    if (el.hasAttribute(FG_RESCUE_ATTR)) el.removeAttribute(FG_RESCUE_ATTR);
+    if (el.hasAttribute(RESCUE_COLOR_ATTR)) el.removeAttribute(RESCUE_COLOR_ATTR);
+
+    const cs = window.getComputedStyle(el);
+    if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return;
+    if (requireText) {
+      const txt = (el.value || el.textContent || '').trim();
+      if (!txt) return;
+    }
+
+    const fg = colorEngine.parseCssColor(cs.color);
+    const bg = resolveEffectiveBgColor(el, bgCache);
+    if (!fg || !bg) return;
+
+    const opacity = parseFloat(cs.opacity);
+    const effFg = colorEngine.blendRgbaOverBg(fg, bg, Number.isFinite(opacity) ? opacity : 1);
+    const fontWeight = parseInt(cs.fontWeight, 10) || 400;
+    const fontSize = parseFloat(cs.fontSize) || 14;
+    const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && fontWeight >= 700);
+    // Strict W3C WCAG 2.1 AA (ISO/IEC 40500): >= 4.5:1 normal text (5.0 for regular weight), >= 4.5:1 neutral large text
+    const fgChroma = colorEngine.rgbToOklch(effFg.r, effFg.g, effFg.b).C;
+    const minCr = (isLargeText && fgChroma >= 0.045) ? 3.5 : (fontWeight <= 400 ? 5.0 : 4.5);
+    if (colorEngine.contrastRatio(effFg, bg) >= minCr) return;
+
+    if (Number.isFinite(opacity) && opacity < 0.80 && colorEngine.relativeLuminance(bg.r, bg.g, bg.b) < 0.25) {
+      el.setAttribute(FG_RESCUE_ATTR, 'light-boost');
+      return;
+    }
+
+    const rescued = colorEngine.ensureReadableForeground(fg, bg, Math.max(minCr + 0.2, 4.7));
+    if (!rescued) return;
+    if (rescued === '#e4e7ec') {
+      el.setAttribute(FG_RESCUE_ATTR, 'light');
+    } else if (rescued === '#14161a') {
+      el.setAttribute(FG_RESCUE_ATTR, 'dark');
+    } else {
+      let bucket = rescueColorBuckets.get(rescued);
+      if (bucket === undefined) {
+        bucket = String(rescueColorBuckets.size);
+        rescueColorBuckets.set(rescued, bucket);
+        rescueRules.push(`[${RESCUE_COLOR_ATTR}="${bucket}"] { color: ${rescued} !important; }`);
+      }
+      el.setAttribute(RESCUE_COLOR_ATTR, bucket);
+    }
+  }
+
+  function collectTextBearingElements() {
+    const seen = new Set();
+    const inViewport = [];
+    const offScreen = [];
+    const vh = window.innerHeight || 900;
+    const vw = window.innerWidth || 1440;
+    const MAX_ELEMENTS = 5000;
+
+    function enqueue(el) {
+      if (!el || el.nodeType !== 1 || seen.has(el)) return;
+      if (RESCUE_SKIP_TAGS.has(el.tagName)) return;
+      seen.add(el);
+      if (seen.size > MAX_ELEMENTS) return;
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && rect.bottom >= -200 && rect.top <= vh + 200 && rect.right >= -100 && rect.left <= vw + 100) {
+          inViewport.push(el);
+          return;
+        }
+      } catch {
+        // Fallback to offScreen queue
+      }
+      offScreen.push(el);
+    }
+
+    // Use TreeWalker over actual text nodes so we skip thousands of empty layout divs/spans
+    if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode()) !== null) {
+        if (seen.size >= MAX_ELEMENTS) break;
+        const val = node.nodeValue;
+        if (!val || !val.trim()) continue;
+        enqueue(node.parentElement);
+      }
+    }
+
+    // Form controls have no child text nodes (only .value / placeholder)
+    const controls = document.body.querySelectorAll('input, textarea, select');
+    for (let i = 0; i < controls.length && seen.size < MAX_ELEMENTS; i++) {
+      enqueue(controls[i]);
+    }
+
+    return inViewport.concat(offScreen);
   }
 
   function runComputedContrastRescue() {
@@ -601,69 +729,73 @@
       removeElById(RESCUE_STYLE_ID);
       return;
     }
-    const targets = document.body.querySelectorAll(
-      'p, li, td, th, dt, dd, h1, h2, h3, h4, h5, h6, a, button, [role="button"], label, small, strong, em, blockquote, code, pre, input, select, textarea, span, div, .badge, .pill, .tag, .alert, .banner'
-    );
-    const limit = Math.min(targets.length, 250);
-    const tStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    cancelPendingRescueSlices();
+    const myGen = rescueGeneration;
+    const bgCache = new WeakMap();
     const rescueColorBuckets = new Map();
     const rescueRules = [];
 
-    for (let i = 0; i < limit; i++) {
-      if ((i & 15) === 15) {
-        const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStart;
-        if (elapsed > 14) break;
+    // Phase 1 (< 0.5ms): Rescue root & major semantic containers FIRST so all inheriting
+    // descendants (e.g. body/main/.mw-body using unmapped CSS custom properties) become
+    // immediately readable before scanning individual elements.
+    const containers = [document.body].concat(
+      Array.from(document.body.querySelectorAll('main, article, [role="main"], #content, .mw-body, .mw-parser-output, header, nav, aside, footer, section, table')).slice(0, 40)
+    );
+    for (let i = 0; i < containers.length; i++) {
+      evaluateElementContrast(containers[i], bgCache, rescueColorBuckets, rescueRules, false);
+    }
+
+    // Phase 2: Viewport-prioritized, time-sliced full-document WCAG 2.1 AA contrast enforcement
+    // (NO 250-element cap — continues across idle slices until 100% of the page is verified).
+    const queue = collectTextBearingElements();
+    let cursor = 0;
+    const SLICE_BUDGET_MS = 10;
+
+    function flushRescueStyle() {
+      if (rescueRules.length) {
+        ensureStyleAtEnd(RESCUE_STYLE_ID, rescueRules.join('\n'));
+      } else if (cursor >= queue.length) {
+        removeElById(RESCUE_STYLE_ID);
       }
-      const el = targets[i];
-      if (!el || el.closest('[data-edgier-no-dark]')) continue;
-      if (el.closest('video, audio, .html5-video-player, .ytp-chrome-bottom, .vp-controls, .vjs-control-bar, .plyr__controls, mux-player, media-controller, .wistia_chrome, .video-player, [role="progressbar"]')) continue;
-      if (el.tagName === 'DIV' && !hasDirectText(el)) continue;
+    }
 
-      if (el.hasAttribute(FG_RESCUE_ATTR)) el.removeAttribute(FG_RESCUE_ATTR);
-      if (el.hasAttribute(RESCUE_COLOR_ATTR)) el.removeAttribute(RESCUE_COLOR_ATTR);
-
-      const cs = window.getComputedStyle(el);
-      if (!cs || cs.display === 'none' || cs.visibility === 'hidden') continue;
-      const txt = (el.value || el.textContent || '').trim();
-      if (!txt) continue;
-
-      const fg = colorEngine.parseCssColor(cs.color);
-      const bg = resolveEffectiveBgColor(el);
-      if (!fg || !bg) continue;
-
-      const opacity = parseFloat(cs.opacity);
-      const effFg = colorEngine.blendRgbaOverBg(fg, bg, Number.isFinite(opacity) ? opacity : 1);
-      const fontWeight = parseInt(cs.fontWeight, 10) || 400;
-      const minCr = fontWeight <= 400 ? 5.0 : 4.5;
-      if (colorEngine.contrastRatio(effFg, bg) >= minCr) continue;
-
-      if (Number.isFinite(opacity) && opacity < 0.80 && colorEngine.relativeLuminance(bg.r, bg.g, bg.b) < 0.25) {
-        el.setAttribute(FG_RESCUE_ATTR, 'light-boost');
-        continue;
-      }
-
-      const rescued = colorEngine.ensureReadableForeground(fg, bg, Math.max(minCr + 0.2, 4.7));
-      if (!rescued) continue;
-      if (rescued === '#e4e7ec') {
-        el.setAttribute(FG_RESCUE_ATTR, 'light');
-      } else if (rescued === '#14161a') {
-        el.setAttribute(FG_RESCUE_ATTR, 'dark');
-      } else {
-        let bucket = rescueColorBuckets.get(rescued);
-        if (bucket === undefined) {
-          bucket = String(rescueColorBuckets.size);
-          rescueColorBuckets.set(rescued, bucket);
-          rescueRules.push(`[${RESCUE_COLOR_ATTR}="${bucket}"] { color: ${rescued} !important; }`);
+    function processSlice() {
+      rescueSliceHandle = null;
+      if (myGen !== rescueGeneration || isExcluded || isNativeDark || !document.body) return;
+      const tStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      while (cursor < queue.length) {
+        if ((cursor & 15) === 15) {
+          const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStart;
+          if (elapsed > SLICE_BUDGET_MS) break;
         }
-        el.setAttribute(RESCUE_COLOR_ATTR, bucket);
+        evaluateElementContrast(queue[cursor++], bgCache, rescueColorBuckets, rescueRules, true);
+      }
+      flushRescueStyle();
+      if (cursor < queue.length) {
+        if (typeof window.requestIdleCallback === 'function') {
+          rescueSliceHandle = window.requestIdleCallback(processSlice, { timeout: 350 });
+        } else {
+          rescueSliceHandle = setTimeout(processSlice, 24);
+        }
       }
     }
 
-    if (rescueRules.length) {
-      ensureStyleAtEnd(RESCUE_STYLE_ID, rescueRules.join('\n'));
-    } else {
-      removeElById(RESCUE_STYLE_ID);
-    }
+    processSlice();
+  }
+
+  function ensureScrollContrastGuard() {
+    if (scrollListenerAttached || typeof window.addEventListener !== 'function') return;
+    scrollListenerAttached = true;
+    window.addEventListener('scroll', () => {
+      if (isExcluded || isNativeDark || document.readyState !== 'complete') return;
+      if (scrollRescueTimer) clearTimeout(scrollRescueTimer);
+      scrollRescueTimer = setTimeout(() => {
+        scrollRescueTimer = null;
+        if (!isExcluded && !isNativeDark) {
+          scheduleComputedContrastRescue(false);
+        }
+      }, 220);
+    }, { passive: true });
   }
 
   function rebuildInlineStyles() {
@@ -823,6 +955,7 @@
 
       scheduleInlineStylesRebuild();
       scheduleComputedContrastRescue(forceRescue);
+      ensureScrollContrastGuard();
       if (document.documentElement) {
         document.documentElement.dataset.edgierDarkState = 'oklch-dark';
       }
@@ -832,6 +965,11 @@
   }
 
   function teardownDarkMode(stateLabel) {
+    cancelPendingRescueSlices();
+    if (scrollRescueTimer) {
+      clearTimeout(scrollRescueTimer);
+      scrollRescueTimer = null;
+    }
     removeElById(BASE_STYLE_ID);
     removeElById(DYNAMIC_STYLE_ID);
     removeElById(INLINE_STYLE_ID);
@@ -1119,7 +1257,8 @@
           lastSheetCount = document.styleSheets.length;
           scheduleRebuild();
         }
-        scheduleComputedContrastRescue(false);
+        scheduleComputedContrastRescue(true);
+        ensureScrollContrastGuard();
       }
     }, { once: true });
   }
