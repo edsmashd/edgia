@@ -185,8 +185,19 @@
       const target = (typeof e.composedPath === 'function' ? e.composedPath()[0] : null) || e.target;
       if (!target || target.tagName !== 'INPUT') return;
       const inputType = String(target.type || '').toLowerCase();
-      if (inputType === 'password' || (target.form && target.form.querySelector('input[type="password"]'))) {
+      if (inputType === 'password') {
         scheduleScan();
+        return;
+      }
+      if (inputType === 'email' || inputType === 'text' || inputType === 'tel' || !inputType) {
+        const scope =
+          target.form ||
+          target.closest?.('[role="dialog"], [role="form"], dialog, section, main') ||
+          target.parentElement?.parentElement ||
+          (typeof target.getRootNode === 'function' ? target.getRootNode() : null);
+        if (scope && typeof scope.querySelector === 'function' && scope.querySelector('input[type="password"]')) {
+          scheduleScan();
+        }
       }
     }, true);
   }

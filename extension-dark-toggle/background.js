@@ -18,17 +18,19 @@ function hostFromUrl(urlStr) {
 async function hydrateLightHostsCache(force = false) {
   if (cacheHydrated && !force) return cachedLightHosts;
   if (hydratePromise && !force) return hydratePromise;
+  const genAtStart = toggleGeneration;
   hydratePromise = (async () => {
     try {
       const res = await chrome.storage.local.get(['lightModeHosts']).catch(() => ({}));
-      const list = Array.isArray(res?.lightModeHosts) ? res.lightModeHosts : [];
-      cachedLightHosts = new Set(list.map((h) => String(h).toLowerCase()));
+      if (genAtStart === toggleGeneration) {
+        const list = Array.isArray(res?.lightModeHosts) ? res.lightModeHosts : [];
+        cachedLightHosts = new Set(list.map((h) => String(h).toLowerCase()));
+      }
       cacheHydrated = true;
     } catch {
       cacheHydrated = true;
     }
     // Reconcile with Companion asynchronously after initial tab startup settles
-    const genAtStart = toggleGeneration;
     setTimeout(async () => {
       try {
         const resp = await chrome.runtime.sendMessage(COMPANION_ID, {
@@ -174,6 +176,7 @@ chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
       if (host) {
         if (isLight) cachedLightHosts.add(host);
         else cachedLightHosts.delete(host);
+        chrome.storage.local.set({ lightModeHosts: Array.from(cachedLightHosts) }).catch(() => {});
       }
       await syncIcon(msg.tabId, isLight, host, true);
       sendResponse({ ok: true });

@@ -1197,7 +1197,7 @@
     }, 450);
   }
 
-  const COLOR_STYLE_PROP_RE = /(?:color|background|border|outline|shadow|fill|stroke)/i;
+  const COLOR_STYLE_PROP_RE = /(?:color|background|border|outline|shadow|fill|stroke|display|visibility|opacity)/i;
   const IGNORED_MUTATION_ANCESTOR_SEL = 'video, audio, .html5-video-player, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls, [role="progressbar"], [role="slider"]';
 
   function startObserver() {
@@ -1216,6 +1216,7 @@
             const rawStyle = m.target?.getAttribute?.('style') || '';
             if (!COLOR_STYLE_PROP_RE.test(rawStyle)) continue;
           }
+          domVersion++;
           shouldRebuild = true;
           break;
         }
