@@ -24,6 +24,7 @@ import {
   computeGoogleAuthUserRedirect,
   computeMissingStartupPinnedUrls,
   shouldAutoPersistPinnedSet,
+  shouldEagerLoadPinnedTab,
   isGoogleMeetCallUrl,
   isTrackerCookie,
   evaluateBackgroundInPrivateTab,
@@ -1614,6 +1615,37 @@ test('shouldKeepInCurrentTab prevents forced new tabs unless user explicitly req
       targetUrl: 'https://example.org/article',
       currentUrl: 'https://news.example.com/'
     }),
+    false
+  );
+});
+
+test('Pinned Tabs Eager Preload: wakes unloaded or discarded background http(s) pinned tabs only', () => {
+  assert.equal(
+    shouldEagerLoadPinnedTab({ id: 1, pinned: true, incognito: false, active: false, status: 'unloaded', url: 'https://mail.google.com/mail/u/0/' }),
+    true
+  );
+  assert.equal(
+    shouldEagerLoadPinnedTab({ id: 2, pinned: true, incognito: false, active: false, discarded: true, status: 'complete', url: 'https://calendar.google.com/' }),
+    true
+  );
+  assert.equal(
+    shouldEagerLoadPinnedTab({ id: 3, pinned: true, incognito: false, active: false, status: 'complete', discarded: false, url: 'https://mail.google.com/' }),
+    false
+  );
+  assert.equal(
+    shouldEagerLoadPinnedTab({ id: 4, pinned: true, incognito: false, active: true, status: 'unloaded', url: 'https://mail.google.com/' }),
+    false
+  );
+  assert.equal(
+    shouldEagerLoadPinnedTab({ id: 5, pinned: false, incognito: false, active: false, status: 'unloaded', url: 'https://mail.google.com/' }),
+    false
+  );
+  assert.equal(
+    shouldEagerLoadPinnedTab({ id: 6, pinned: true, incognito: true, active: false, status: 'unloaded', url: 'https://mail.google.com/' }),
+    false
+  );
+  assert.equal(
+    shouldEagerLoadPinnedTab({ id: 7, pinned: true, incognito: false, active: false, status: 'unloaded', url: 'edge://settings' }),
     false
   );
 });

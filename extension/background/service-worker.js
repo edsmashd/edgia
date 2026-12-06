@@ -67,6 +67,19 @@ export function shouldAutoPersistPinnedSet(remainingNormalTabs, pinnedUrls) {
   return Array.isArray(remainingNormalTabs) && remainingNormalTabs.length > 0;
 }
 
+/**
+ * Pure predicate deciding whether a pinned tab should be eagerly loaded/woken
+ * in the background so it is ready immediately without reloading on click.
+ */
+export function shouldEagerLoadPinnedTab(tab) {
+  if (!tab || typeof tab.id !== 'number') return false;
+  if (tab.pinned !== true || tab.incognito === true) return false;
+  if (tab.active === true) return false;
+  const rawUrl = String(tab.pendingUrl || tab.url || '').trim();
+  if (!/^https?:\/\//i.test(rawUrl)) return false;
+  return tab.discarded === true || tab.status === 'unloaded';
+}
+
 const BUILTIN_GOOGLE_HOSTS = new Set([
   ...DEFAULT_GOOGLE_SERVICES,
   'youtube.com',
@@ -868,6 +881,9 @@ async function syncMeetPriorityState() {
 const recentDetachedTabs = new Map();
 const recentCreatedWindows = new Map();
 const knownPinnedTabIds = new Set();
+const eagerPreloadedPinnedTabIds = new Set();
+const pinnedTabLastWakeAt = new Map();
+const PINNED_WAKE_COOLDOWN_MS = 30000;
 let knownPinnedTabIdsHydrated = false;
 if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
   chrome.tabs.query({ pinned: true }).then((tabs) => {
@@ -1096,9 +1112,15 @@ function registerServiceWorkerListeners() {
   }
 
   runBootOnce();
+  // Immediately preload & protect restored pinned tabs so clicking them is instant
+  setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 250);
+  setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 1800);
 
   chrome.runtime.onStartup.addListener(() => {
     lastBrowserStartupAt = Date.now();
+    protectPinnedTabsInMemory({ preloadUnloaded: true });
+    setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 700);
+    setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 2000);
     setTimeout(() => sweepStartupOnboardingTabs(), 1500);
     setTimeout(() => sweepStartupOnboardingTabs(), 4000);
     runBootOnce({ openMissingPinned: true });
@@ -1145,7 +1167,19 @@ function scheduleAutoSyncPinnedTabs() {
     chrome.tabs.onCreated.addListener(async (tab) => {
       try {
         if (!tab || tab.id == null) return;
-        if (tab.pinned) knownPinnedTabIds.add(tab.id);
+        if (tab.pinned) {
+          knownPinnedTabIds.add(tab.id);
+          if (!tab.incognito) {
+            if (tab.autoDiscardable !== false) {
+              chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+            }
+            if (shouldEagerLoadPinnedTab(tab) && !eagerPreloadedPinnedTabIds.has(tab.id)) {
+              eagerPreloadedPinnedTabIds.add(tab.id);
+              pinnedTabLastWakeAt.set(tab.id, Date.now());
+              chrome.tabs.reload?.(tab.id)?.catch?.(() => {});
+            }
+          }
+        }
         const rawTabUrl = String(tab.pendingUrl || tab.url || '').trim();
         if (isStartupExtensionOnboardingTab({
           url: rawTabUrl,
@@ -1214,6 +1248,17 @@ function scheduleAutoSyncPinnedTabs() {
         chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
       } else if (info.pinned === false) {
         knownPinnedTabIds.delete(tabId);
+        eagerPreloadedPinnedTabIds.delete(tabId);
+        pinnedTabLastWakeAt.delete(tabId);
+      }
+      if (tab?.pinned && !tab.incognito && (info.discarded === true || info.status === 'unloaded') && shouldEagerLoadPinnedTab(tab)) {
+        const now = Date.now();
+        const lastWake = pinnedTabLastWakeAt.get(tabId) || 0;
+        if (now - lastWake >= PINNED_WAKE_COOLDOWN_MS) {
+          pinnedTabLastWakeAt.set(tabId, now);
+          chrome.tabs.update?.(tabId, { autoDiscardable: false })?.catch?.(() => {});
+          chrome.tabs.reload?.(tabId)?.catch?.(() => {});
+        }
       }
       if (!tab?.incognito && ('pinned' in info || (tab?.pinned && info.url))) {
         scheduleAutoSyncPinnedTabs();
@@ -1235,6 +1280,8 @@ function scheduleAutoSyncPinnedTabs() {
       clearBlankWatcher(tabId);
       allowedNewTabIds.delete(tabId);
       recentDetachedTabs.delete(tabId);
+      eagerPreloadedPinnedTabIds.delete(tabId);
+      pinnedTabLastWakeAt.delete(tabId);
       if (meetQosActive) {
         setTimeout(() => syncMeetPriorityState(), 200);
       }
@@ -2405,16 +2452,40 @@ async function getStartupPinnedUrls() {
   return DEFAULT_STARTUP_PINNED_URLS;
 }
 
-async function protectPinnedTabsInMemory() {
+async function protectPinnedTabsInMemory({ preloadUnloaded = false } = {}) {
   if (!chrome.tabs?.query) return 0;
   let protectedCount = 0;
   try {
     const tabs = await chrome.tabs.query({ pinned: true });
+    const toPreload = [];
     for (const t of tabs) {
       protectedCount += 1;
-      if (t.id && t.autoDiscardable !== false) {
-        await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
+      if (t.id) {
+        knownPinnedTabIds.add(t.id);
+        if (t.autoDiscardable !== false) {
+          await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
+        }
+        if (preloadUnloaded && shouldEagerLoadPinnedTab(t) && !eagerPreloadedPinnedTabIds.has(t.id)) {
+          toPreload.push(t);
+        }
       }
+    }
+    if (toPreload.length > 0) {
+      const preloadUrls = toPreload
+        .map((t) => String(t.pendingUrl || t.url || '').trim())
+        .filter((u) => /^https?:\/\//i.test(u));
+      if (preloadUrls.length > 0) {
+        apiFetch('/v1/preconnect', { method: 'POST', body: { urls: preloadUrls } }).catch(() => {});
+      }
+      toPreload.forEach((t, idx) => {
+        eagerPreloadedPinnedTabIds.add(t.id);
+        pinnedTabLastWakeAt.set(t.id, Date.now());
+        // Gently stagger reloads (60ms apart) so all pinned tabs load immediately in parallel without UI stutter
+        setTimeout(() => {
+          chrome.tabs.update?.(t.id, { autoDiscardable: false })?.catch?.(() => {});
+          chrome.tabs.reload?.(t.id)?.catch?.(() => {});
+        }, idx * 60);
+      });
     }
   } catch {
     // Ignore window teardown races
@@ -2450,7 +2521,7 @@ async function ensureStartupPinnedTabs({ openMissing = false } = {}) {
       // Ignore startup window lookup errors
     }
   }
-  const protectedCount = await protectPinnedTabsInMemory();
+  const protectedCount = await protectPinnedTabsInMemory({ preloadUnloaded: true });
   return { count: urls.length, opened, protectedCount };
 }
 
