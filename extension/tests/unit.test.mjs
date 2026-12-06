@@ -26,6 +26,7 @@ import {
   shouldAutoPersistPinnedSet,
   shouldEagerLoadPinnedTab,
   selectPinnedTabsForPreload,
+  isBlankWindowLaunch,
   isGoogleMeetCallUrl,
   isTrackerCookie,
   evaluateBackgroundInPrivateTab,
@@ -1658,6 +1659,19 @@ test('Pinned Tabs Eager Preload: wakes unloaded or discarded background http(s) 
     { id: 13, index: 2, pinned: true, incognito: false, active: true, status: 'unloaded', url: 'https://x.com/' }
   ], new Set([11]));
   assert.deepEqual(queue.map((t) => t.id), [10, 12]);
+  assert.equal(
+    isBlankWindowLaunch([
+      { id: 1, incognito: false, url: 'chrome-extension://ednpmdiblmigkopkilpfnmmokcdpeiin/newtab/newtab.html?blank=1' }
+    ]),
+    true
+  );
+  assert.equal(
+    isBlankWindowLaunch([
+      { id: 1, incognito: false, url: 'chrome-extension://ednpmdiblmigkopkilpfnmmokcdpeiin/newtab/newtab.html?blank=1' },
+      { id: 2, incognito: false, url: 'https://mail.google.com/' }
+    ]),
+    false
+  );
 });
 
 test('dnr-adblock-rules.json uses strict valid MV3 ResourceType values and never blocks main_frame', () => {

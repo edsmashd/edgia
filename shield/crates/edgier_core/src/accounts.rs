@@ -180,20 +180,50 @@ pub fn resolve_edge_executable() -> Option<PathBuf> {
     None
 }
 
+fn find_repo_root_from_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for ancestor in exe.ancestors() {
+        if ancestor.join("extension").join("manifest.json").is_file() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
 pub fn spawn_isolated_account_window(
     profile_root: &Path,
     account: &AccountProfile,
     url: Option<&str>,
     bounds: Option<&WindowBounds>,
 ) -> anyhow::Result<()> {
+    const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
     let edge_exe = resolve_edge_executable()
         .ok_or_else(|| anyhow::anyhow!("Microsoft Edge (msedge.exe) executable not found"))?;
+    let proxy_port = crate::paths::proxy_port_from_env();
     let mut cmd = Command::new(&edge_exe);
     cmd.arg(format!("--user-data-dir={}", profile_root.display()))
         .arg(format!("--profile-directory={}", account.profile_dir))
+        .arg("--enable-gpu-rasterization")
+        .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
+        .arg(format!("--proxy-bypass-list={DEFAULT_BYPASS_LIST}"))
+        .arg("--enable-features=PlatformHEVCDecoderSupport")
+        .arg("--disable-features=BackgroundVideoTrackOptimization,msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--new-window");
+
+    if let Some(repo_root) = find_repo_root_from_exe() {
+        let mut ext_dirs = Vec::new();
+        for rel in ["extension", "extension-dark-toggle", "extension-close-tab"] {
+            let dir = repo_root.join(rel);
+            if dir.is_dir() {
+                ext_dirs.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        if !ext_dirs.is_empty() {
+            cmd.arg(format!("--load-extension={}", ext_dirs.join(",")));
+        }
+    }
 
     if let Some(b) = bounds {
         if let (Some(left), Some(top)) = (b.left, b.top) {

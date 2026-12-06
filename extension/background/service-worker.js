@@ -95,6 +95,17 @@ export function selectPinnedTabsForPreload(tabs, alreadyPreloadedIds = null) {
     .sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
 }
 
+/**
+ * Returns true when Edgia was explicitly cold-launched via the taskbar "Blank Window" action
+ * (single clean newtab with ?blank=1), so startup pinned-tab restore & preload are skipped.
+ */
+export function isBlankWindowLaunch(tabs) {
+  const normal = (Array.isArray(tabs) ? tabs : []).filter((t) => t && !t.incognito);
+  if (normal.length !== 1) return false;
+  const raw = String(normal[0].pendingUrl || normal[0].url || '').trim().toLowerCase();
+  return raw.includes('/newtab/newtab.html') && raw.includes('blank=1');
+}
+
 const BUILTIN_GOOGLE_HOSTS = new Set([
   ...DEFAULT_GOOGLE_SERVICES,
   'youtube.com',
@@ -2567,6 +2578,11 @@ function schedulePhase2PinnedPreload() {
   phase2PinnedPreloadPromise = (async () => {
     // Phase 1: Wait until Edgia shell & active tab have finished loading first
     await waitForBrowserAndActiveTabReady({ maxWaitMs: 3500, settleMs: 400 });
+    const currentTabs = await chrome.tabs?.query?.({}).catch(() => []);
+    if (isBlankWindowLaunch(currentTabs)) {
+      phase2PinnedPreloadStarted = true;
+      return;
+    }
     phase2PinnedPreloadStarted = true;
     // Phase 2: Load unloaded pinned tabs cleanly 2-at-a-time in the background
     await protectPinnedTabsInMemory({ preloadUnloaded: true });
@@ -2616,6 +2632,9 @@ async function ensureStartupPinnedTabs({ openMissing = false } = {}) {
   if (openMissing && urls.length > 0 && chrome.tabs?.query) {
     try {
       const allTabs = await chrome.tabs.query({});
+      if (isBlankWindowLaunch(allTabs)) {
+        return { count: urls.length, opened: 0, protectedCount: 0 };
+      }
       const normalWin = (await chrome.windows?.getAll?.({ windowTypes: ['normal'] }))?.find((w) => !w.incognito);
       const winId = normalWin?.id ?? allTabs.find((t) => !t.incognito)?.windowId;
       const missing = computeMissingStartupPinnedUrls(allTabs, urls);

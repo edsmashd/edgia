@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod jumplist;
 mod taskbar;
 
 use std::collections::HashSet;
@@ -14,6 +15,43 @@ use std::time::{Duration, Instant};
 const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
 const DEFAULT_ENABLE_FEATURES: &str = "PlatformHEVCDecoderSupport";
 const DEFAULT_DISABLE_FEATURES: &str = "BackgroundVideoTrackOptimization,msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages";
+const BLANK_WINDOW_URL: &str = "chrome-extension://ednpmdiblmigkopkilpfnmmokcdpeiin/newtab/newtab.html?blank=1";
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchMode {
+    Normal,
+    BlankWindow,
+    IsolatedWindow,
+    InPrivate,
+    RefreshJumpList,
+    OpenTargets(Vec<String>),
+    PassThrough,
+}
+
+fn parse_launch_mode(args: &[String]) -> LaunchMode {
+    if args.is_empty() {
+        return LaunchMode::Normal;
+    }
+    if args.len() == 1 {
+        let a = args[0].as_str();
+        if a.eq_ignore_ascii_case("--blank-window") {
+            return LaunchMode::BlankWindow;
+        }
+        if a.eq_ignore_ascii_case("--isolated-window") {
+            return LaunchMode::IsolatedWindow;
+        }
+        if a.eq_ignore_ascii_case("--inprivate") {
+            return LaunchMode::InPrivate;
+        }
+        if a.eq_ignore_ascii_case("--refresh-jumplist") {
+            return LaunchMode::RefreshJumpList;
+        }
+    }
+    if let Some(targets) = extract_open_targets(args) {
+        return LaunchMode::OpenTargets(targets);
+    }
+    LaunchMode::PassThrough
+}
 
 #[cfg(windows)]
 #[link(name = "shell32")]
@@ -188,7 +226,52 @@ fn shield_is_healthy_any_desktop() -> bool {
         .unwrap_or(false)
 }
 
-fn try_fast_cold_launch(targets: &[String]) -> bool {
+fn ensure_shield_running_on_default_desktop(repo_root: &Path) -> bool {
+    if shield_is_healthy_on_default_desktop() {
+        return true;
+    }
+    if shield_is_healthy_any_desktop() {
+        // Shield running on non-Default desktop: let edgier-launch.ps1 handle cross-desktop restart cleanly
+        return false;
+    }
+    let shield_exe = repo_root
+        .join("shield")
+        .join("target")
+        .join("release")
+        .join("edgier-shield.exe");
+    if !shield_exe.is_file() {
+        return false;
+    }
+    let mut shield_cmd = Command::new(&shield_exe);
+    if let Some(parent) = shield_exe.parent() {
+        shield_cmd.current_dir(parent);
+    }
+    shield_cmd
+        .env("EDGIER_PROXY_PORT", "18420")
+        .env("EDGIER_API_PORT", "18421")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        shield_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if shield_cmd.spawn().is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if shield_is_healthy_on_default_desktop() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    false
+}
+
+fn try_fast_cold_launch(targets: &[String], extra_edge_flags: &[&str]) -> bool {
     if env::var_os("EDGIER_DATA_DIR").is_some() {
         return false;
     }
@@ -209,56 +292,17 @@ fn try_fast_cold_launch(targets: &[String]) -> bool {
         return false;
     }
 
-    let shield_exe = repo_root
-        .join("shield")
-        .join("target")
-        .join("release")
-        .join("edgier-shield.exe");
     let ext_main = repo_root.join("extension");
-    if !shield_exe.is_file() || !ext_main.is_dir() {
+    if !ext_main.is_dir() {
         return false;
     }
 
     // 1. Purge stale SW cache natively (0.2ms) if extension version bumped and no Edgia Edge is running
     purge_stale_sw_cache_if_bumped(&repo_root, &profile_dir);
 
-    // 2. Ensure edgier-shield.exe is running on Default desktop natively (~30-80ms vs ~5000ms PowerShell)
-    if !shield_is_healthy_on_default_desktop() {
-        if shield_is_healthy_any_desktop() {
-            // Shield running on non-Default desktop: let edgier-launch.ps1 handle cross-desktop restart cleanly
-            return false;
-        }
-        let mut shield_cmd = Command::new(&shield_exe);
-        if let Some(parent) = shield_exe.parent() {
-            shield_cmd.current_dir(parent);
-        }
-        shield_cmd
-            .env("EDGIER_PROXY_PORT", "18420")
-            .env("EDGIER_API_PORT", "18421")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            shield_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if shield_cmd.spawn().is_err() {
-            return false;
-        }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if shield_is_healthy_on_default_desktop() {
-                ready = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        if !ready {
-            return false;
-        }
+    // 2. Ensure edgier-shield.exe is running on Default desktop natively
+    if !ensure_shield_running_on_default_desktop(&repo_root) {
+        return false;
     }
 
     // 3. Spawn msedge.exe immediately with exact Edgia flags and extensions
@@ -280,7 +324,13 @@ fn try_fast_cold_launch(targets: &[String]) -> bool {
         .arg(format!("--proxy-bypass-list={}", DEFAULT_BYPASS_LIST))
         .arg(format!("--load-extension={}", ext_dirs.join(",")))
         .arg(format!("--enable-features={}", DEFAULT_ENABLE_FEATURES))
-        .arg(format!("--disable-features={}", DEFAULT_DISABLE_FEATURES))
+        .arg(format!("--disable-features={}", DEFAULT_DISABLE_FEATURES));
+
+    for flag in extra_edge_flags {
+        edge_cmd.arg(flag);
+    }
+
+    edge_cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -290,6 +340,86 @@ fn try_fast_cold_launch(targets: &[String]) -> bool {
     }
 
     edge_cmd.spawn().is_ok()
+}
+
+fn try_fast_edge_flags_in_running_edgier(extra_flags: &[&str], targets: &[String]) -> bool {
+    if env::var_os("EDGIER_DATA_DIR").is_some() {
+        return false;
+    }
+    if !shield_is_healthy_on_default_desktop() || !taskbar::has_visible_edgier_window() {
+        return false;
+    }
+    let Some(edge_exe) = resolve_edge_executable() else {
+        return false;
+    };
+    let Some(local_app_data) = env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let profile_dir = PathBuf::from(local_app_data).join("Edgier").join("profile");
+
+    let mut cmd = Command::new(&edge_exe);
+    cmd.arg(format!("--user-data-dir={}", profile_dir.display()));
+    for flag in extra_flags {
+        cmd.arg(flag);
+    }
+    if !targets.is_empty() {
+        cmd.arg("--").args(targets);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    cmd.spawn().is_ok()
+}
+
+fn try_open_isolated_window() -> bool {
+    if env::var_os("EDGIER_DATA_DIR").is_some() {
+        return false;
+    }
+    let Some(repo_root) = find_repo_root() else {
+        return false;
+    };
+    let Some(local_app_data) = env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let data_dir = PathBuf::from(local_app_data).join("Edgier");
+    let profile_dir = data_dir.join("profile");
+    purge_stale_sw_cache_if_bumped(&repo_root, &profile_dir);
+
+    if !ensure_shield_running_on_default_desktop(&repo_root) {
+        return false;
+    }
+
+    let token_path = data_dir.join("auth.token");
+    let Ok(token_raw) = fs::read_to_string(&token_path) else {
+        return false;
+    };
+    let token = token_raw.trim();
+    if token.is_empty() {
+        return false;
+    }
+
+    let body = r#"{"create_new":true}"#;
+    let req = format!(
+        "POST /v1/accounts/open HTTP/1.1\r\nHost: 127.0.0.1:18421\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let addr = SocketAddr::from(([127, 0, 0, 1], 18421));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_secs(3));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    if stream.read_to_string(&mut resp).is_err() {
+        return false;
+    }
+    let status_line = resp.lines().next().unwrap_or("");
+    status_line.starts_with("HTTP/1.") && status_line.contains(" 200")
 }
 
 fn resolve_edge_executable() -> Option<PathBuf> {
@@ -363,35 +493,79 @@ fn main() {
     set_app_id();
 
     let forwarded: Vec<String> = env::args().skip(1).collect();
+    let mode = parse_launch_mode(&forwarded);
+
+    if mode == LaunchMode::RefreshJumpList {
+        let ok = jumplist::register_edgier_jumplist();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
     let skip_stamping = forwarded.iter().any(|arg| {
         arg.eq_ignore_ascii_case("-StartupBoost") || arg.eq_ignore_ascii_case("-DryRun")
     });
+    if !skip_stamping {
+        let _ = jumplist::register_edgier_jumplist();
+    }
     let before_hwnds = if skip_stamping {
         HashSet::new()
     } else {
         taskbar::list_visible_chrome_hwnds()
     };
 
-    if forwarded.is_empty() && try_fast_new_window_in_running_edgier() {
-        taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
-        return;
-    }
-
-    if let Some(ref targets) = extract_open_targets(&forwarded) {
-        if try_fast_open_in_running_edgier(targets) {
-            return;
-        }
-        if try_fast_cold_launch(targets) {
-            if !skip_stamping {
+    match mode {
+        LaunchMode::Normal => {
+            if try_fast_new_window_in_running_edgier() {
                 taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+                return;
             }
-            return;
+            if try_fast_cold_launch(&[], &[]) {
+                if !skip_stamping {
+                    taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+                }
+                return;
+            }
         }
-    } else if forwarded.is_empty() && try_fast_cold_launch(&[]) {
-        if !skip_stamping {
-            taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+        LaunchMode::BlankWindow => {
+            let blank_target = vec![BLANK_WINDOW_URL.to_string()];
+            if try_fast_edge_flags_in_running_edgier(&["--new-window"], &blank_target)
+                || try_fast_cold_launch(&blank_target, &["--new-window"])
+            {
+                if !skip_stamping {
+                    taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+                }
+                return;
+            }
         }
-        return;
+        LaunchMode::IsolatedWindow => {
+            if try_open_isolated_window() {
+                if !skip_stamping {
+                    taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+                }
+                return;
+            }
+        }
+        LaunchMode::InPrivate => {
+            if try_fast_edge_flags_in_running_edgier(&["--inprivate"], &[])
+                || try_fast_cold_launch(&[], &["--inprivate"])
+            {
+                if !skip_stamping {
+                    taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+                }
+                return;
+            }
+        }
+        LaunchMode::OpenTargets(ref targets) => {
+            if try_fast_open_in_running_edgier(targets) {
+                return;
+            }
+            if try_fast_cold_launch(targets, &[]) {
+                if !skip_stamping {
+                    taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+                }
+                return;
+            }
+        }
+        LaunchMode::RefreshJumpList | LaunchMode::PassThrough => {}
     }
 
     let Some(script) = find_launch_script() else {
@@ -449,7 +623,35 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_manifest_version, extract_open_targets, is_health_body_default_desktop};
+    use super::{
+        extract_manifest_version, extract_open_targets, is_health_body_default_desktop,
+        parse_launch_mode, LaunchMode,
+    };
+
+    #[test]
+    fn parse_launch_mode_routes_jumplist_flags() {
+        assert_eq!(parse_launch_mode(&[]), LaunchMode::Normal);
+        assert_eq!(
+            parse_launch_mode(&["--blank-window".to_string()]),
+            LaunchMode::BlankWindow
+        );
+        assert_eq!(
+            parse_launch_mode(&["--isolated-window".to_string()]),
+            LaunchMode::IsolatedWindow
+        );
+        assert_eq!(
+            parse_launch_mode(&["--inprivate".to_string()]),
+            LaunchMode::InPrivate
+        );
+        assert_eq!(
+            parse_launch_mode(&["--refresh-jumplist".to_string()]),
+            LaunchMode::RefreshJumpList
+        );
+        assert_eq!(
+            parse_launch_mode(&["-DryRun".to_string()]),
+            LaunchMode::PassThrough
+        );
+    }
 
     #[test]
     fn extract_manifest_version_parses_standard_json() {
