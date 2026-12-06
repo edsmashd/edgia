@@ -71,6 +71,10 @@ export function shouldAutoPersistPinnedSet(remainingNormalTabs, pinnedUrls) {
  * Pure predicate deciding whether a pinned tab should be eagerly loaded/woken
  * in the background so it is ready immediately without reloading on click.
  */
+/**
+ * Pure predicate deciding whether a pinned tab should be eagerly loaded/woken
+ * in the background so it is ready immediately without reloading on click.
+ */
 export function shouldEagerLoadPinnedTab(tab) {
   if (!tab || typeof tab.id !== 'number') return false;
   if (tab.pinned !== true || tab.incognito === true) return false;
@@ -78,6 +82,17 @@ export function shouldEagerLoadPinnedTab(tab) {
   const rawUrl = String(tab.pendingUrl || tab.url || '').trim();
   if (!/^https?:\/\//i.test(rawUrl)) return false;
   return tab.discarded === true || tab.status === 'unloaded';
+}
+
+/**
+ * Pure selector returning unloaded/discarded background http(s) pinned tabs
+ * sorted by tab index for deterministic Phase 2 background preloading.
+ */
+export function selectPinnedTabsForPreload(tabs, alreadyPreloadedIds = null) {
+  const skip = alreadyPreloadedIds instanceof Set ? alreadyPreloadedIds : null;
+  return (Array.isArray(tabs) ? tabs : [])
+    .filter((t) => shouldEagerLoadPinnedTab(t) && (!skip || !skip.has(t.id)))
+    .sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
 }
 
 const BUILTIN_GOOGLE_HOSTS = new Set([
@@ -884,6 +899,8 @@ const knownPinnedTabIds = new Set();
 const eagerPreloadedPinnedTabIds = new Set();
 const pinnedTabLastWakeAt = new Map();
 const PINNED_WAKE_COOLDOWN_MS = 30000;
+let phase2PinnedPreloadStarted = false;
+let phase2PinnedPreloadPromise = null;
 let knownPinnedTabIdsHydrated = false;
 if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
   chrome.tabs.query({ pinned: true }).then((tabs) => {
@@ -1112,15 +1129,16 @@ function registerServiceWorkerListeners() {
   }
 
   runBootOnce();
-  // Immediately preload & protect restored pinned tabs so clicking them is instant
-  setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 250);
-  setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 1800);
+  // Two-phase startup:
+  // Phase 1: protect pinned tabs (autoDiscardable=false only, zero reloads) so Edgia + active tab load first at 100% speed.
+  // Phase 2: once the active tab finishes loading, preload unloaded pinned tabs cleanly 2-at-a-time in the background.
+  protectPinnedTabsInMemory({ preloadUnloaded: false });
+  schedulePhase2PinnedPreload();
 
   chrome.runtime.onStartup.addListener(() => {
     lastBrowserStartupAt = Date.now();
-    protectPinnedTabsInMemory({ preloadUnloaded: true });
-    setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 700);
-    setTimeout(() => protectPinnedTabsInMemory({ preloadUnloaded: true }), 2000);
+    protectPinnedTabsInMemory({ preloadUnloaded: false });
+    schedulePhase2PinnedPreload();
     setTimeout(() => sweepStartupOnboardingTabs(), 1500);
     setTimeout(() => sweepStartupOnboardingTabs(), 4000);
     runBootOnce({ openMissingPinned: true });
@@ -1171,9 +1189,11 @@ function scheduleAutoSyncPinnedTabs() {
           knownPinnedTabIds.add(tab.id);
           if (!tab.incognito) {
             if (tab.autoDiscardable !== false) {
-              chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+              chrome.tabs.update?.(tab.id, { autoDiscardable: false })?.catch?.(() => {});
             }
-            if (shouldEagerLoadPinnedTab(tab) && !eagerPreloadedPinnedTabIds.has(tab.id)) {
+            // Only reload newly-created unloaded pinned tabs AFTER Phase 2 has started
+            // so initial browser & active-tab boot is never slowed down by a pinned-tab stampede
+            if (phase2PinnedPreloadStarted && shouldEagerLoadPinnedTab(tab) && !eagerPreloadedPinnedTabIds.has(tab.id)) {
               eagerPreloadedPinnedTabIds.add(tab.id);
               pinnedTabLastWakeAt.set(tab.id, Date.now());
               chrome.tabs.reload?.(tab.id)?.catch?.(() => {});
@@ -1251,7 +1271,7 @@ function scheduleAutoSyncPinnedTabs() {
         eagerPreloadedPinnedTabIds.delete(tabId);
         pinnedTabLastWakeAt.delete(tabId);
       }
-      if (tab?.pinned && !tab.incognito && (info.discarded === true || info.status === 'unloaded') && shouldEagerLoadPinnedTab(tab)) {
+      if (phase2PinnedPreloadStarted && tab?.pinned && !tab.incognito && (info.discarded === true || info.status === 'unloaded') && shouldEagerLoadPinnedTab(tab)) {
         const now = Date.now();
         const lastWake = pinnedTabLastWakeAt.get(tabId) || 0;
         if (now - lastWake >= PINNED_WAKE_COOLDOWN_MS) {
@@ -2452,40 +2472,134 @@ async function getStartupPinnedUrls() {
   return DEFAULT_STARTUP_PINNED_URLS;
 }
 
+async function waitForTabLoadOrTimeout(tabId, timeoutMs = 4500) {
+  if (typeof tabId !== 'number' || !chrome.tabs?.onUpdated) {
+    await new Promise((r) => setTimeout(r, Math.min(timeoutMs, 500)));
+    return;
+  }
+  const current = await chrome.tabs.get?.(tabId).catch(() => null);
+  if (!current || (current.status === 'complete' && !current.discarded)) {
+    return;
+  }
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { chrome.tabs.onUpdated.removeListener(onUpd); } catch {}
+      try { chrome.tabs.onRemoved?.removeListener(onRem); } catch {}
+      resolve();
+    };
+    const onUpd = (id, changeInfo) => {
+      if (id === tabId && changeInfo.status === 'complete') finish();
+    };
+    const onRem = (id) => {
+      if (id === tabId) finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpd);
+    chrome.tabs.onRemoved?.addListener(onRem);
+  });
+}
+
+async function waitForBrowserAndActiveTabReady({ maxWaitMs = 3500, settleMs = 400 } = {}) {
+  if (!chrome.tabs?.query) return;
+  try {
+    // Allow session restore to attach the active window briefly if SW started before tabs appeared
+    let activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+    if (!activeTabs.length) {
+      await new Promise((r) => setTimeout(r, 350));
+      activeTabs = await chrome.tabs.query({ active: true }).catch(() => []);
+    }
+    const primary = activeTabs.find((t) => !t.incognito) || activeTabs[0];
+    if (primary && typeof primary.id === 'number' && primary.status !== 'complete') {
+      await waitForTabLoadOrTimeout(primary.id, maxWaitMs);
+    }
+    if (settleMs > 0) {
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
+  } catch {
+    // Never block Phase 2 preload on transient window errors
+  }
+}
+
+async function runControlledPinnedPreloadQueue({ concurrency = 2, perTabTimeoutMs = 4500, slotGapMs = 120 } = {}) {
+  if (!chrome.tabs?.query) return 0;
+  const allPinned = await chrome.tabs.query({ pinned: true }).catch(() => []);
+  const queue = selectPinnedTabsForPreload(allPinned, eagerPreloadedPinnedTabIds);
+  if (!queue.length) return 0;
+
+  const preloadUrls = queue
+    .map((t) => String(t.pendingUrl || t.url || '').trim())
+    .filter((u) => /^https?:\/\//i.test(u));
+  if (preloadUrls.length > 0) {
+    apiFetch('/v1/preconnect', { method: 'POST', body: { urls: preloadUrls } }).catch(() => {});
+  }
+
+  let cursor = 0;
+  let loaded = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, queue.length));
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const candidate = queue[cursor++];
+      if (!candidate || typeof candidate.id !== 'number') continue;
+      if (eagerPreloadedPinnedTabIds.has(candidate.id)) continue;
+      const fresh = await chrome.tabs.get?.(candidate.id).catch(() => null);
+      if (!fresh || !shouldEagerLoadPinnedTab(fresh)) continue;
+      eagerPreloadedPinnedTabIds.add(fresh.id);
+      pinnedTabLastWakeAt.set(fresh.id, Date.now());
+      await chrome.tabs.update?.(fresh.id, { autoDiscardable: false })?.catch?.(() => {});
+      await chrome.tabs.reload?.(fresh.id)?.catch?.(() => {});
+      loaded += 1;
+      await waitForTabLoadOrTimeout(fresh.id, perTabTimeoutMs);
+      if (slotGapMs > 0 && cursor < queue.length) {
+        await new Promise((r) => setTimeout(r, slotGapMs));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return loaded;
+}
+
+function schedulePhase2PinnedPreload() {
+  if (phase2PinnedPreloadPromise) return phase2PinnedPreloadPromise;
+  phase2PinnedPreloadPromise = (async () => {
+    // Phase 1: Wait until Edgia shell & active tab have finished loading first
+    await waitForBrowserAndActiveTabReady({ maxWaitMs: 3500, settleMs: 400 });
+    phase2PinnedPreloadStarted = true;
+    // Phase 2: Load unloaded pinned tabs cleanly 2-at-a-time in the background
+    await protectPinnedTabsInMemory({ preloadUnloaded: true });
+    // One gentle follow-up pass for secondary windows restored slightly later
+    setTimeout(() => {
+      protectPinnedTabsInMemory({ preloadUnloaded: true }).catch(() => {});
+    }, 1500);
+  })().catch(() => {});
+  return phase2PinnedPreloadPromise;
+}
+
 async function protectPinnedTabsInMemory({ preloadUnloaded = false } = {}) {
   if (!chrome.tabs?.query) return 0;
   let protectedCount = 0;
   try {
     const tabs = await chrome.tabs.query({ pinned: true });
-    const toPreload = [];
+    const preconnectUrls = [];
     for (const t of tabs) {
       protectedCount += 1;
       if (t.id) {
         knownPinnedTabIds.add(t.id);
         if (t.autoDiscardable !== false) {
-          await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
+          await chrome.tabs.update?.(t.id, { autoDiscardable: false })?.catch?.(() => {});
         }
-        if (preloadUnloaded && shouldEagerLoadPinnedTab(t) && !eagerPreloadedPinnedTabIds.has(t.id)) {
-          toPreload.push(t);
-        }
+        const u = String(t.pendingUrl || t.url || '').trim();
+        if (/^https?:\/\//i.test(u)) preconnectUrls.push(u);
       }
     }
-    if (toPreload.length > 0) {
-      const preloadUrls = toPreload
-        .map((t) => String(t.pendingUrl || t.url || '').trim())
-        .filter((u) => /^https?:\/\//i.test(u));
-      if (preloadUrls.length > 0) {
-        apiFetch('/v1/preconnect', { method: 'POST', body: { urls: preloadUrls } }).catch(() => {});
-      }
-      toPreload.forEach((t, idx) => {
-        eagerPreloadedPinnedTabIds.add(t.id);
-        pinnedTabLastWakeAt.set(t.id, Date.now());
-        // Gently stagger reloads (60ms apart) so all pinned tabs load immediately in parallel without UI stutter
-        setTimeout(() => {
-          chrome.tabs.update?.(t.id, { autoDiscardable: false })?.catch?.(() => {});
-          chrome.tabs.reload?.(t.id)?.catch?.(() => {});
-        }, idx * 60);
-      });
+    if (preconnectUrls.length > 0 && !preloadUnloaded) {
+      apiFetch('/v1/preconnect', { method: 'POST', body: { urls: preconnectUrls } }).catch(() => {});
+    }
+    if (preloadUnloaded) {
+      await runControlledPinnedPreloadQueue({ concurrency: 2, perTabTimeoutMs: 4500, slotGapMs: 120 });
     }
   } catch {
     // Ignore window teardown races
@@ -2521,7 +2635,7 @@ async function ensureStartupPinnedTabs({ openMissing = false } = {}) {
       // Ignore startup window lookup errors
     }
   }
-  const protectedCount = await protectPinnedTabsInMemory({ preloadUnloaded: true });
+  const protectedCount = await protectPinnedTabsInMemory({ preloadUnloaded: phase2PinnedPreloadStarted });
   return { count: urls.length, opened, protectedCount };
 }
 

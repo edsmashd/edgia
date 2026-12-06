@@ -4,11 +4,16 @@ mod taskbar;
 
 use std::collections::HashSet;
 use std::env;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
+const DEFAULT_ENABLE_FEATURES: &str = "PlatformHEVCDecoderSupport";
+const DEFAULT_DISABLE_FEATURES: &str = "BackgroundVideoTrackOptimization,msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages";
 
 #[cfg(windows)]
 #[link(name = "shell32")]
@@ -28,15 +33,64 @@ fn set_app_id() {
 #[cfg(not(windows))]
 fn set_app_id() {}
 
-fn find_launch_script() -> Option<PathBuf> {
+fn find_repo_root() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     for ancestor in exe.ancestors() {
-        let candidate = ancestor.join("launcher").join("edgier-launch.ps1");
-        if candidate.is_file() {
-            return Some(candidate);
+        if ancestor.join("launcher").join("edgier-launch.ps1").is_file() {
+            return Some(ancestor.to_path_buf());
         }
     }
     None
+}
+
+fn find_launch_script() -> Option<PathBuf> {
+    Some(find_repo_root()?.join("launcher").join("edgier-launch.ps1"))
+}
+
+fn extract_manifest_version(manifest_json: &str) -> Option<String> {
+    let idx = manifest_json.find("\"version\"")?;
+    let rest = &manifest_json[idx + "\"version\"".len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let end_quote = after_quote.find('"')?;
+    let ver = after_quote[..end_quote].trim();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver.to_string())
+    }
+}
+
+fn purge_stale_sw_cache_if_bumped(repo_root: &Path, profile_dir: &Path) {
+    let manifest_path = repo_root.join("extension").join("manifest.json");
+    let profile_default = profile_dir.join("Default");
+    if !manifest_path.is_file() || !profile_default.is_dir() {
+        return;
+    }
+    let Ok(raw_manifest) = fs::read_to_string(&manifest_path) else {
+        return;
+    };
+    let Some(ext_ver) = extract_manifest_version(&raw_manifest) else {
+        return;
+    };
+    let stamp_path = profile_default.join("sw-version.stamp");
+    let prev_ver = fs::read_to_string(&stamp_path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if ext_ver == prev_ver {
+        return;
+    }
+    if taskbar::is_edgier_profile_edge_running() {
+        return;
+    }
+    let sw_cache = profile_default.join("Service Worker");
+    if sw_cache.exists() {
+        let _ = fs::remove_dir_all(&sw_cache);
+    }
+    if !sw_cache.exists() {
+        let _ = fs::write(&stamp_path, ext_ver.as_bytes());
+    }
 }
 
 #[cfg(windows)]
@@ -101,29 +155,141 @@ fn is_health_body_default_desktop(body: &str) -> bool {
     compact.contains("\"ok\":true") && compact.contains("\"desktop_name\":\"Default\"")
 }
 
-fn shield_is_healthy_on_default_desktop() -> bool {
+fn query_shield_health_body() -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], 18421));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
-        return false;
-    };
-    let timeout = Some(Duration::from_millis(250));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    let timeout = Some(Duration::from_millis(180));
     let _ = stream.set_read_timeout(timeout);
     let _ = stream.set_write_timeout(timeout);
-    if stream
+    stream
         .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
+        .ok()?;
     let mut resp = String::new();
-    if stream.read_to_string(&mut resp).is_err() {
-        return false;
-    }
+    stream.read_to_string(&mut resp).ok()?;
     let status_line = resp.lines().next().unwrap_or("");
     if !status_line.starts_with("HTTP/1.") || !status_line.contains(" 200") {
+        return None;
+    }
+    Some(resp)
+}
+
+fn shield_is_healthy_on_default_desktop() -> bool {
+    query_shield_health_body()
+        .map(|body| is_health_body_default_desktop(&body))
+        .unwrap_or(false)
+}
+
+fn shield_is_healthy_any_desktop() -> bool {
+    query_shield_health_body()
+        .map(|body| {
+            let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            compact.contains("\"ok\":true")
+        })
+        .unwrap_or(false)
+}
+
+fn try_fast_cold_launch(targets: &[String]) -> bool {
+    if env::var_os("EDGIER_DATA_DIR").is_some() {
         return false;
     }
-    is_health_body_default_desktop(&resp)
+    let Some(repo_root) = find_repo_root() else {
+        return false;
+    };
+    let Some(edge_exe) = resolve_edge_executable() else {
+        return false;
+    };
+    let Some(local_app_data) = env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let data_dir = PathBuf::from(local_app_data).join("Edgier");
+    let profile_dir = data_dir.join("profile");
+    let prefs_file = profile_dir.join("Default").join("Preferences");
+    // Brand-new profile: fall back once to edgier-launch.ps1 so initial vertical-tabs & pinned-icons preferences are seeded
+    if !prefs_file.is_file() {
+        return false;
+    }
+
+    let shield_exe = repo_root
+        .join("shield")
+        .join("target")
+        .join("release")
+        .join("edgier-shield.exe");
+    let ext_main = repo_root.join("extension");
+    if !shield_exe.is_file() || !ext_main.is_dir() {
+        return false;
+    }
+
+    // 1. Purge stale SW cache natively (0.2ms) if extension version bumped and no Edgia Edge is running
+    purge_stale_sw_cache_if_bumped(&repo_root, &profile_dir);
+
+    // 2. Ensure edgier-shield.exe is running on Default desktop natively (~30-80ms vs ~5000ms PowerShell)
+    if !shield_is_healthy_on_default_desktop() {
+        if shield_is_healthy_any_desktop() {
+            // Shield running on non-Default desktop: let edgier-launch.ps1 handle cross-desktop restart cleanly
+            return false;
+        }
+        let mut shield_cmd = Command::new(&shield_exe);
+        if let Some(parent) = shield_exe.parent() {
+            shield_cmd.current_dir(parent);
+        }
+        shield_cmd
+            .env("EDGIER_PROXY_PORT", "18420")
+            .env("EDGIER_API_PORT", "18421")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            shield_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if shield_cmd.spawn().is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if shield_is_healthy_on_default_desktop() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if !ready {
+            return false;
+        }
+    }
+
+    // 3. Spawn msedge.exe immediately with exact Edgia flags and extensions
+    let mut ext_dirs = vec![ext_main.to_string_lossy().into_owned()];
+    let dark_ext = repo_root.join("extension-dark-toggle");
+    if dark_ext.is_dir() {
+        ext_dirs.push(dark_ext.to_string_lossy().into_owned());
+    }
+    let close_ext = repo_root.join("extension-close-tab");
+    if close_ext.is_dir() {
+        ext_dirs.push(close_ext.to_string_lossy().into_owned());
+    }
+
+    let mut edge_cmd = Command::new(&edge_exe);
+    edge_cmd
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--enable-gpu-rasterization")
+        .arg("--proxy-server=http://127.0.0.1:18420")
+        .arg(format!("--proxy-bypass-list={}", DEFAULT_BYPASS_LIST))
+        .arg(format!("--load-extension={}", ext_dirs.join(",")))
+        .arg(format!("--enable-features={}", DEFAULT_ENABLE_FEATURES))
+        .arg(format!("--disable-features={}", DEFAULT_DISABLE_FEATURES))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if !targets.is_empty() {
+        edge_cmd.arg("--").args(targets);
+    }
+
+    edge_cmd.spawn().is_ok()
 }
 
 fn resolve_edge_executable() -> Option<PathBuf> {
@@ -215,6 +381,17 @@ fn main() {
         if try_fast_open_in_running_edgier(targets) {
             return;
         }
+        if try_fast_cold_launch(targets) {
+            if !skip_stamping {
+                taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+            }
+            return;
+        }
+    } else if forwarded.is_empty() && try_fast_cold_launch(&[]) {
+        if !skip_stamping {
+            taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+        }
+        return;
     }
 
     let Some(script) = find_launch_script() else {
@@ -272,7 +449,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_open_targets, is_health_body_default_desktop};
+    use super::{extract_manifest_version, extract_open_targets, is_health_body_default_desktop};
+
+    #[test]
+    fn extract_manifest_version_parses_standard_json() {
+        assert_eq!(
+            extract_manifest_version("{\n  \"manifest_version\": 3,\n  \"version\": \"0.1.25\"\n}"),
+            Some("0.1.25".to_string())
+        );
+        assert_eq!(extract_manifest_version("{}"), None);
+    }
 
     #[test]
     fn extract_open_targets_handles_variants() {

@@ -224,15 +224,65 @@ fn detect_ca_trusted(ca_der: &[u8]) -> bool {
     }
     #[cfg(windows)]
     {
+        use std::ffi::c_void;
+        use std::ptr::null;
+
+        const X509_ASN_ENCODING: u32 = 0x0000_0001;
+        const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+        const CERT_FIND_SHA1_HASH: u32 = 0x0001_0000;
+
+        #[repr(C)]
+        struct CryptHashBlob {
+            cb_data: u32,
+            pb_data: *const u8,
+        }
+
+        #[link(name = "crypt32")]
+        extern "system" {
+            fn CertOpenSystemStoreW(hprov: usize, sz_subsystem_protocol: *const u16) -> *mut c_void;
+            fn CertFindCertificateInStore(
+                h_cert_store: *mut c_void,
+                dw_cert_encoding_type: u32,
+                dw_find_flags: u32,
+                dw_find_type: u32,
+                pv_find_para: *const c_void,
+                p_prev_cert_context: *const c_void,
+            ) -> *const c_void;
+            fn CertFreeCertificateContext(p_cert_context: *const c_void) -> i32;
+            fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+        }
+
         let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, ca_der);
-        let thumb = hex::encode(digest.as_ref());
-        if let Ok(output) = std::process::Command::new("certutil")
-            .args(["-user", "-verifystore", "Root", &thumb])
-            .output()
-        {
-            return output.status.success();
+        let sha1_bytes = digest.as_ref();
+        let store_name: [u16; 5] = [b'R' as u16, b'O' as u16, b'O' as u16, b'T' as u16, 0];
+        unsafe {
+            let store = CertOpenSystemStoreW(0, store_name.as_ptr());
+            if store.is_null() {
+                return false;
+            }
+            let blob = CryptHashBlob {
+                cb_data: sha1_bytes.len() as u32,
+                pb_data: sha1_bytes.as_ptr(),
+            };
+            let ctx = CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                CERT_FIND_SHA1_HASH,
+                &blob as *const CryptHashBlob as *const c_void,
+                null(),
+            );
+            let found = !ctx.is_null();
+            if found {
+                let _ = CertFreeCertificateContext(ctx);
+            }
+            let _ = CertCloseStore(store, 0);
+            return found;
         }
     }
-    let _ = ca_der;
-    false
+    #[cfg(not(windows))]
+    {
+        let _ = ca_der;
+        false
+    }
 }

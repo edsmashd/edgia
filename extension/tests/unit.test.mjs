@@ -25,6 +25,7 @@ import {
   computeMissingStartupPinnedUrls,
   shouldAutoPersistPinnedSet,
   shouldEagerLoadPinnedTab,
+  selectPinnedTabsForPreload,
   isGoogleMeetCallUrl,
   isTrackerCookie,
   evaluateBackgroundInPrivateTab,
@@ -1648,6 +1649,15 @@ test('Pinned Tabs Eager Preload: wakes unloaded or discarded background http(s) 
     shouldEagerLoadPinnedTab({ id: 7, pinned: true, incognito: false, active: false, status: 'unloaded', url: 'edge://settings' }),
     false
   );
+
+  // Phase 2 preload queue ordering & deduplication
+  const queue = selectPinnedTabsForPreload([
+    { id: 12, index: 3, pinned: true, incognito: false, active: false, status: 'unloaded', url: 'https://docs.google.com/' },
+    { id: 10, index: 0, pinned: true, incognito: false, active: false, status: 'unloaded', url: 'https://mail.google.com/' },
+    { id: 11, index: 1, pinned: true, incognito: false, active: false, discarded: true, url: 'https://calendar.google.com/' },
+    { id: 13, index: 2, pinned: true, incognito: false, active: true, status: 'unloaded', url: 'https://x.com/' }
+  ], new Set([11]));
+  assert.deepEqual(queue.map((t) => t.id), [10, 12]);
 });
 
 test('dnr-adblock-rules.json uses strict valid MV3 ResourceType values and never blocks main_frame', () => {
