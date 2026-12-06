@@ -43,6 +43,8 @@ pub fn spawn_taskbar_identity_watcher() {
         return;
     }
 
+    crate::win_tray::spawn_tray_icon();
+
     std::thread::Builder::new()
         .name("edgier-taskbar-stamper".to_string())
         .spawn(move || {

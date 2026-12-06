@@ -19,7 +19,7 @@ Windows Registry Editor Version 5.00
 "DiagnosticData"=dword:00000000
 "PersonalizationReportingEnabled"=dword:00000000
 "UserFeedbackAllowed"=dword:00000000
-"BackgroundModeEnabled"=dword:00000001
+"BackgroundModeEnabled"=dword:00000000
 "StartupBoostEnabled"=dword:00000000
 "SleepingTabsEnabled"=dword:00000001
 "SleepingTabsTimeout"=dword:0000012c

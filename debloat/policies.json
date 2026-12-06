@@ -132,9 +132,9 @@
     {
       "name": "BackgroundModeEnabled",
       "type": "DWord",
-      "value": 1,
+      "value": 0,
       "category": "performance",
-      "description": "Keep Edgia running in the background when windows close for instant relaunch and Startup Boost (toggleable in Edgia Settings)."
+      "description": "Disable Microsoft Edge background tray icon and lingering processes (Edgia Shield provides Edgia's own branded system tray icon instead)."
     },
     {
       "name": "StartupBoostEnabled",

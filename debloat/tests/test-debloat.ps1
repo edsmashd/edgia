@@ -87,7 +87,7 @@ $expectedPolicies = [ordered]@{
     DiagnosticData                              = @{ type = 'DWord'; value = 0 }
     PersonalizationReportingEnabled             = @{ type = 'DWord'; value = 0 }
     UserFeedbackAllowed                         = @{ type = 'DWord'; value = 0 }
-    BackgroundModeEnabled                       = @{ type = 'DWord'; value = 1 }
+    BackgroundModeEnabled                       = @{ type = 'DWord'; value = 0 }
     StartupBoostEnabled                         = @{ type = 'DWord'; value = 0 }
     SleepingTabsEnabled                         = @{ type = 'DWord'; value = 1 }
     SleepingTabsTimeout                         = @{ type = 'DWord'; value = 300 }
