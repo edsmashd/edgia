@@ -527,14 +527,7 @@
     }
   }
 
-  window.addEventListener('mousedown', (e) => {
-    if (!gesturesEnabled || e.button !== 2 || e.shiftKey) return;
-    tracking = true;
-    drawActive = false;
-    points = [{ x: e.clientX, y: e.clientY }];
-  }, true);
-
-  window.addEventListener('mousemove', (e) => {
+  function onGestureMouseMove(e) {
     if (!tracking) return;
     const pt = { x: e.clientX, y: e.clientY };
     const last = points[points.length - 1];
@@ -550,11 +543,25 @@
       const action = classifyGesture(points);
       renderGestureOverlay(pt, action);
     }
+  }
+
+  function stopGestureTracking() {
+    if (!tracking) return;
+    tracking = false;
+    window.removeEventListener('mousemove', onGestureMouseMove, true);
+  }
+
+  window.addEventListener('mousedown', (e) => {
+    if (!gesturesEnabled || e.button !== 2 || e.shiftKey) return;
+    tracking = true;
+    drawActive = false;
+    points = [{ x: e.clientX, y: e.clientY }];
+    window.addEventListener('mousemove', onGestureMouseMove, { capture: true, passive: true });
   }, true);
 
   window.addEventListener('mouseup', (e) => {
     if (!tracking || e.button !== 2) return;
-    tracking = false;
+    stopGestureTracking();
     const wasActive = drawActive;
     drawActive = false;
     const action = wasActive ? classifyGesture(points) : null;
@@ -567,7 +574,7 @@
   }, true);
 
   window.addEventListener('blur', () => {
-    tracking = false;
+    stopGestureTracking();
     drawActive = false;
     points = [];
     teardownGestureOverlay();
@@ -1126,7 +1133,7 @@
     }
   }, true);
 
-  document.addEventListener('keydown', (e) => {
+  window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && menuHost) {
       closeContextMenu();
     }

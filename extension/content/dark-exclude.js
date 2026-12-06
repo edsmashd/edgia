@@ -641,6 +641,8 @@
   let rescueSliceHandle = null;
   let scrollRescueTimer = null;
   let scrollListenerAttached = false;
+  let domVersion = 1;
+  let lastRescuedDomVersion = 0;
 
   function cancelPendingRescueSlices() {
     rescueGeneration++;
@@ -882,6 +884,7 @@
 
     // Phase 2: Viewport-prioritized, time-sliced full-document WCAG 2.1 AA contrast enforcement
     // (NO 250-element cap — continues across idle slices until 100% of the page is verified).
+    const startDomVersion = domVersion;
     const queue = collectTextBearingElements();
     let cursor = 0;
     const SLICE_BUDGET_MS = 14;
@@ -905,6 +908,7 @@
         }
         if (cursor >= queue.length) {
           rescueDarkMonochromeSvgs(bgCache);
+          lastRescuedDomVersion = startDomVersion;
         }
         flushRescueStyle();
       } finally {
@@ -927,10 +931,12 @@
     scrollListenerAttached = true;
     window.addEventListener('scroll', () => {
       if (isExcluded || isNativeDark || document.readyState !== 'complete') return;
+      // 0ms fast-exit when full-page rescue already verified the current DOM version
+      if (lastRescuedDomVersion === domVersion) return;
       if (scrollRescueTimer) clearTimeout(scrollRescueTimer);
       scrollRescueTimer = setTimeout(() => {
         scrollRescueTimer = null;
-        if (!isExcluded && !isNativeDark) {
+        if (!isExcluded && !isNativeDark && lastRescuedDomVersion !== domVersion) {
           scheduleComputedContrastRescue(false);
         }
       }, 220);
@@ -1220,6 +1226,7 @@
             (n) => (n.id && OUR_STYLE_IDS.has(n.id)) || (n.getAttribute && n.getAttribute(META_ATTR) === '1')
           );
           if (!allOurs(m.addedNodes) || !allOurs(m.removedNodes)) {
+            domVersion++;
             shouldRebuild = true;
             break;
           }
@@ -1343,9 +1350,14 @@
       'edgier_dark_site_overrides',
       'darkExcludedDomains',
       'edgier_dark_excluded',
-      'edgier_site_profiles'
+      'edgier_site_profiles',
+      'edgier_system_prefers_dark'
     ];
     chrome.storage.local.get(localKeys, (data) => {
+      const osDark = getSystemPrefersDark();
+      if (window.top === window && data?.edgier_system_prefers_dark !== Boolean(osDark)) {
+        persistSystemPrefersDark(osDark);
+      }
       if (chrome.storage.session?.get) {
         chrome.storage.session.get(['edgier_dark_session_overrides'], (sess) => {
           applyModeFromStorage(data || {}, sess || {});
@@ -1365,9 +1377,6 @@
   }
 
   function bootstrap() {
-    const osDark = getSystemPrefersDark();
-    persistSystemPrefersDark(osDark);
-
     // Immediate zero-FOUC dark canvas unless page authored its own dark meta
     if (!detectPageAuthoredColorScheme()) {
       setDarkMeta('dark');
@@ -1418,19 +1427,19 @@
     }
 
     if (document.readyState === 'loading') {
+      // Progressive-render fallback: if a slow resource delays DOMContentLoaded, transform stylesheets once body exists
+      const tryProgressiveDark = () => {
+        if (!isExcluded && !document.documentElement?.dataset?.edgierDarkState && document.body) {
+          lastSheetCount = document.styleSheets.length;
+          rebuildDynamicDarkCss(false);
+        }
+      };
+      setTimeout(tryProgressiveDark, 1000);
+      setTimeout(tryProgressiveDark, 2400);
       document.addEventListener('DOMContentLoaded', () => {
         if (!isExcluded) {
-          const runDcl = () => {
-            if (!isExcluded) {
-              lastSheetCount = document.styleSheets.length;
-              rebuildDynamicDarkCss(false);
-            }
-          };
-          if (typeof window.requestAnimationFrame === 'function') {
-            window.requestAnimationFrame(runDcl);
-          } else {
-            runDcl();
-          }
+          lastSheetCount = document.styleSheets.length;
+          rebuildDynamicDarkCss(false);
           // Safety fallback for heavy sites whose third-party pixels delay window.load past 1.2s:
           // guarantees WCAG 2.1 AA contrast & bright-surface rescue runs without waiting forever.
           setTimeout(() => {

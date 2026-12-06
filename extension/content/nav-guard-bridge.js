@@ -76,7 +76,7 @@
 
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     chrome.storage.local
-      .get(['edgier_nav_guard_enabled', 'edgier_no_auto_new_tabs', 'edgier_nav_guard_allowlist', 'edgier_nav_guard_denylist', 'edgier_site_profiles'])
+      .get(['edgier_nav_guard_enabled', 'edgier_no_auto_new_tabs', 'edgier_nav_guard_allowlist', 'edgier_nav_guard_denylist', 'edgier_site_profiles', 'edgier_has_marked_private_windows'])
       .then((res) => {
         const enabled =
           typeof res.edgier_nav_guard_enabled === 'boolean'
@@ -91,6 +91,25 @@
           : [];
         const siteLevel = resolveSiteLevel(window.location.hostname, res.edgier_site_profiles);
         publishDataset({ enabled, noAutoNewTabs, allowlist, denylist, siteLevel });
+        // Only query SW when a window has been marked private; avoids per-frame SW wakeup on normal tabs
+        if (
+          !initialIncognito &&
+          res.edgier_has_marked_private_windows === true &&
+          chrome.runtime?.sendMessage
+        ) {
+          chrome.runtime
+            .sendMessage({ type: 'EDGIER_GET_NAV_GUARD' })
+            .then((resp) => {
+              if (!resp || !resp.ok) return;
+              publishDataset({
+                enabled: resp.enabled !== false,
+                isPrivate: Boolean(resp.isPrivate || initialIncognito),
+                allowlist: Array.isArray(resp.allowlist) ? resp.allowlist : [],
+                denylist: Array.isArray(resp.denylist) ? resp.denylist : [],
+              });
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {});
 
@@ -134,20 +153,7 @@
     }
   }
 
-  if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-    chrome.runtime
-      .sendMessage({ type: 'EDGIER_GET_NAV_GUARD' })
-      .then((resp) => {
-        if (!resp || !resp.ok) return;
-        publishDataset({
-          enabled: resp.enabled !== false,
-          isPrivate: Boolean(resp.isPrivate || initialIncognito),
-          allowlist: Array.isArray(resp.allowlist) ? resp.allowlist : [],
-          denylist: Array.isArray(resp.denylist) ? resp.denylist : [],
-        });
-      })
-      .catch(() => {});
-
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     const onRuntimeMessage = (msg) => {
       if (!msg) return;
       if (msg.type === 'EDGIER_NAV_GUARD_SHOW_PROMPT') {

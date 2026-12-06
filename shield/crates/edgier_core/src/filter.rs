@@ -494,17 +494,28 @@ pub fn default_bypass_mitm() -> Vec<String> {
         .collect()
 }
 
+#[inline]
+fn ends_with_subdomain_ignore_ascii_case(host: &str, suffix: &str) -> bool {
+    let hb = host.as_bytes();
+    let sb = suffix.as_bytes();
+    if hb.len() == sb.len() {
+        return hb.eq_ignore_ascii_case(sb);
+    }
+    if hb.len() > sb.len() {
+        let split = hb.len() - sb.len();
+        return hb[split - 1] == b'.' && hb[split..].eq_ignore_ascii_case(sb);
+    }
+    false
+}
+
 pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.');
+    let p = pattern.trim().trim_end_matches('.');
     if p.is_empty() {
         return false;
     }
-    if let Some(suffix) = p.strip_prefix("*.") {
-        h == suffix || h.ends_with(&format!(".{suffix}"))
-    } else {
-        h == p || h.ends_with(&format!(".{p}"))
-    }
+    let suffix = p.strip_prefix("*.").unwrap_or(p);
+    ends_with_subdomain_ignore_ascii_case(h, suffix)
 }
 
 pub fn is_bypass_host(host: &str, bypass_list: &[String]) -> bool {
@@ -512,16 +523,19 @@ pub fn is_bypass_host(host: &str, bypass_list: &[String]) -> bool {
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+        .trim_end_matches('.');
+    if h.eq_ignore_ascii_case("127.0.0.1")
+        || h.eq_ignore_ascii_case("localhost")
+        || h == "::1"
+    {
         return true;
     }
     bypass_list.iter().any(|pat| {
-        let p = pat.trim().to_ascii_lowercase();
+        let p = pat.trim().trim_end_matches('.');
         if let Some(suffix) = p.strip_prefix("*.") {
-            h == suffix || h.ends_with(&format!(".{suffix}"))
+            ends_with_subdomain_ignore_ascii_case(h, suffix)
         } else {
-            h == p
+            h.eq_ignore_ascii_case(p)
         }
     })
 }

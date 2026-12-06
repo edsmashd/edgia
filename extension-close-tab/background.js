@@ -61,18 +61,25 @@ function registerContextMenus() {
   });
 }
 
-async function syncIcon(tab) {
+const pinnedTitleTabIds = new Set();
+
+async function syncIcon(tab, force = false) {
   if (!tab || typeof tab.id !== 'number') return;
   const pinned = Boolean(tab.pinned);
-  const iconSet = { 16: 'icons/close16.png', 48: 'icons/close48.png' };
+  const hadPinnedTitle = pinnedTitleTabIds.has(tab.id);
+  // Default manifest title is already exact for unpinned tabs; zero Chrome API calls needed
+  // unless forced (explicit unpin transition after MV3 SW idle restart)
+  if (!force && !pinned && !hadPinnedTitle) return;
+  if (!force && pinned && hadPinnedTitle) return;
+  if (pinned) pinnedTitleTabIds.add(tab.id);
+  else pinnedTitleTabIds.delete(tab.id);
   const title = pinned
     ? 'Close pinned tab (Click to confirm \u00B7 Right-click for cleanup)'
     : 'Close tab (Click to close \u00B7 Right-click for cleanup)';
   try {
-    await chrome.action.setIcon({ tabId: tab.id, path: iconSet });
     await chrome.action.setTitle({ tabId: tab.id, title });
   } catch {
-    // Ignore closed tab
+    pinnedTitleTabIds.delete(tab.id);
   }
 }
 
@@ -80,7 +87,8 @@ const pendingPinnedConfirm = new Map();
 
 function clearPendingPinnedConfirm(tabId) {
   const rec = pendingPinnedConfirm.get(tabId);
-  if (rec?.timer) clearTimeout(rec.timer);
+  if (!rec) return;
+  if (rec.timer) clearTimeout(rec.timer);
   pendingPinnedConfirm.delete(tabId);
   if (typeof tabId === 'number' && chrome.action?.setBadgeText) {
     chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
@@ -167,19 +175,29 @@ if (typeof chrome !== 'undefined' && chrome.action) {
     }
   });
 
-  chrome.tabs.onActivated.addListener(async ({ tabId }) => {
-    const tab = await chrome.tabs.get(tabId).catch(() => null);
-    await syncIcon(tab);
+  chrome.tabs.query?.({ pinned: true }).then((tabs) => {
+    for (const t of tabs || []) syncIcon(t);
+  }).catch(() => {});
+
+  chrome.tabs.onCreated?.addListener((tab) => {
+    if (tab?.pinned) syncIcon(tab, true);
   });
 
-  chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-    if ('pinned' in changeInfo || changeInfo.status === 'complete') {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if ('pinned' in changeInfo) {
       if (changeInfo.pinned === false) clearPendingPinnedConfirm(tabId);
-      await syncIcon(tab);
+      // Force update on explicit pinned transitions so MV3 SW idle restarts never strand stale tooltips
+      syncIcon(tab, true);
+      return;
+    }
+    // Chromium resets per-tab action titles on committed navigations/reloads; restore only for pinned tabs (0 work on unpinned tabs)
+    if (changeInfo.status === 'complete' && tab?.pinned) {
+      syncIcon(tab, true);
     }
   });
 
   chrome.tabs.onRemoved?.addListener((tabId) => {
+    pinnedTitleTabIds.delete(tabId);
     clearPendingPinnedConfirm(tabId);
   });
 }

@@ -12,6 +12,7 @@ pub struct CnameResolver {
     cache: Cache<String, Option<String>>,
     resolver: TokioResolver,
     static_override: Option<HashMap<String, String>>,
+    env_override: Option<HashMap<String, String>>,
 }
 
 impl CnameResolver {
@@ -25,10 +26,16 @@ impl CnameResolver {
             .max_capacity(4096)
             .time_to_live(Duration::from_secs(1800))
             .build();
+        // Read test override map once at boot instead of calling std::env::var on every HTTP request
+        let env_override = std::env::var("EDGIER_TEST_CNAME_MAP")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok());
         Ok(Self {
             cache,
             resolver,
             static_override: None,
+            env_override,
         })
     }
 
@@ -44,17 +51,15 @@ impl CnameResolver {
             return None;
         }
 
-        // 1. Explicit test override map (programmatic or EDGIER_TEST_CNAME_MAP).
+        // 1. Explicit test override map (preserves exact None on miss).
         if let Some(map) = &self.static_override {
             return follow_map_chain(&norm, map);
         }
-        if let Ok(raw_json) = std::env::var("EDGIER_TEST_CNAME_MAP") {
-            if !raw_json.trim().is_empty() {
-                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw_json) {
-                    if let Some(hit) = follow_map_chain(&norm, &map) {
-                        return Some(hit);
-                    }
-                }
+
+        // 2. Environment-based test override map (parsed once at boot).
+        if let Some(map) = &self.env_override {
+            if let Some(hit) = follow_map_chain(&norm, map) {
+                return Some(hit);
             }
         }
 

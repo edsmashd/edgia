@@ -433,7 +433,12 @@ $edgeArgs = @(
 )
 $features = @('PlatformHEVCDecoderSupport')
 $edgeArgs += "--enable-features=$($features -join ',')"
-$disableFeatures = @('BackgroundVideoTrackOptimization')
+$disableFeatures = @(
+    'BackgroundVideoTrackOptimization',
+    'msEdgeRoundedContainers',
+    'msWindows11MicaTitlebar',
+    'TabHoverCardImages'
+)
 $edgeArgs += "--disable-features=$($disableFeatures -join ',')"
 if ($AgentMode) {
     $edgeArgs += '--remote-debugging-port=9222'
@@ -526,7 +531,8 @@ try {
         $prevRaw = if (Test-Path -LiteralPath $swStampPath) { Get-Content -LiteralPath $swStampPath -Raw } else { '' }
         $prevVer = ([string]$prevRaw).Trim()
         if ($extVer -and ($extVer -ne $prevVer)) {
-            $edgeRunningNow = @(Get-Process -Name 'msedge' -ErrorAction SilentlyContinue).Count -gt 0
+            $edgeRunningNow = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($ProfileDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0
             if (-not $edgeRunningNow) {
                 if (Test-Path -LiteralPath $swCacheDir) {
                     Remove-Item -LiteralPath $swCacheDir -Recurse -Force -ErrorAction SilentlyContinue

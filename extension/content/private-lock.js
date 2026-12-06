@@ -199,17 +199,30 @@
     setTimeout(() => pinInput.focus(), 30);
   }
 
-  // Query Service Worker immediately to learn if this window is marked Private / already locked
+  // Query Service Worker immediately in Incognito windows, or in normal windows ONLY if at least
+  // one normal window has been explicitly marked Private (avoids a document_start IPC on normal tabs).
   if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-    chrome.runtime.sendMessage({ type: 'EDGIER_CHECK_PRIVATE_CONTEXT' }, (res) => {
-      if (chrome.runtime.lastError) return;
-      if (res) {
-        isPrivateWindow = Boolean(res.isPrivate) || inIncognito;
-        if (isPrivateWindow && res.isLocked) {
-          showCurtain();
+    const queryPrivateContext = () => {
+      chrome.runtime.sendMessage({ type: 'EDGIER_CHECK_PRIVATE_CONTEXT' }, (res) => {
+        if (chrome.runtime.lastError) return;
+        if (res) {
+          isPrivateWindow = Boolean(res.isPrivate) || inIncognito;
+          if (isPrivateWindow && res.isLocked) {
+            showCurtain();
+          }
         }
-      }
-    });
+      });
+    };
+    if (inIncognito) {
+      queryPrivateContext();
+    } else if (chrome.storage?.local?.get) {
+      chrome.storage.local.get(['edgier_has_marked_private_windows'], (cfg) => {
+        void chrome.runtime?.lastError;
+        if (cfg?.edgier_has_marked_private_windows === true) {
+          queryPrivateContext();
+        }
+      });
+    }
 
     chrome.runtime.onMessage.addListener((msg) => {
       if (!msg || typeof msg.type !== 'string') return;

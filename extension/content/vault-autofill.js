@@ -175,30 +175,19 @@
 
   function scheduleScan() {
     if (scanTimer) clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanPasswordFields, 150);
-  }
-
-  function mutationMayTouchPasswordField(mutations) {
-    for (const m of mutations) {
-      for (const node of m.addedNodes) {
-        if (!node || node.nodeType !== 1) continue;
-        const tag = node.tagName;
-        if (tag === 'INPUT' || tag === 'FORM') return true;
-        if (node.querySelector && node.querySelector('input[type="password"]')) {
-          return true;
-        }
-      }
-    }
-    return false;
+    scanTimer = setTimeout(scanPasswordFields, 120);
   }
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
     scanPasswordFields();
-    const mo = new MutationObserver((mutations) => {
-      if (mutationMayTouchPasswordField(mutations)) {
+    // Zero-overhead focusin detection for dynamically spawned login modals (no permanent global MutationObserver)
+    document.addEventListener('focusin', (e) => {
+      const target = (typeof e.composedPath === 'function' ? e.composedPath()[0] : null) || e.target;
+      if (!target || target.tagName !== 'INPUT') return;
+      const inputType = String(target.type || '').toLowerCase();
+      if (inputType === 'password' || (target.form && target.form.querySelector('input[type="password"]'))) {
         scheduleScan();
       }
-    });
-    mo.observe(document.documentElement || document, { childList: true, subtree: true });
+    }, true);
   }
 })();

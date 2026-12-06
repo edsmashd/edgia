@@ -520,6 +520,12 @@ async function loadRuntimeCaches() {
     for (const id of sess.edgier_locked_windows || []) {
       if (typeof id === 'number') lockedWindows.add(id);
     }
+    // Clear any stale local flag left over from a prior browser session (session storage resets on restart)
+    if (chrome.storage?.local?.set) {
+      chrome.storage.local.set({
+        edgier_has_marked_private_windows: markedPrivateWindows.size > 0
+      }).catch(() => {});
+    }
     if (chrome.idle?.setDetectionInterval) {
       chrome.idle.setDetectionInterval(Math.max(15, pinConfigCache.idleSeconds));
     }
@@ -533,6 +539,9 @@ async function persistPrivateWindowSets() {
     await chrome.storage.session.set({
       edgier_marked_private_windows: Array.from(markedPrivateWindows),
       edgier_locked_windows: Array.from(lockedWindows)
+    });
+    await chrome.storage.local.set({
+      edgier_has_marked_private_windows: markedPrivateWindows.size > 0
     });
   } catch {
     // Ignore
@@ -764,18 +773,35 @@ async function handleZapSave(payload) {
   return { ok: true, rule, shieldSynced: Boolean(shieldRes.ok) };
 }
 
-async function refreshActionBadge() {
+let lastBadgeRefreshAt = 0;
+let lastBadgeLabel = null;
+let badgeBgInitialized = false;
+const BADGE_MIN_INTERVAL_MS = 5000;
+
+async function refreshActionBadge(force = false) {
   if (!chrome.action) return;
+  const now = Date.now();
+  if (!force && now - lastBadgeRefreshAt < BADGE_MIN_INTERVAL_MS) return;
+  lastBadgeRefreshAt = now;
   try {
     const res = await apiFetch('/v1/stats', { timeoutMs: 1500 });
     if (!res.ok || !res.data) {
-      await chrome.action.setBadgeText({ text: '' });
+      if (lastBadgeLabel !== '') {
+        lastBadgeLabel = '';
+        await chrome.action.setBadgeText({ text: '' });
+      }
       return;
     }
     const n = Number(res.data.blocked_total || 0);
     const label = n <= 0 ? '' : (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
-    await chrome.action.setBadgeBackgroundColor({ color: '#1e293b' });
-    await chrome.action.setBadgeText({ text: label });
+    if (!badgeBgInitialized) {
+      badgeBgInitialized = true;
+      await chrome.action.setBadgeBackgroundColor({ color: '#1e293b' });
+    }
+    if (label !== lastBadgeLabel) {
+      lastBadgeLabel = label;
+      await chrome.action.setBadgeText({ text: label });
+    }
   } catch {
     // Ignore when shield offline
   }
@@ -841,6 +867,16 @@ async function syncMeetPriorityState() {
 
 const recentDetachedTabs = new Map();
 const recentCreatedWindows = new Map();
+const knownPinnedTabIds = new Set();
+let knownPinnedTabIdsHydrated = false;
+if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
+  chrome.tabs.query({ pinned: true }).then((tabs) => {
+    for (const t of tabs || []) {
+      if (typeof t?.id === 'number') knownPinnedTabIds.add(t.id);
+    }
+    knownPinnedTabIdsHydrated = true;
+  }).catch(() => {});
+}
 
 function sanitizeHttpUrlForNewWindow(rawUrl) {
   const s = String(rawUrl || '').trim();
@@ -978,58 +1014,98 @@ export async function sweepStartupOnboardingTabs() {
 }
 
 function registerServiceWorkerListeners() {
-  loadRuntimeCaches();
-  bootstrapFromNativeHost().then(async () => {
-    refreshActionBadge();
-    syncMeetPriorityState();
-    syncSiteProfilesFromShield();
-    const isolated = await isIsolatedAccountProfile();
-    if (!isolated) {
-      ensureStartupPinnedTabs({ openMissing: false });
-      startAgentCommandBridge();
-    }
-  });
+  let bootPromise = null;
+  let bootDone = false;
+  let bootNeedOpenMissingPinned = false;
+  let bootNeedDetectIsolated = false;
+  let bootNeedReinjectNavGuard = false;
 
-  chrome.runtime.onStartup.addListener(async () => {
-    lastBrowserStartupAt = Date.now();
-    sweepStartupOnboardingTabs();
-    setTimeout(() => sweepStartupOnboardingTabs(), 1500);
-    setTimeout(() => sweepStartupOnboardingTabs(), 4000);
-    await loadRuntimeCaches();
-    await bootstrapFromNativeHost();
-    await refreshActionBadge();
-    await syncMeetPriorityState();
-    await syncSiteProfilesFromShield();
-    if (await isIsolatedAccountProfile()) {
-      return;
-    }
-    startAgentCommandBridge();
-    const normalWins = chrome.windows?.getAll
-      ? (await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])).filter((w) => !w.incognito)
-      : [];
-    if (normalWins.length > 0) {
-      hasRestoredForWindowSession = true;
-      await ensureStartupPinnedTabs({ openMissing: true });
-    } else {
-      await ensureStartupPinnedTabs({ openMissing: false });
-    }
-  });
-
-  chrome.runtime.onInstalled.addListener(async (details) => {
-    await loadRuntimeCaches();
-    await bootstrapFromNativeHost();
-    if (details?.reason === 'install') {
+  async function applyPendingPostBootHooks() {
+    if (bootNeedDetectIsolated) {
+      bootNeedDetectIsolated = false;
       await detectIsolatedProfileOnInstall();
     }
-    await refreshActionBadge();
-    await syncMeetPriorityState();
-    await syncSiteProfilesFromShield();
     const isolated = await isIsolatedAccountProfile();
-    if (!isolated) {
-      await ensureStartupPinnedTabs({ openMissing: false });
-      startAgentCommandBridge();
+    if (!isolated && bootNeedOpenMissingPinned) {
+      bootNeedOpenMissingPinned = false;
+      const normalWins = chrome.windows?.getAll
+        ? (await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])).filter((w) => !w.incognito)
+        : [];
+      if (normalWins.length > 0) {
+        hasRestoredForWindowSession = true;
+        await ensureStartupPinnedTabs({ openMissing: true });
+      } else {
+        await ensureStartupPinnedTabs({ openMissing: false });
+      }
     }
-    await reinjectNavGuardIntoOpenTabs();
+    if (bootNeedReinjectNavGuard) {
+      bootNeedReinjectNavGuard = false;
+      await reinjectNavGuardIntoOpenTabs();
+    }
+  }
+
+  function runBootOnce({ openMissingPinned = false, isInstall = false, onInstalled = false } = {}) {
+    if (openMissingPinned) bootNeedOpenMissingPinned = true;
+    if (isInstall) bootNeedDetectIsolated = true;
+    if (onInstalled) bootNeedReinjectNavGuard = true;
+    if (bootDone) {
+      return applyPendingPostBootHooks().catch(() => {});
+    }
+    if (bootPromise) return bootPromise;
+    bootPromise = (async () => {
+      try {
+        await loadRuntimeCaches();
+        // Yield briefly before native-host spawn + background sync so initial browser launch & tab creation are uncontested
+        await new Promise((r) => setTimeout(r, 2500));
+        await bootstrapFromNativeHost();
+        if (bootNeedDetectIsolated) {
+          bootNeedDetectIsolated = false;
+          await detectIsolatedProfileOnInstall();
+        }
+        refreshActionBadge();
+        syncMeetPriorityState();
+        syncSiteProfilesFromShield();
+        const isolated = await isIsolatedAccountProfile();
+        if (!isolated) {
+          if (bootNeedOpenMissingPinned) {
+            bootNeedOpenMissingPinned = false;
+            const normalWins = chrome.windows?.getAll
+              ? (await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])).filter((w) => !w.incognito)
+              : [];
+            if (normalWins.length > 0) {
+              hasRestoredForWindowSession = true;
+              await ensureStartupPinnedTabs({ openMissing: true });
+            } else {
+              await ensureStartupPinnedTabs({ openMissing: false });
+            }
+          } else {
+            await ensureStartupPinnedTabs({ openMissing: false });
+          }
+          startAgentCommandBridge();
+        }
+        if (bootNeedReinjectNavGuard) {
+          bootNeedReinjectNavGuard = false;
+          await reinjectNavGuardIntoOpenTabs();
+        }
+      } finally {
+        bootDone = true;
+      }
+      await applyPendingPostBootHooks();
+    })().catch(() => {});
+    return bootPromise;
+  }
+
+  runBootOnce();
+
+  chrome.runtime.onStartup.addListener(() => {
+    lastBrowserStartupAt = Date.now();
+    setTimeout(() => sweepStartupOnboardingTabs(), 1500);
+    setTimeout(() => sweepStartupOnboardingTabs(), 4000);
+    runBootOnce({ openMissingPinned: true });
+  });
+
+  chrome.runtime.onInstalled.addListener((details) => {
+    runBootOnce({ isInstall: details?.reason === 'install', onInstalled: true });
   });
 
 let pinnedSyncTimer = null;
@@ -1069,6 +1145,7 @@ function scheduleAutoSyncPinnedTabs() {
     chrome.tabs.onCreated.addListener(async (tab) => {
       try {
         if (!tab || tab.id == null) return;
+        if (tab.pinned) knownPinnedTabIds.add(tab.id);
         const rawTabUrl = String(tab.pendingUrl || tab.url || '').trim();
         if (isStartupExtensionOnboardingTab({
           url: rawTabUrl,
@@ -1129,9 +1206,14 @@ function scheduleAutoSyncPinnedTabs() {
         }).catch(() => {});
       }
       if (info.status === 'complete') refreshActionBadge();
-      if (info.url || info.status === 'complete') syncMeetPriorityState();
+      if ((info.url || info.status === 'complete') && (meetQosActive || isGoogleMeetCallUrl(info.url || tab?.url || ''))) {
+        syncMeetPriorityState();
+      }
       if (info.pinned === true || (tab?.pinned && tab.autoDiscardable !== false)) {
+        knownPinnedTabIds.add(tabId);
         chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+      } else if (info.pinned === false) {
+        knownPinnedTabIds.delete(tabId);
       }
       if (!tab?.incognito && ('pinned' in info || (tab?.pinned && info.url))) {
         scheduleAutoSyncPinnedTabs();
@@ -1140,8 +1222,10 @@ function scheduleAutoSyncPinnedTabs() {
   }
   if (chrome.tabs?.onMoved) {
     chrome.tabs.onMoved.addListener(async (tabId) => {
+      if (knownPinnedTabIdsHydrated && !knownPinnedTabIds.has(tabId)) return;
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (tab && !tab.incognito && tab.pinned) {
+        knownPinnedTabIds.add(tabId);
         scheduleAutoSyncPinnedTabs();
       }
     });
@@ -1151,8 +1235,11 @@ function scheduleAutoSyncPinnedTabs() {
       clearBlankWatcher(tabId);
       allowedNewTabIds.delete(tabId);
       recentDetachedTabs.delete(tabId);
-      setTimeout(() => syncMeetPriorityState(), 200);
-      if (!removeInfo?.isWindowClosing) {
+      if (meetQosActive) {
+        setTimeout(() => syncMeetPriorityState(), 200);
+      }
+      const wasPinned = knownPinnedTabIds.delete(tabId);
+      if ((wasPinned || !knownPinnedTabIdsHydrated) && !removeInfo?.isWindowClosing) {
         scheduleAutoSyncPinnedTabs();
       }
     });
@@ -1166,10 +1253,9 @@ function scheduleAutoSyncPinnedTabs() {
       // Ignore transient window query errors
     }
   }
-  syncProfileWindowCount();
-  sweepStartupOnboardingTabs();
-  setTimeout(() => sweepStartupOnboardingTabs(), 1500);
-  setTimeout(() => sweepStartupOnboardingTabs(), 4000);
+  setTimeout(() => syncProfileWindowCount(), 2500);
+  setTimeout(() => sweepStartupOnboardingTabs(), 2700);
+  setTimeout(() => sweepStartupOnboardingTabs(), 5000);
 
   let windowCountSyncTimer = null;
   function scheduleSyncProfileWindowCount(delayMs = 350) {

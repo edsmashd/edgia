@@ -1,9 +1,10 @@
 const COMPANION_ID = 'ednpmdiblmigkopkilpfnmmokcdpeiin';
-const ONLY_LIGHT_CSS = ':root, html, body, * { color-scheme: only light !important; }';
-const LEGACY_INVERT_CSS = [
-  'html { filter: invert(1) hue-rotate(180deg) !important; background: #ffffff !important; }',
-  'img, video, picture, svg, canvas, iframe { filter: invert(1) hue-rotate(180deg) !important; }'
-].join('\n');
+
+let cachedLightHosts = new Set();
+let cacheHydrated = false;
+let hydratePromise = null;
+let toggleGeneration = 0;
+const lightTabIds = new Map(); // tabId -> host (only tabs currently displaying sun icon)
 
 function hostFromUrl(urlStr) {
   try {
@@ -14,32 +15,58 @@ function hostFromUrl(urlStr) {
   }
 }
 
-async function queryCompanionHostState(host) {
-  try {
-    const resp = await chrome.runtime.sendMessage(COMPANION_ID, {
-      type: 'EDGIER_DARK_GET_HOSTS',
-      host: host || ''
-    });
-    if (resp?.ok) {
-      if (Array.isArray(resp.hosts)) {
-        await chrome.storage.local.set({ lightModeHosts: resp.hosts });
-      }
-      if (typeof resp.isLight === 'boolean') {
-        return resp.isLight;
-      }
-      if (Array.isArray(resp.hosts)) {
-        return Boolean(host && resp.hosts.includes(host));
-      }
+async function hydrateLightHostsCache(force = false) {
+  if (cacheHydrated && !force) return cachedLightHosts;
+  if (hydratePromise && !force) return hydratePromise;
+  hydratePromise = (async () => {
+    try {
+      const res = await chrome.storage.local.get(['lightModeHosts']).catch(() => ({}));
+      const list = Array.isArray(res?.lightModeHosts) ? res.lightModeHosts : [];
+      cachedLightHosts = new Set(list.map((h) => String(h).toLowerCase()));
+      cacheHydrated = true;
+    } catch {
+      cacheHydrated = true;
     }
-  } catch {
-    // Companion waking up or unavailable; fall back to local cache
-  }
-  const res = await chrome.storage.local.get(['lightModeHosts']);
-  const list = Array.isArray(res.lightModeHosts) ? res.lightModeHosts : [];
-  return Boolean(host && list.includes(host));
+    // Reconcile with Companion asynchronously after initial tab startup settles
+    const genAtStart = toggleGeneration;
+    setTimeout(async () => {
+      try {
+        const resp = await chrome.runtime.sendMessage(COMPANION_ID, {
+          type: 'EDGIER_DARK_GET_HOSTS',
+          host: ''
+        });
+        if (genAtStart !== toggleGeneration) return;
+        if (resp?.ok && Array.isArray(resp.hosts)) {
+          cachedLightHosts = new Set(resp.hosts.map((h) => String(h).toLowerCase()));
+          await chrome.storage.local.set({ lightModeHosts: resp.hosts }).catch(() => {});
+        }
+      } catch {
+        // Companion waking up or unavailable; local cache already active
+      }
+      if (genAtStart !== toggleGeneration) return;
+      if (chrome.tabs?.query && (cachedLightHosts.size > 0 || lightTabIds.size > 0)) {
+        const tabs = await chrome.tabs.query({}).catch(() => []);
+        for (const t of tabs) {
+          if (!t?.id) continue;
+          const h = hostFromUrl(t.url);
+          const isLight = Boolean(h && cachedLightHosts.has(h));
+          if (isLight) {
+            syncIcon(t.id, true, h, true);
+          } else if (lightTabIds.has(t.id)) {
+            syncIcon(t.id, false, h, true);
+          }
+        }
+      }
+    }, 2500);
+    return cachedLightHosts;
+  })().finally(() => {
+    hydratePromise = null;
+  });
+  return hydratePromise;
 }
 
 async function toggleCompanionHost(host, tabId = null) {
+  toggleGeneration += 1;
   try {
     const resp = await chrome.runtime.sendMessage(COMPANION_ID, {
       type: 'EDGIER_DARK_TOGGLE_HOST',
@@ -47,40 +74,37 @@ async function toggleCompanionHost(host, tabId = null) {
       tabId
     });
     if (resp?.ok && Array.isArray(resp.hosts)) {
-      await chrome.storage.local.set({ lightModeHosts: resp.hosts });
+      cachedLightHosts = new Set(resp.hosts.map((h) => String(h).toLowerCase()));
+      cacheHydrated = true;
+      await chrome.storage.local.set({ lightModeHosts: resp.hosts }).catch(() => {});
       return { isLight: Boolean(resp.isLight), hosts: resp.hosts };
     }
   } catch {
     // Fallback to local state if Companion is temporarily unavailable
   }
-  const res = await chrome.storage.local.get(['lightModeHosts']);
-  const cur = Array.isArray(res.lightModeHosts) ? res.lightModeHosts : [];
-  const isLight = !cur.includes(host);
-  const hosts = isLight ? [...cur, host] : cur.filter((h) => h !== host);
-  await chrome.storage.local.set({ lightModeHosts: hosts });
+  await hydrateLightHostsCache();
+  const isLight = !cachedLightHosts.has(host);
+  if (isLight) cachedLightHosts.add(host);
+  else cachedLightHosts.delete(host);
+  const hosts = Array.from(cachedLightHosts);
+  await chrome.storage.local.set({ lightModeHosts: hosts }).catch(() => {});
   return { isLight, hosts };
 }
 
-async function clearLegacyInvertCss(tabId) {
+async function syncIcon(tabId, isLight, host, force = false) {
   if (!tabId) return;
-  try {
-    await chrome.scripting.removeCSS({ target: { tabId }, css: LEGACY_INVERT_CSS });
-  } catch {
-    // Ignore internal pages or non-injected tabs
-  }
-}
+  const wasLight = lightTabIds.has(tabId);
+  // Default manifest icon/title is already Night Mode (moon); zero Chrome API calls needed
+  // unless forced (explicit toggle/external sync/post-SW-restart transition back to dark)
+  if (!force && !isLight && !wasLight) return;
+  if (!force && isLight && wasLight && lightTabIds.get(tabId) === (host || '')) return;
 
-async function applyTabColorScheme(tabId, isLight) {
-  if (!tabId) return;
-  await clearLegacyInvertCss(tabId);
-  try {
-    await chrome.scripting.removeCSS({ target: { tabId }, css: ONLY_LIGHT_CSS });
-  } catch {
-    // Restricted internal pages
+  if (isLight) {
+    lightTabIds.set(tabId, host || '');
+  } else {
+    lightTabIds.delete(tabId);
   }
-}
 
-async function syncIcon(tabId, isLight, host) {
   const iconSet = isLight
     ? { 16: 'icons/sun16.png', 48: 'icons/sun48.png' }
     : { 16: 'icons/moon16.png', 48: 'icons/moon48.png' };
@@ -91,46 +115,67 @@ async function syncIcon(tabId, isLight, host) {
     await chrome.action.setIcon({ tabId, path: iconSet });
     await chrome.action.setTitle({ tabId, title });
   } catch {
-    // Ignore closed tab
+    lightTabIds.delete(tabId);
   }
 }
+
+hydrateLightHostsCache();
 
 chrome.action.onClicked.addListener(async (tab) => {
   const host = hostFromUrl(tab?.url);
   if (!host || !tab?.id) return;
   const { isLight } = await toggleCompanionHost(host, tab.id);
-  await applyTabColorScheme(tab.id, isLight);
-  await syncIcon(tab.id, isLight, host);
-});
-
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.status !== 'loading' && changeInfo.status !== 'complete') return;
-  const host = hostFromUrl(tab?.url);
-  if (!host) {
-    await syncIcon(tabId, false, '');
-    return;
-  }
-  const isLight = await queryCompanionHostState(host);
-  await applyTabColorScheme(tabId, isLight);
-  await syncIcon(tabId, isLight, host);
-});
-
-chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  // Always force icon update on explicit toggle so MV3 SW idle restarts never strand a sun icon
+  await syncIcon(tab.id, isLight, host, true);
+  // Keep any sibling tabs on the same host in sync without an onActivated listener
   try {
-    const tab = await chrome.tabs.get(tabId);
-    const host = hostFromUrl(tab?.url);
-    const isLight = host ? await queryCompanionHostState(host) : false;
-    await syncIcon(tabId, isLight, host);
+    const siblings = await chrome.tabs.query({ url: [`http://${host}/*`, `https://${host}/*`] });
+    for (const s of siblings) {
+      if (s?.id && s.id !== tab.id) syncIcon(s.id, isLight, host, true);
+    }
   } catch {
     // Ignore
   }
 });
 
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo.url && changeInfo.status !== 'complete') return;
+  if (cacheHydrated && cachedLightHosts.size === 0 && !lightTabIds.has(tabId)) return;
+  const host = hostFromUrl(changeInfo.url || tab?.url);
+  if (!host) {
+    if (lightTabIds.has(tabId)) syncIcon(tabId, false, '', true);
+    return;
+  }
+  const apply = () => {
+    const isLight = cachedLightHosts.has(host);
+    // Always force repaint on committed navigation/reload because Chromium resets per-tab
+    // action icons back to manifest defaults (moon) on every PrimaryPageChanged event.
+    if (isLight || lightTabIds.has(tabId)) {
+      syncIcon(tabId, isLight, host, true);
+    }
+  };
+  if (cacheHydrated) {
+    apply();
+    return;
+  }
+  hydrateLightHostsCache().then(apply);
+});
+
+chrome.tabs.onRemoved?.addListener((tabId) => {
+  lightTabIds.delete(tabId);
+});
+
 chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
   (async () => {
     if (msg?.type === 'EDGIER_SYNC_DARK_ICON' && msg.tabId) {
-      await applyTabColorScheme(msg.tabId, Boolean(msg.isLight));
-      await syncIcon(msg.tabId, Boolean(msg.isLight), msg.host || '');
+      toggleGeneration += 1;
+      const host = String(msg.host || '').toLowerCase();
+      const isLight = Boolean(msg.isLight);
+      if (host) {
+        if (isLight) cachedLightHosts.add(host);
+        else cachedLightHosts.delete(host);
+      }
+      await syncIcon(msg.tabId, isLight, host, true);
       sendResponse({ ok: true });
       return;
     }

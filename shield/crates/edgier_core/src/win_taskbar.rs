@@ -59,13 +59,13 @@ mod win32_impl {
     use super::{build_relaunch_command, find_launcher_assets};
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
-    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::ptr::null_mut;
     use std::time::Duration;
 
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
     const WM_SETICON: u32 = 0x0080;
     const ICON_SMALL: usize = 0;
     const ICON_BIG: usize = 1;
@@ -146,9 +146,35 @@ mod win32_impl {
         vtbl: *const IPropertyStoreVtbl,
     }
 
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+        fn CloseHandle(hObject: isize) -> i32;
+        fn QueryFullProcessImageNameW(
+            hProcess: isize,
+            dwFlags: u32,
+            lpExeName: *mut u16,
+            lpdwSize: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            ProcessHandle: isize,
+            ProcessInformationClass: u32,
+            ProcessInformation: *mut c_void,
+            ProcessInformationLength: u32,
+            ReturnLength: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "user32")]
@@ -315,23 +341,79 @@ mod win32_impl {
         1
     }
 
-    fn query_edgier_profile_pids() -> HashSet<u32> {
-        let mut set = HashSet::new();
-        let script = "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine -like '*Edgier*profile*' -and $_.CommandLine -notlike '*--type=*' } | ForEach-Object { $_.ProcessId }";
-        if let Ok(out) = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if let Ok(pid) = line.trim().parse::<u32>() {
-                        set.insert(pid);
+    fn is_edgier_browser_pid_native(pid: u32) -> bool {
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
+        const STATUS_BUFFER_TOO_SMALL: i32 = 0xC0000023u32 as i32;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return false;
+            }
+            let mut is_edgier = false;
+            let mut img_buf = [0u16; 512];
+            let mut img_len = img_buf.len() as u32;
+            if QueryFullProcessImageNameW(handle, 0, img_buf.as_mut_ptr(), &mut img_len) != 0
+                && img_len > 0
+            {
+                let exe = String::from_utf16_lossy(&img_buf[..img_len as usize]).to_ascii_lowercase();
+                if exe.ends_with("\\msedge.exe") {
+                    let mut needed: u32 = 0;
+                    let probe_status = NtQueryInformationProcess(
+                        handle,
+                        PROCESS_COMMAND_LINE_INFORMATION,
+                        null_mut(),
+                        0,
+                        &mut needed,
+                    );
+                    let probe_ok = probe_status >= 0
+                        || probe_status == STATUS_INFO_LENGTH_MISMATCH
+                        || probe_status == STATUS_BUFFER_TOO_SMALL;
+                    let alloc_bytes = needed as usize;
+                    if probe_ok
+                        && alloc_bytes >= std::mem::size_of::<UnicodeString>()
+                        && alloc_bytes <= 65536
+                    {
+                        // 8-byte aligned backing allocation for UNICODE_STRING and its UTF-16 payload
+                        let word_count = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
+                        let mut buf = vec![0u64; word_count];
+                        let buf_cap_bytes = word_count * std::mem::size_of::<u64>();
+                        let mut ret_len: u32 = 0;
+                        let status = NtQueryInformationProcess(
+                            handle,
+                            PROCESS_COMMAND_LINE_INFORMATION,
+                            buf.as_mut_ptr() as *mut c_void,
+                            buf_cap_bytes as u32,
+                            &mut ret_len,
+                        );
+                        if status >= 0 {
+                            let us = &*(buf.as_ptr() as *const UnicodeString);
+                            let byte_len = us.length as usize;
+                            let ptr_addr = us.buffer as usize;
+                            let buf_start = buf.as_ptr() as usize;
+                            let buf_end = buf_start.saturating_add(buf_cap_bytes);
+                            if !us.buffer.is_null()
+                                && byte_len > 0
+                                && byte_len % 2 == 0
+                                && ptr_addr % std::mem::align_of::<u16>() == 0
+                                && ptr_addr >= buf_start
+                                && ptr_addr
+                                    .checked_add(byte_len)
+                                    .is_some_and(|end| end <= buf_end)
+                            {
+                                let char_count = byte_len / 2;
+                                let slice = std::slice::from_raw_parts(us.buffer, char_count);
+                                let cmd = String::from_utf16_lossy(slice).to_ascii_lowercase();
+                                is_edgier = cmd.contains("edgier")
+                                    && cmd.contains("profile")
+                                    && !cmd.contains("--type=");
+                            }
+                        }
                     }
                 }
             }
+            let _ = CloseHandle(handle);
+            is_edgier
         }
-        set
     }
 
     fn ensure_hwnd_stamped(
@@ -488,12 +570,10 @@ mod win32_impl {
             let active_hwnd_ids: HashSet<isize> = candidates.iter().map(|(h, _)| *h).collect();
             first_seen_hwnds.retain(|h, _| active_hwnd_ids.contains(h));
 
-            let has_unknown_pid = candidates.iter().any(|(_, p)| !pid_cache.contains_key(p));
-            if has_unknown_pid {
-                let edgier_pids = query_edgier_profile_pids();
-                for &(_, pid) in &candidates {
-                    pid_cache.entry(pid).or_insert_with(|| edgier_pids.contains(&pid));
-                }
+            for &(_, pid) in &candidates {
+                pid_cache
+                    .entry(pid)
+                    .or_insert_with(|| is_edgier_browser_pid_native(pid));
             }
 
             let now = std::time::Instant::now();
