@@ -296,7 +296,8 @@ test('Meet QoS: detects active Google Meet call URLs and skips idle landing page
   assert.equal(isGoogleMeetCallUrl('chrome://extensions'), false);
 });
 
-test('Navigation Guard: allows trusted apps, prompts InPrivate user clicks, and enforces allowlist/denylist', () => {
+test('Navigation Guard: allows verified clicks, blocks click-hijacks & unverified InPrivate tabs, enforces allow/deny', () => {
+  // Unverified cross-origin new tab in InPrivate blocks (shows actionable toast)
   assert.equal(
     evaluateNavAction({
       enabled: true,
@@ -305,10 +306,44 @@ test('Navigation Guard: allows trusted apps, prompts InPrivate user clicks, and 
       targetUrl: 'https://external.example.org/out',
       isNewTab: true,
       isTrusted: true,
+      verifiedLinkClick: false,
       allowlist: [],
       denylist: []
     }),
-    'prompt'
+    'block'
+  );
+
+  // Verified visible link / middle-click in InPrivate is allowed cleanly (Shield still checks reputation)
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: true,
+      currentUrl: 'https://news.example.com/article',
+      targetUrl: 'https://external.example.org/out',
+      isNewTab: true,
+      isTrusted: true,
+      verifiedLinkClick: true,
+      suspicious: false,
+      allowlist: [],
+      denylist: []
+    }),
+    'allow'
+  );
+
+  // Suspected hidden overlay / click-hijack is blocked EVEN in Normal mode with isTrusted=true
+  assert.equal(
+    evaluateNavAction({
+      enabled: true,
+      isPrivate: false,
+      currentUrl: 'https://stream.example.com/watch',
+      targetUrl: 'https://scam-pop.xyz/offer',
+      isNewTab: true,
+      isTrusted: true,
+      suspicious: true,
+      allowlist: [],
+      denylist: []
+    }),
+    'block'
   );
 
   // Unsolicited background popup in InPrivate still blocks
@@ -340,7 +375,7 @@ test('Navigation Guard: allows trusted apps, prompts InPrivate user clicks, and 
     'block'
   );
 
-  // Unsolicited popup on untrusted site prompts in Normal mode
+  // Unsolicited popup on untrusted site blocks in Normal mode (shows transparent toast)
   assert.equal(
     evaluateNavAction({
       enabled: true,
@@ -352,10 +387,10 @@ test('Navigation Guard: allows trusted apps, prompts InPrivate user clicks, and 
       allowlist: [],
       denylist: []
     }),
-    'prompt'
+    'block'
   );
 
-  // Intentional user click on _blank link allowed in Normal mode
+  // Intentional verified user click on _blank link allowed in Normal mode
   assert.equal(
     evaluateNavAction({
       enabled: true,
@@ -364,6 +399,7 @@ test('Navigation Guard: allows trusted apps, prompts InPrivate user clicks, and 
       targetUrl: 'https://external.example.org/out',
       isNewTab: true,
       isTrusted: true,
+      suspicious: false,
       allowlist: [],
       denylist: []
     }),
@@ -1561,29 +1597,57 @@ test('Startup Extension Onboarding Guard: suppresses recurring post-install tabs
   }
 });
 
-test('shouldKeepInCurrentTab prevents forced new tabs unless user explicitly requests one or OAuth popup', async () => {
-  const { shouldKeepInCurrentTab } = require('../content/nav-guard-main.js');
+test('shouldKeepInCurrentTab keeps noisy same-origin tabs while preserving calls, pinned tabs, external links, and middle-clicks', async () => {
+  const { shouldKeepInCurrentTab, classifyClickIntent } = require('../content/nav-guard-main.js');
   assert.equal(typeof shouldKeepInCurrentTab, 'function');
+  assert.equal(typeof classifyClickIntent, 'function');
 
-  // Plain left-click on a target=_blank article stays in current tab
+  // Same-origin forced _blank article on an ordinary unpinned tab stays in current tab
   assert.equal(
     shouldKeepInCurrentTab({
       noAutoNewTabs: true,
       userRequestedNewTab: false,
+      preserveCurrentTab: false,
       hasDownload: false,
-      targetUrl: 'https://example.org/article',
+      targetUrl: 'https://news.example.com/article-2',
       currentUrl: 'https://news.example.com/'
     }),
     true
   );
 
-  // User Ctrl/Middle/Shift-click ALWAYS opens a new tab
+  // Cross-origin genuine visible _blank link (e.g. Calendar -> Meet, Meet chat -> doc) opens in new tab
+  assert.equal(
+    shouldKeepInCurrentTab({
+      noAutoNewTabs: true,
+      userRequestedNewTab: false,
+      preserveCurrentTab: false,
+      hasDownload: false,
+      targetUrl: 'https://meet.google.com/abc-defg-hij',
+      currentUrl: 'https://calendar.google.com/calendar/u/0/r'
+    }),
+    false
+  );
+
+  // Active call / pinned tab / dirty editor ALWAYS preserves current tab even for same-origin links
+  assert.equal(
+    shouldKeepInCurrentTab({
+      noAutoNewTabs: true,
+      userRequestedNewTab: false,
+      preserveCurrentTab: true,
+      hasDownload: false,
+      targetUrl: 'https://app.example.com/subpage',
+      currentUrl: 'https://app.example.com/'
+    }),
+    false
+  );
+
+  // User Ctrl/Middle/Shift-click ALWAYS opens a new tab even on same-origin
   assert.equal(
     shouldKeepInCurrentTab({
       noAutoNewTabs: true,
       userRequestedNewTab: true,
       hasDownload: false,
-      targetUrl: 'https://example.org/article',
+      targetUrl: 'https://news.example.com/article-2',
       currentUrl: 'https://news.example.com/'
     }),
     false
@@ -1614,11 +1678,53 @@ test('shouldKeepInCurrentTab prevents forced new tabs unless user explicitly req
     shouldKeepInCurrentTab({
       noAutoNewTabs: false,
       userRequestedNewTab: false,
-      targetUrl: 'https://example.org/article',
+      targetUrl: 'https://news.example.com/article-2',
       currentUrl: 'https://news.example.com/'
     }),
     false
   );
+
+  // DOM Click-Hijack Classifier: hidden overlay, non-link popunder, target mismatch, detached anchor
+  const overlayRes = classifyClickIntent({
+    currentUrl: 'https://stream.example.com/watch',
+    targetUrl: 'https://scam-pop.xyz/offer',
+    isNewTab: true,
+    isTrusted: true,
+    isTransparentOverlay: true
+  });
+  assert.equal(overlayRes.suspicious, true);
+  assert.equal(overlayRes.reasonCode, 'hidden_overlay');
+
+  const videoClickRes = classifyClickIntent({
+    currentUrl: 'https://stream.example.com/watch',
+    targetUrl: 'https://scam-pop.xyz/offer',
+    isNewTab: true,
+    isTrusted: true,
+    isInsideInteractiveControl: false
+  });
+  assert.equal(videoClickRes.suspicious, true);
+  assert.equal(videoClickRes.reasonCode, 'click_hijack');
+
+  const mismatchRes = classifyClickIntent({
+    currentUrl: 'https://stream.example.com/watch',
+    targetUrl: 'https://scam-pop.xyz/offer',
+    isNewTab: true,
+    isTrusted: true,
+    isInsideInteractiveControl: true,
+    clickedHref: 'https://stream.example.com/episode-2'
+  });
+  assert.equal(mismatchRes.suspicious, true);
+  assert.equal(mismatchRes.reasonCode, 'link_hijack');
+
+  const legitMeetLink = classifyClickIntent({
+    currentUrl: 'https://calendar.google.com/calendar/u/0/r',
+    targetUrl: 'https://meet.google.com/abc-defg-hij',
+    isNewTab: true,
+    isTrusted: true,
+    isInsideInteractiveControl: true,
+    clickedHref: 'https://meet.google.com/abc-defg-hij'
+  });
+  assert.equal(legitMeetLink.suspicious, false);
 });
 
 test('Pinned Tabs Eager Preload: wakes unloaded or discarded background http(s) pinned tabs only', () => {

@@ -409,12 +409,13 @@ function extractTargetHost(targetUrl) {
   }
 }
 
-function recordNavPermit(sourceTabId, targetHost) {
+function recordNavPermit(sourceTabId, targetHost, ttlMs = 3500) {
   if (typeof sourceTabId !== 'number' || sourceTabId < 0) return;
   const now = Date.now();
+  const clampedTtl = Math.min(15000, Math.max(1000, Number(ttlMs) || 3500));
   const list = (authorizedNewTabPermits.get(sourceTabId) || []).filter((p) => p.expiresAt > now);
-  list.push({ host: String(targetHost || '*').trim().toLowerCase() || '*', expiresAt: now + 3000 });
-  if (list.length > 8) list.splice(0, list.length - 8);
+  list.push({ host: String(targetHost || '*').trim().toLowerCase() || '*', expiresAt: now + clampedTtl });
+  if (list.length > 10) list.splice(0, list.length - 10);
   authorizedNewTabPermits.set(sourceTabId, list);
 }
 
@@ -460,6 +461,36 @@ function clearBlankWatcher(tabId) {
   }
 }
 
+async function classifyNavTargetWithShield(sourceUrl, targetUrl) {
+  try {
+    const res = await apiFetch('/v1/nav/classify', {
+      method: 'POST',
+      body: { source_url: sourceUrl || '', target_url: targetUrl || '' },
+      timeoutMs: 350
+    });
+    if (res?.ok && res.data) {
+      return res.data;
+    }
+  } catch {}
+  return { ok: false, verdict: 'allow', threat: false };
+}
+
+async function notifyBlockedTabToast(openerTabId, { targetUrl, reasonLabel, reasonCode, isSuspicious = true }) {
+  if (typeof openerTabId !== 'number' || openerTabId < 0) return;
+  await chrome.tabs.update(openerTabId, { active: true }).catch(() => {});
+  await chrome.tabs.sendMessage(
+    openerTabId,
+    {
+      type: 'EDGIER_NAV_GUARD_SHOW_BLOCKED_TOAST',
+      targetUrl,
+      reasonLabel: reasonLabel || 'Blocked popup redirect',
+      reasonCode: reasonCode || 'background_guard',
+      isSuspicious: Boolean(isSuspicious)
+    },
+    { frameId: 0 }
+  ).catch(() => {});
+}
+
 async function handleInPrivateNewTabDecision({ targetTabId, openerTabId, sourceUrl, targetUrl }) {
   const profiles = await getSiteProfiles();
   const srcHost = normStartupHost(sourceUrl);
@@ -470,6 +501,27 @@ async function handleInPrivateNewTabDecision({ targetTabId, openerTabId, sourceU
   }
   const cfg = await getNavGuardConfig();
   const hasPermit = consumeOrMatchNavPermit(openerTabId, targetTabId, targetUrl);
+  const tgtHost = extractTargetHost(targetUrl);
+  const explicitlyAllowed =
+    (srcHost && navHostInList(srcHost, cfg.allowlist)) ||
+    (tgtHost && tgtHost !== '*' && navHostInList(tgtHost, cfg.allowlist));
+
+  // Always check Shield reputation for non-allowlisted cross-origin targets
+  if (cfg.enabled && !explicitlyAllowed && /^https?:/i.test(String(targetUrl || ''))) {
+    const shieldClass = await classifyNavTargetWithShield(sourceUrl, targetUrl);
+    if (shieldClass.verdict === 'block' && shieldClass.threat) {
+      clearBlankWatcher(targetTabId);
+      await chrome.tabs.remove(targetTabId).catch(() => {});
+      await notifyBlockedTabToast(openerTabId, {
+        targetUrl,
+        reasonLabel: shieldClass.reason_label || 'Suspected ad / scam redirect',
+        reasonCode: shieldClass.reason_code || 'ad_scam_domain',
+        isSuspicious: true
+      });
+      return;
+    }
+  }
+
   const verdict = evaluateBackgroundInPrivateTab({
     enabled: cfg.enabled,
     isPrivate: true,
@@ -491,18 +543,12 @@ async function handleInPrivateNewTabDecision({ targetTabId, openerTabId, sourceU
   if (verdict === 'block_and_prompt') {
     clearBlankWatcher(targetTabId);
     await chrome.tabs.remove(targetTabId).catch(() => {});
-    if (typeof openerTabId === 'number' && openerTabId >= 0) {
-      await chrome.tabs.update(openerTabId, { active: true }).catch(() => {});
-      await chrome.tabs.sendMessage(
-        openerTabId,
-        {
-          type: 'EDGIER_NAV_GUARD_SHOW_PROMPT',
-          targetUrl,
-          kindLabel: 'Allow new tab?'
-        },
-        { frameId: 0 }
-      ).catch(() => {});
-    }
+    await notifyBlockedTabToast(openerTabId, {
+      targetUrl,
+      reasonLabel: 'Unverified InPrivate new tab',
+      reasonCode: 'inprivate_unverified_tab',
+      isSuspicious: true
+    });
     return;
   }
   if (verdict === 'block_blank_watch') {
@@ -1282,6 +1328,13 @@ function scheduleAutoSyncPinnedTabs() {
         eagerPreloadedPinnedTabIds.delete(tabId);
         pinnedTabLastWakeAt.delete(tabId);
       }
+      if ('pinned' in info || (tab?.pinned && info.status === 'complete')) {
+        chrome.tabs.sendMessage(
+          tabId,
+          { type: 'EDGIER_NAV_GUARD_SYNC', isPinned: Boolean(tab?.pinned) },
+          { frameId: 0 }
+        ).catch(() => {});
+      }
       if (phase2PinnedPreloadStarted && tab?.pinned && !tab.incognito && (info.discarded === true || info.status === 'unloaded') && shouldEagerLoadPinnedTab(tab)) {
         const now = Date.now();
         const lastWake = pinnedTabLastWakeAt.get(tabId) || 0;
@@ -1393,9 +1446,30 @@ function scheduleAutoSyncPinnedTabs() {
         const tgtHost = tgtUrl.hostname.toLowerCase();
         if (navHostInList(srcHost, cfg.denylist) || navHostInList(tgtHost, cfg.denylist)) {
           await chrome.tabs.remove(details.tabId).catch(() => {});
+          await notifyBlockedTabToast(details.sourceTabId, {
+            targetUrl: details.url,
+            reasonLabel: 'Blocked denied domain',
+            reasonCode: 'denylist_domain',
+            isSuspicious: true
+          });
           return;
         }
         if (navHostInList(srcHost, cfg.allowlist) || navHostInList(tgtHost, cfg.allowlist)) return;
+
+        // Shield Reputation Backstop (Normal mode): kills disguised ad/popunder/scam domains
+        // even if triggered from a seemingly normal click, with transparent 1-click toast.
+        const shieldClass = await classifyNavTargetWithShield(sourceTab.url || '', details.url || '');
+        if (shieldClass.verdict === 'block' && shieldClass.threat) {
+          await chrome.tabs.remove(details.tabId).catch(() => {});
+          await notifyBlockedTabToast(details.sourceTabId, {
+            targetUrl: details.url,
+            reasonLabel: shieldClass.reason_label || 'Suspected ad / scam redirect',
+            reasonCode: shieldClass.reason_code || 'ad_scam_domain',
+            isSuspicious: true
+          });
+          return;
+        }
+
         if (navHostInList(srcHost, NAV_GUARD_TRUSTED_APP_DOMAINS) || navHostInList(tgtHost, NAV_GUARD_TRUSTED_APP_DOMAINS)) return;
         // Let the in-page 4-button prompt (Allow Always / Allow this time / Deny / Deny Always)
         // govern user-initiated clicks cleanly; only auto-close tabs when explicitly denied above.
@@ -1840,7 +1914,7 @@ function scheduleAutoSyncPinnedTabs() {
         }
         case 'EDGIER_NAV_GUARD_PERMIT_NEXT': {
           if (sender.tab?.id != null) {
-            recordNavPermit(sender.tab.id, msg.targetHost || '*');
+            recordNavPermit(sender.tab.id, msg.targetHost || '*', msg.ttlMs);
           }
           sendResponse({ ok: true });
           return;
@@ -1850,9 +1924,11 @@ function scheduleAutoSyncPinnedTabs() {
             await chrome.tabs.sendMessage(
               sender.tab.id,
               {
-                type: 'EDGIER_NAV_GUARD_SHOW_PROMPT',
+                type: 'EDGIER_NAV_GUARD_SHOW_BLOCKED_TOAST',
                 targetUrl: msg.targetUrl,
-                kindLabel: msg.kindLabel || 'Allow new tab?'
+                reasonLabel: msg.reasonLabel || msg.kindLabel || 'Blocked popup redirect',
+                reasonCode: msg.reasonCode || 'subframe_popup',
+                isSuspicious: msg.isSuspicious !== false
               },
               { frameId: 0 }
             ).catch(() => {});

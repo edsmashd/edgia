@@ -780,7 +780,7 @@ async function refreshNavGuardPill() {
     if (sub) {
       sub.textContent = !enabled
         ? 'Popup and redirect guard paused'
-        : (isPriv ? 'Prompts on InPrivate new tabs; allows trusted apps' : 'Blocks unsolicited popups; allows clicks & trusted apps');
+        : (isPriv ? 'Strict InPrivate guard: blocks unverified & scam popups' : 'Blocks hidden overlays, popunders & scam redirects');
     }
     const permSub = $('nav-perms-summary');
     if (permSub) {
@@ -808,8 +808,8 @@ async function refreshNoAutoNewTabsPill() {
     setSwitch(sw, enabled);
     if (sub) {
       sub.textContent = enabled
-        ? 'Only open new tabs on Ctrl/middle-click'
-        : 'Sites may open links in new tabs automatically';
+        ? 'Preserves calls, pinned tabs, external links & middle-click'
+        : 'All sites may open same-site links in new tabs';
     }
   } catch {}
 }

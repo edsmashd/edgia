@@ -79,6 +79,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/media/download", post(post_media_download))
         .route("/v1/media/downloads", get(get_media_downloads))
         .route("/v1/qos/meet", post(post_qos_meet))
+        .route("/v1/nav/classify", post(post_nav_classify))
         .route("/v1/preconnect", post(post_preconnect))
         .route("/v1/system/startup", get(get_system_startup).patch(patch_system_startup))
         .route("/v1/updates/status", get(get_updates_status))
@@ -1702,5 +1703,266 @@ async fn post_updates_apply_restart(State(state): State<Arc<AppState>>) -> Respo
             Json(json!({ "ok": false, "error": err.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct NavClassifyRequest {
+    source_url: Option<String>,
+    target_url: String,
+}
+
+const POPUNDER_AD_DOMAINS: &[&str] = &[
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    "exoclick.com",
+    "juicyads.com",
+    "adsterra.com",
+    "hilltopads.net",
+    "monetag.com",
+    "clickadu.com",
+    "trafficjunky.net",
+    "trafficstars.com",
+    "realsrv.com",
+    "twinrdsrv.com",
+    "onclickalgo.com",
+    "pushame.com",
+    "highperformanceformat.com",
+    "profitablegatecpm.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "outbrain.com",
+    "taboola.com",
+    "mgid.com",
+    "revcontent.com",
+];
+
+fn is_popunder_bounce_url(parsed: &url::Url) -> bool {
+    let path = parsed.path().to_ascii_lowercase();
+    let looks_like_bounce_path = [
+        "/click", "/pop", "/out", "/go/", "/jump", "/redirect", "/redir", "/track", "/r/",
+        "/visit", "/offer", "/promo", "/adclick",
+    ]
+    .iter()
+    .any(|seg| path.contains(seg));
+    if !looks_like_bounce_path {
+        return false;
+    }
+    let ad_param_hits = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            matches!(
+                kl.as_str(),
+                "zoneid"
+                    | "clickid"
+                    | "click_id"
+                    | "subid"
+                    | "sub_id"
+                    | "banid"
+                    | "pubid"
+                    | "popunder"
+                    | "adurl"
+                    | "aff_id"
+                    | "affid"
+                    | "campaign_id"
+                    | "biddid"
+                    | "zone"
+            )
+        })
+        .count();
+    ad_param_hits >= 2
+}
+
+pub(crate) fn classify_nav_destination(
+    state: &AppState,
+    source_url: Option<&str>,
+    target_url: &str,
+) -> serde_json::Value {
+    let Ok(parsed) = url::Url::parse(target_url.trim()) else {
+        return json!({
+            "ok": true,
+            "verdict": "allow",
+            "threat": false,
+            "reason_code": "non_http",
+            "reason_label": "Non-HTTP URL"
+        });
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return json!({
+            "ok": true,
+            "verdict": "allow",
+            "threat": false,
+            "reason_code": "non_http",
+            "reason_label": "Non-HTTP URL"
+        });
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return json!({
+            "ok": true,
+            "verdict": "allow",
+            "threat": false,
+            "reason_code": "clean",
+            "reason_label": "Clean destination"
+        });
+    };
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let same_origin = source_url
+        .and_then(|s| url::Url::parse(s).ok())
+        .map(|su| su.origin() == parsed.origin())
+        .unwrap_or(false);
+
+    let overrides = state
+        .overrides
+        .read()
+        .expect("overrides lock poisoned")
+        .clone();
+    if overrides
+        .block_forever
+        .iter()
+        .any(|p| crate::filter::host_matches_pattern(&host, p))
+    {
+        return json!({
+            "ok": true,
+            "verdict": "block",
+            "threat": true,
+            "host": host,
+            "reason_code": "blocked_domain",
+            "reason_label": "Blocked domain"
+        });
+    }
+    if overrides
+        .allow
+        .iter()
+        .any(|p| crate::filter::host_matches_pattern(&host, p))
+        || state.quarantine.is_proceed_once_allowed(&host)
+    {
+        return json!({
+            "ok": true,
+            "verdict": "allow",
+            "threat": false,
+            "host": host,
+            "reason_code": "allowlisted",
+            "reason_label": "Allowlisted domain"
+        });
+    }
+
+    if !same_origin {
+        if POPUNDER_AD_DOMAINS
+            .iter()
+            .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        {
+            return json!({
+                "ok": true,
+                "verdict": "block",
+                "threat": true,
+                "host": host,
+                "reason_code": "popunder_network",
+                "reason_label": "Suspected popunder / ad network"
+            });
+        }
+
+        let filter = state.filter_snapshot();
+        if let Some((rule, kind)) =
+            crate::filter::FilterEngine::is_blocked_host(filter.as_ref(), &host, &overrides)
+        {
+            let (code, label) = match kind {
+                crate::filter::BlockKind::Threat => ("scam_threat_domain", "Suspected scam / threat domain"),
+                crate::filter::BlockKind::Ad => ("ad_scam_domain", "Suspected ad / popunder domain"),
+                crate::filter::BlockKind::Tracker => ("tracker_redirect", "Suspected ad-tracker redirect"),
+            };
+            return json!({
+                "ok": true,
+                "verdict": "block",
+                "threat": true,
+                "host": host,
+                "rule": rule,
+                "reason_code": code,
+                "reason_label": label
+            });
+        }
+
+        if is_popunder_bounce_url(&parsed) {
+            return json!({
+                "ok": true,
+                "verdict": "block",
+                "threat": true,
+                "host": host,
+                "reason_code": "popunder_bounce",
+                "reason_label": "Suspected ad-redirect bounce"
+            });
+        }
+
+        if let Some(age_days) = state.quarantine.cached_domain_age_days(&host) {
+            if age_days < 14 {
+                return json!({
+                    "ok": true,
+                    "verdict": "block",
+                    "threat": true,
+                    "host": host,
+                    "domain_age_days": age_days,
+                    "reason_code": "newly_registered_domain",
+                    "reason_label": "Newly registered suspicious domain"
+                });
+            }
+        }
+    }
+
+    json!({
+        "ok": true,
+        "verdict": "allow",
+        "threat": false,
+        "host": host,
+        "reason_code": "clean",
+        "reason_label": "Clean destination"
+    })
+}
+
+async fn post_nav_classify(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<NavClassifyRequest>,
+) -> impl IntoResponse {
+    Json(classify_nav_destination(
+        &state,
+        req.source_url.as_deref(),
+        &req.target_url,
+    ))
+}
+
+#[cfg(test)]
+mod nav_classify_tests {
+    use super::*;
+    use crate::paths::EdgierPaths;
+    use tempfile::TempDir;
+
+    #[test]
+    fn nav_classify_blocks_popunder_and_bounce_and_allows_clean_links() {
+        let tmp = TempDir::new().unwrap();
+        let state = AppState::bootstrap(EdgierPaths::from_root(tmp.path().to_path_buf()), 0, 0).unwrap();
+
+        let pop = classify_nav_destination(
+            &state,
+            Some("https://stream.example.com/watch"),
+            "https://cdn.popads.net/click?zoneid=12",
+        );
+        assert_eq!(pop["verdict"], "block");
+        assert_eq!(pop["threat"], true);
+
+        let bounce = classify_nav_destination(
+            &state,
+            Some("https://stream.example.com/watch"),
+            "https://random-promo.example/out/click?zoneid=99&clickid=abc123",
+        );
+        assert_eq!(bounce["verdict"], "block");
+        assert_eq!(bounce["reason_code"], "popunder_bounce");
+
+        let meet = classify_nav_destination(
+            &state,
+            Some("https://calendar.google.com/calendar/u/0/r"),
+            "https://meet.google.com/abc-defg-hij",
+        );
+        assert_eq!(meet["verdict"], "allow");
+        assert_eq!(meet["threat"], false);
     }
 }

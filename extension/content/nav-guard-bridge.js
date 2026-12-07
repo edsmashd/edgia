@@ -36,7 +36,7 @@
     return 'aggressive';
   }
 
-  function publishDataset({ enabled, noAutoNewTabs, isPrivate, allowlist, denylist, siteLevel }) {
+  function publishDataset({ enabled, noAutoNewTabs, isPrivate, isPinned, allowlist, denylist, siteLevel }) {
     const root = document.documentElement;
     if (!root) return;
     if (typeof enabled === 'boolean') {
@@ -54,6 +54,9 @@
     root.dataset.edgierNoAutoNewTabs = globalNoAutoNewTabs && currentSiteLevel !== 'native' ? '1' : '0';
     if (typeof isPrivate === 'boolean') {
       root.dataset.edgierPrivate = isPrivate ? '1' : '0';
+    }
+    if (typeof isPinned === 'boolean') {
+      root.dataset.edgierTabPinned = isPinned ? '1' : '0';
     }
     if (Array.isArray(allowlist)) {
       root.dataset.edgierNavAllowlist = JSON.stringify(allowlist);
@@ -156,15 +159,18 @@
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     const onRuntimeMessage = (msg) => {
       if (!msg) return;
-      if (msg.type === 'EDGIER_NAV_GUARD_SHOW_PROMPT') {
+      if (msg.type === 'EDGIER_NAV_GUARD_SHOW_PROMPT' || msg.type === 'EDGIER_NAV_GUARD_SHOW_BLOCKED_TOAST') {
         try {
           if (window.top === window) {
             window.postMessage(
               {
                 source: 'edgier-nav-guard-bridge',
-                type: 'EDGIER_NAV_GUARD_SHOW_PROMPT',
+                type: 'EDGIER_NAV_GUARD_SHOW_BLOCKED_TOAST',
                 targetUrl: msg.targetUrl,
                 kindLabel: msg.kindLabel,
+                reasonLabel: msg.reasonLabel || msg.kindLabel,
+                reasonCode: msg.reasonCode || 'background_guard',
+                isSuspicious: msg.isSuspicious !== false,
               },
               '*'
             );
@@ -179,6 +185,7 @@
           typeof msg.isPrivate === 'boolean'
             ? Boolean(msg.isPrivate || initialIncognito)
             : undefined,
+        isPinned: typeof msg.isPinned === 'boolean' ? msg.isPinned : undefined,
         allowlist: Array.isArray(msg.allowlist) ? msg.allowlist : undefined,
         denylist: Array.isArray(msg.denylist) ? msg.denylist : undefined,
       });
@@ -224,6 +231,7 @@
           const p = chrome.runtime?.sendMessage({
             type: 'EDGIER_NAV_GUARD_PERMIT_NEXT',
             targetHost: data.targetHost || '*',
+            ttlMs: typeof data.ttlMs === 'number' ? data.ttlMs : 3500,
           });
           if (p && typeof p.then === 'function') {
             p.then(ack, ack);
@@ -239,6 +247,9 @@
             type: 'EDGIER_NAV_GUARD_SUBFRAME_PROMPT',
             targetUrl: data.targetUrl,
             kindLabel: data.kindLabel,
+            reasonLabel: data.reasonLabel,
+            reasonCode: data.reasonCode,
+            isSuspicious: data.isSuspicious,
           })
           .catch(() => {});
       }

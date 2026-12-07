@@ -104,6 +104,18 @@ impl QuarantineEngine {
         guard.contains_key(&norm)
     }
 
+    pub fn cached_domain_age_days(&self, host: &str) -> Option<u64> {
+        let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let registrable = registrable_domain(&norm);
+        let guard = self.rdap_cache.read().expect("rdap cache lock poisoned");
+        let created_ts = *guard.get(&registrable)?;
+        let age_secs = Utc::now().timestamp().saturating_sub(created_ts);
+        if age_secs < 0 {
+            return None;
+        }
+        Some((age_secs / 86_400) as u64)
+    }
+
     pub async fn check_host(
         &self,
         host: &str,

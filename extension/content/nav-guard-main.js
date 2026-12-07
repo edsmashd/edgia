@@ -44,6 +44,18 @@
     'l.threads.net'
   ];
 
+  const POPUP_AUTH_HOSTS = [
+    'accounts.google.com',
+    'login.microsoftonline.com',
+    'login.live.com',
+    'appleid.apple.com',
+    'checkout.stripe.com',
+    'paypal.com',
+    'auth0.com',
+    'okta.com',
+    'clerk.accounts.dev'
+  ];
+
   function hostMatchesList(host, list) {
     const clean = String(host || '').trim().toLowerCase();
     if (!clean || !Array.isArray(list)) return false;
@@ -56,18 +68,6 @@
   function isTrustedAppHost(host) {
     return hostMatchesList(host, TRUSTED_APP_DOMAINS);
   }
-
-  const POPUP_AUTH_HOSTS = [
-    'accounts.google.com',
-    'login.microsoftonline.com',
-    'login.live.com',
-    'appleid.apple.com',
-    'checkout.stripe.com',
-    'paypal.com',
-    'auth0.com',
-    'okta.com',
-    'clerk.accounts.dev'
-  ];
 
   function isPopupAuthOrCheckout(urlStr) {
     try {
@@ -85,22 +85,140 @@
     return /\b(width|height|popup)\s*=/i.test(f);
   }
 
+  /**
+   * Generalizable same-tab vs new-tab policy.
+   * Never overrides explicit user new-tab gestures (middle-click, Ctrl/Cmd/Shift),
+   * live calls/media sessions, pinned workspace tabs, dirty editors, OAuth modals,
+   * or genuine cross-origin links explicitly opening another app/site.
+   * When enabled, keeps noisy same-origin forced `_blank` tabs in the current tab.
+   */
   function shouldKeepInCurrentTab(opts) {
     if (!opts?.noAutoNewTabs) return false;
     if (opts?.userRequestedNewTab) return false;
+    if (opts?.preserveCurrentTab) return false;
     if (opts?.hasDownload) return false;
     if (hasModalPopupFeatures(opts?.features)) return false;
     const raw = String(opts?.targetUrl || '').trim();
     if (!raw) return false;
+    let cur;
     let tgt;
     try {
-      tgt = new URL(raw, String(opts?.currentUrl || 'http://localhost/'));
+      cur = new URL(String(opts?.currentUrl || 'http://localhost/'));
+      tgt = new URL(raw, cur.href);
     } catch {
       return false;
     }
     if (tgt.protocol !== 'http:' && tgt.protocol !== 'https:') return false;
     if (isPopupAuthOrCheckout(tgt.href)) return false;
+    // Preserve current tab for genuine cross-origin links (e.g. Calendar -> Meet,
+    // chat -> external link, email -> doc) unless caller explicitly passes sameOriginOnly: false.
+    const sameOriginOnly = opts?.sameOriginOnly !== false;
+    if (sameOriginOnly && cur.origin !== tgt.origin) {
+      return false;
+    }
     return true;
+  }
+
+  /**
+   * Generalizable DOM-intent & click-hijack classifier.
+   * Distinguishes legitimate user link/button clicks from transparent ad overlays,
+   * detached synthetic anchors, non-link click-hijacks, and redirect mismatches.
+   */
+  function classifyClickIntent(ctx) {
+    const isTrusted = ctx?.isTrusted !== false;
+    const isNewTab = Boolean(ctx?.isNewTab);
+    const userRequestedNewTab = Boolean(ctx?.userRequestedNewTab);
+
+    let cur = null;
+    let tgt = null;
+    try {
+      cur = new URL(String(ctx?.currentUrl || 'http://localhost/'));
+      const rawT = String(ctx?.targetUrl || '').trim();
+      if (rawT && !rawT.toLowerCase().startsWith('javascript:') && rawT.toLowerCase() !== 'about:blank') {
+        tgt = new URL(rawT, cur.href);
+      }
+    } catch {}
+    const crossOrigin = Boolean(cur && tgt && cur.origin !== tgt.origin);
+
+    if (ctx?.isTransparentOverlay) {
+      return {
+        suspicious: true,
+        reasonCode: 'hidden_overlay',
+        reasonLabel: 'Suspected hidden overlay (attention grabber)'
+      };
+    }
+
+    if (ctx?.isDetachedElement && (crossOrigin || !isTrusted)) {
+      return {
+        suspicious: true,
+        reasonCode: 'detached_link_hijack',
+        reasonLabel: 'Suspected click-hijack script'
+      };
+    }
+
+    if (ctx?.isMultiSpawn) {
+      return {
+        suspicious: true,
+        reasonCode: 'multi_spawn',
+        reasonLabel: 'Rapid multi-tab popup burst'
+      };
+    }
+
+    if (!isTrusted && isNewTab) {
+      return {
+        suspicious: true,
+        reasonCode: 'unsolicited_popup',
+        reasonLabel: 'Unsolicited popup script'
+      };
+    }
+
+    if (ctx?.isScriptedBlank && !ctx?.isInsideInteractiveControl && !userRequestedNewTab) {
+      return {
+        suspicious: true,
+        reasonCode: 'blank_popunder',
+        reasonLabel: 'Suspected popunder script'
+      };
+    }
+
+    // Target mismatch: user clicked a real visible <a href="https://a.com/...">,
+    // yet a JS handler tried to pop an unrelated cross-origin destination.
+    if (crossOrigin && ctx?.clickedHref && tgt) {
+      try {
+        const clickedUrl = new URL(String(ctx.clickedHref), cur ? cur.href : 'http://localhost/');
+        if (
+          (clickedUrl.protocol === 'http:' || clickedUrl.protocol === 'https:') &&
+          clickedUrl.origin !== tgt.origin &&
+          !ctx?.allowRedirectMismatch
+        ) {
+          return {
+            suspicious: true,
+            reasonCode: 'link_hijack',
+            reasonLabel: 'Suspected link hijack (redirect mismatch)'
+          };
+        }
+      } catch {}
+    }
+
+    // Non-interactive surface click (e.g. <video>, <canvas>, <body>, giant <div>)
+    // spawning a cross-origin new tab via window.open / synthetic click.
+    if (
+      isNewTab &&
+      crossOrigin &&
+      ctx?.isInsideInteractiveControl === false &&
+      !userRequestedNewTab
+    ) {
+      return {
+        suspicious: true,
+        reasonCode: 'click_hijack',
+        reasonLabel: 'Suspected click-hijack / popunder'
+      };
+    }
+
+    return {
+      suspicious: false,
+      reasonCode: 'user_intent',
+      reasonLabel: 'Verified user click'
+    };
   }
 
   function evaluateNavAction(opts) {
@@ -112,6 +230,9 @@
     const rawTarget = String(opts?.targetUrl || '').trim();
     const isNewTab = Boolean(opts?.isNewTab);
     const isTrusted = opts?.isTrusted !== false;
+    const suspicious = Boolean(opts?.suspicious);
+    const reasonCode = String(opts?.reasonCode || '');
+    const verifiedLinkClick = opts?.verifiedLinkClick;
     const allowlist = Array.isArray(opts?.allowlist) ? opts.allowlist : [];
     const denylist = Array.isArray(opts?.denylist) ? opts.denylist : [];
 
@@ -131,7 +252,12 @@
     const isBlankOrJsNewTab =
       isNewTab &&
       (rawTarget === '' || rawLower === 'about:blank' || rawLower.startsWith('javascript:'));
-    if (isBlankOrJsNewTab && isPrivate && !hostMatchesList(curHost, allowlist) && !isTrustedAppHost(curHost)) {
+    if (
+      isBlankOrJsNewTab &&
+      (suspicious || isPrivate) &&
+      !hostMatchesList(curHost, allowlist) &&
+      !isTrustedAppHost(curHost)
+    ) {
       return 'block';
     }
 
@@ -145,7 +271,7 @@
     if (tgt.protocol !== 'http:' && tgt.protocol !== 'https:') {
       return 'allow';
     }
-    if (tgt.origin === cur.origin) {
+    if (tgt.origin === cur.origin && !suspicious) {
       return 'allow';
     }
 
@@ -159,28 +285,49 @@
     if (hostMatchesList(curHost, allowlist) || hostMatchesList(tgtHost, allowlist)) {
       return 'allow';
     }
+
+    // High-confidence click-hijacks (hidden overlays, link mismatches, detached scripts, multi-spawns)
+    // are blocked EVERYWHERE — even on trusted domains — unless explicitly allowlisted by the user.
+    const isHardHijack =
+      suspicious &&
+      reasonCode !== 'unsolicited_popup' &&
+      reasonCode !== 'blank_popunder';
+    if (isHardHijack) {
+      return 'block';
+    }
+
+    // Trusted productivity/call apps (e.g. Meet, Calendar, Zoom, Teams, Slack) and installed
+    // extensions running inside them (e.g. meeting notetakers) are allowed to open clean tabs;
+    // Shield's /v1/nav/classify Reputation Gate still kills any ad/scam destination.
     if (isTrustedAppHost(curHost) || isTrustedAppHost(tgtHost)) {
       return 'allow';
     }
 
-    // Normal mode: allow intentional user clicks/actions; prompt on unsolicited programmatic popups.
+    if (suspicious) {
+      return 'block';
+    }
+
+    // Normal mode: allow verified intentional clicks; block unsolicited scripts with toast.
     if (!isPrivate && isTrusted) {
       return 'allow';
     }
-    // InPrivate: allow normal same-tab clicks; prompt (4-button notification) on user-clicked new tabs;
-    // block silent/unsolicited background popups unless explicitly allowlisted.
+    // InPrivate: allow same-tab clicks and verified direct link / middle-clicks cleanly
+    // (Shield Reputation backstop still kills any ad/scam domain); block unverified spawns.
     if (isPrivate && !isNewTab && isTrusted) {
       return 'allow';
     }
     if (isPrivate && isNewTab && isTrusted) {
-      return 'prompt';
+      if (verifiedLinkClick === true) {
+        return 'allow';
+      }
+      return 'block';
     }
 
-    return isPrivate ? 'block' : 'prompt';
+    return 'block';
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { evaluateNavAction, shouldKeepInCurrentTab };
+    module.exports = { evaluateNavAction, shouldKeepInCurrentTab, classifyClickIntent };
   }
   if (!rootScope || typeof rootScope.document === 'undefined') {
     return;
@@ -204,23 +351,323 @@
   const extraDeniedHosts = new Set();
   let bypassNext = false;
   let lastTrustedGestureAt = 0;
-  let toastTimer = null;
-  let activePromptHost = null;
+  let activeWebRtcCount = 0;
+  let activeMediaCapture = false;
+  let userEditedContent = false;
+  let lastSpawnAt = 0;
+  let lastSpawnCount = 0;
+  let activeToastHost = null;
+  let toastDismissTimer = null;
 
-  for (const evtName of ['pointerdown', 'click', 'keydown']) {
+  // Rich pointer/keyboard intent snapshot captured at pointerdown/mousedown/click
+  let lastIntent = {
+    ts: 0,
+    button: 0,
+    userRequestedNewTab: false,
+    isInsideInteractiveControl: false,
+    isTransparentOverlay: false,
+    clickedHref: '',
+    clickedTag: '',
+    isTrusted: false,
+  };
+
+  // Passive WebRTC + Media Capture detectors (zero polling, catches Meet/Zoom/Teams/Discord/Huddles)
+  try {
+    if (typeof rootScope.RTCPeerConnection === 'function' && !rootScope.__edgierRtcHooked) {
+      const OrigRTC = rootScope.RTCPeerConnection;
+      const WrappedRTC = function (...args) {
+        const pc = new OrigRTC(...args);
+        activeWebRtcCount += 1;
+        let decremented = false;
+        const dec = () => {
+          if (decremented) return;
+          decremented = true;
+          activeWebRtcCount = Math.max(0, activeWebRtcCount - 1);
+        };
+        try {
+          const origClose = pc.close.bind(pc);
+          pc.close = function (...cArgs) {
+            dec();
+            return origClose(...cArgs);
+          };
+          pc.addEventListener('connectionstatechange', () => {
+            if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+              dec();
+            }
+          });
+        } catch {}
+        return pc;
+      };
+      WrappedRTC.prototype = OrigRTC.prototype;
+      Object.setPrototypeOf(WrappedRTC, OrigRTC);
+      rootScope.RTCPeerConnection = WrappedRTC;
+      rootScope.__edgierRtcHooked = true;
+    }
+  } catch {}
+
+  try {
+    if (
+      rootScope.navigator?.mediaDevices?.getUserMedia &&
+      !rootScope.__edgierGumHooked
+    ) {
+      const md = rootScope.navigator.mediaDevices;
+      const origGum = md.getUserMedia.bind(md);
+      md.getUserMedia = function (...args) {
+        return origGum(...args).then((stream) => {
+          activeMediaCapture = true;
+          try {
+            const tracks = stream.getTracks ? stream.getTracks() : [];
+            const update = () => {
+              activeMediaCapture = tracks.some((t) => t.readyState === 'live');
+            };
+            tracks.forEach((t) => t.addEventListener('ended', update, { once: true }));
+          } catch {}
+          return stream;
+        });
+      };
+      rootScope.__edgierGumHooked = true;
+    }
+  } catch {}
+
+  // Passive dirty-editor signal (fires at most once per page load)
+  doc.addEventListener(
+    'input',
+    (ev) => {
+      if (!ev.isTrusted) return;
+      const el = ev.target instanceof Element ? ev.target : null;
+      if (!el) return;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA' || el.isContentEditable) {
+        userEditedContent = true;
+      }
+    },
+    abortCtrl ? { capture: true, passive: true, signal: abortCtrl.signal } : true
+  );
+
+  function hasActiveMediaPlayback() {
+    try {
+      if (rootScope.navigator?.mediaSession?.playbackState === 'playing') {
+        return true;
+      }
+      const mediaEls = doc.querySelectorAll('video, audio');
+      for (let i = 0; i < mediaEls.length && i < 12; i += 1) {
+        const m = mediaEls[i];
+        if (!m.paused && !m.ended && m.readyState > 1 && !m.muted) {
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  function shouldPreserveCurrentTab(state) {
+    if (state?.isPinned) return true;
+    if (activeWebRtcCount > 0 || activeMediaCapture) return true;
+    if (userEditedContent) return true;
+    if (hasActiveMediaPlayback()) return true;
+    return false;
+  }
+
+  function isElementTransparentOverlay(el) {
+    if (!(el instanceof Element)) return false;
+    try {
+      let cur = el;
+      const vw = Math.max(1, rootScope.innerWidth || 1280);
+      const vh = Math.max(1, rootScope.innerHeight || 720);
+      for (let depth = 0; depth < 3 && cur && cur !== doc.documentElement && cur !== doc.body; depth += 1) {
+        const style = rootScope.getComputedStyle(cur);
+        if (!style) break;
+        const rect = cur.getBoundingClientRect();
+        const areaRatio = (rect.width * rect.height) / (vw * vh);
+        const opacity = Number.parseFloat(style.opacity);
+        const isPositionedCover =
+          (style.position === 'fixed' || style.position === 'absolute') && areaRatio >= 0.35;
+        const hasVisibleText = (cur.textContent || '').trim().length > 0;
+        const hasVisualChild = Boolean(cur.querySelector && cur.querySelector('img, svg, picture, canvas'));
+        const tinyFont = Number.parseFloat(style.fontSize) === 0;
+        const isTransparent = !Number.isNaN(opacity) && opacity < 0.15;
+        const isBgTransparent =
+          style.backgroundColor === 'rgba(0, 0, 0, 0)' || style.backgroundColor === 'transparent';
+        if (isPositionedCover && (isTransparent || (isBgTransparent && !hasVisibleText && !hasVisualChild) || tinyFont)) {
+          return true;
+        }
+        // Smaller decoy invisible link sitting directly over video/media
+        if (cur.tagName === 'A' && (isTransparent || (tinyFont && !hasVisualChild))) {
+          return true;
+        }
+        cur = cur.parentElement;
+      }
+    } catch {}
+    return false;
+  }
+
+  function inspectInteractiveElement(targetEl) {
+    if (!(targetEl instanceof Element)) {
+      return { isInsideInteractiveControl: false, clickedHref: '', isTransparentOverlay: false };
+    }
+    const overlay = isElementTransparentOverlay(targetEl);
+    if (overlay) {
+      return { isInsideInteractiveControl: false, clickedHref: '', isTransparentOverlay: true };
+    }
+
+    const anchor = targetEl.closest ? targetEl.closest('a[href]') : null;
+    if (anchor) {
+      if (isElementTransparentOverlay(anchor)) {
+        return { isInsideInteractiveControl: false, clickedHref: '', isTransparentOverlay: true };
+      }
+      return {
+        isInsideInteractiveControl: true,
+        clickedHref: anchor.href || anchor.getAttribute('href') || '',
+        isTransparentOverlay: false,
+      };
+    }
+
+    const interactive = targetEl.closest
+      ? targetEl.closest('button, input[type="button"], input[type="submit"], [role="link"], [role="button"], [role="menuitem"], [role="option"]')
+      : null;
+    if (interactive) {
+      if (isElementTransparentOverlay(interactive)) {
+        return { isInsideInteractiveControl: false, clickedHref: '', isTransparentOverlay: true };
+      }
+      return {
+        isInsideInteractiveControl: true,
+        clickedHref: '',
+        isTransparentOverlay: false,
+      };
+    }
+
+    // Heuristic for custom SPA buttons (non-semantic divs with cursor:pointer, visible label/icon, normal size)
+    try {
+      const style = rootScope.getComputedStyle(targetEl);
+      const rect = targetEl.getBoundingClientRect();
+      const vw = Math.max(1, rootScope.innerWidth || 1280);
+      const vh = Math.max(1, rootScope.innerHeight || 720);
+      const reasonableSize = rect.width > 8 && rect.height > 8 && rect.width < vw * 0.7 && rect.height < vh * 0.4;
+      const hasContent =
+        (targetEl.textContent || '').trim().length > 0 ||
+        Boolean(targetEl.querySelector && targetEl.querySelector('svg, img'));
+      const nonMedia = targetEl.tagName !== 'VIDEO' && targetEl.tagName !== 'CANVAS' && targetEl.tagName !== 'BODY';
+      if (nonMedia && style?.cursor === 'pointer' && reasonableSize && hasContent) {
+        return { isInsideInteractiveControl: true, clickedHref: '', isTransparentOverlay: false };
+      }
+    } catch {}
+
+    return { isInsideInteractiveControl: false, clickedHref: '', isTransparentOverlay: false };
+  }
+
+  function recordPointerIntent(ev) {
+    if (!ev.isTrusted) return;
+    const now = Date.now();
+    lastTrustedGestureAt = now;
+    const targetEl = ev.target instanceof Element ? ev.target : null;
+    const info = inspectInteractiveElement(targetEl);
+    const isMiddle = ev.button === 1;
+    const userRequestedNewTab = Boolean(isMiddle || ev.ctrlKey || ev.metaKey || ev.shiftKey);
+    lastIntent = {
+      ts: now,
+      button: typeof ev.button === 'number' ? ev.button : 0,
+      userRequestedNewTab,
+      isInsideInteractiveControl: info.isInsideInteractiveControl,
+      isTransparentOverlay: info.isTransparentOverlay,
+      clickedHref: info.clickedHref,
+      clickedTag: targetEl ? targetEl.tagName : '',
+      isTrusted: true,
+    };
+
+    // Race-free pre-stamping at pointerdown (~100-200ms BEFORE click/auxclick opens the tab)
+    if (
+      (ev.type === 'pointerdown' || ev.type === 'mousedown') &&
+      info.isInsideInteractiveControl &&
+      !info.isTransparentOverlay &&
+      info.clickedHref
+    ) {
+      const anchor = targetEl?.closest ? targetEl.closest('a[href]') : null;
+      const tAttr = (anchor?.getAttribute('target') || '').trim().toLowerCase();
+      if (userRequestedNewTab || isNewTabTarget(tAttr)) {
+        emitPermitAsync(info.clickedHref, 4000);
+      }
+    }
+  }
+
+  for (const evtName of ['pointerdown', 'mousedown', 'click', 'auxclick']) {
     doc.addEventListener(
       evtName,
-      (ev) => {
-        if (ev.isTrusted) {
-          lastTrustedGestureAt = Date.now();
-        }
-      },
+      recordPointerIntent,
       abortCtrl ? { capture: true, signal: abortCtrl.signal } : true
     );
   }
 
+  doc.addEventListener(
+    'keydown',
+    (ev) => {
+      if (!ev.isTrusted) return;
+      const now = Date.now();
+      lastTrustedGestureAt = now;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        const active = doc.activeElement instanceof Element ? doc.activeElement : null;
+        const info = inspectInteractiveElement(active);
+        lastIntent = {
+          ts: now,
+          button: 0,
+          userRequestedNewTab: Boolean(ev.ctrlKey || ev.metaKey || ev.shiftKey),
+          isInsideInteractiveControl: info.isInsideInteractiveControl,
+          isTransparentOverlay: info.isTransparentOverlay,
+          clickedHref: info.clickedHref,
+          clickedTag: active ? active.tagName : '',
+          isTrusted: true,
+        };
+        if (info.isInsideInteractiveControl && !info.isTransparentOverlay && info.clickedHref) {
+          emitPermitAsync(info.clickedHref, 4000);
+        }
+      }
+    },
+    abortCtrl ? { capture: true, signal: abortCtrl.signal } : true
+  );
+
+  // Pre-stamp context menu ("Right-click -> Open link in new tab") cleanly for 12s
+  doc.addEventListener(
+    'contextmenu',
+    (ev) => {
+      if (!ev.isTrusted) return;
+      const targetEl = ev.target instanceof Element ? ev.target : null;
+      const info = inspectInteractiveElement(targetEl);
+      if (info.isInsideInteractiveControl && !info.isTransparentOverlay && info.clickedHref) {
+        emitPermitAsync(info.clickedHref, 12000);
+      }
+    },
+    abortCtrl ? { capture: true, signal: abortCtrl.signal } : true
+  );
+
   function hasRecentUserActivation() {
     return Date.now() - lastTrustedGestureAt <= 1200;
+  }
+
+  function getRecentIntent() {
+    if (Date.now() - lastIntent.ts <= 1200) {
+      return lastIntent;
+    }
+    return {
+      ts: 0,
+      button: 0,
+      userRequestedNewTab: false,
+      isInsideInteractiveControl: false,
+      isTransparentOverlay: false,
+      clickedHref: '',
+      clickedTag: '',
+      isTrusted: false,
+    };
+  }
+
+  function isRapidMultiSpawn() {
+    const now = Date.now();
+    if (now - lastSpawnAt <= 600) {
+      lastSpawnCount += 1;
+      lastSpawnAt = now;
+      return lastSpawnCount >= 2;
+    }
+    lastSpawnAt = now;
+    lastSpawnCount = 1;
+    return false;
   }
 
   function parseDatasetList(raw) {
@@ -238,6 +685,7 @@
     const enabled = ds.edgierNavGuard !== '0';
     const noAutoNewTabs = ds.edgierNoAutoNewTabs !== '0';
     const isPrivate = ds.edgierPrivate === '1';
+    const isPinned = ds.edgierTabPinned === '1';
 
     const allowlist = parseDatasetList(ds.edgierNavAllowlist).filter(
       (h) => !extraDeniedHosts.has(String(h || '').toLowerCase())
@@ -253,7 +701,7 @@
       if (!denylist.includes(h)) denylist.push(h);
     }
 
-    return { enabled, noAutoNewTabs, isPrivate, allowlist, denylist };
+    return { enabled, noAutoNewTabs, isPrivate, isPinned, allowlist, denylist };
   }
 
   function runWithBypass(fn) {
@@ -276,7 +724,7 @@
     }
   }
 
-  function emitPermitAsync(targetUrl) {
+  function emitPermitAsync(targetUrl, ttlMs) {
     try {
       permitSeq += 1;
       rootScope.postMessage(
@@ -285,6 +733,7 @@
           type: 'EDGIER_NAV_GUARD_PERMIT_NEXT',
           reqId: `ngp-${Date.now()}-${permitSeq}`,
           targetHost: resolveTargetHost(targetUrl),
+          ttlMs: typeof ttlMs === 'number' ? ttlMs : 3500,
         },
         '*'
       );
@@ -320,6 +769,7 @@
             type: 'EDGIER_NAV_GUARD_PERMIT_NEXT',
             reqId,
             targetHost: resolveTargetHost(targetUrl),
+            ttlMs: 4000,
           },
           '*'
         );
@@ -331,321 +781,339 @@
 
   function formatHost(urlStr) {
     try {
-      return new URL(urlStr, rootScope.location.href).hostname || urlStr;
+      const u = new URL(urlStr, rootScope.location.href);
+      return u.hostname || String(urlStr || '').slice(0, 48);
     } catch {
       return String(urlStr || '').slice(0, 48);
     }
   }
 
-  function showToast(text) {
-    if (!doc.documentElement) return;
-    let host = doc.getElementById('edgier-nav-toast-host');
-    if (!host) {
-      host = doc.createElement('div');
-      host.id = 'edgier-nav-toast-host';
-      host.style.cssText =
-        'position:fixed;bottom:16px;right:16px;z-index:2147483647;pointer-events:none;';
-      const shadow = host.attachShadow({ mode: 'closed' });
-      const pill = doc.createElement('div');
-      pill.className = 'toast';
-      pill.style.cssText =
-        'display:flex;align-items:center;gap:8px;background:#202020;color:#f3f3f3;' +
-        'border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:9px 13px;' +
-        'font:500 12px/1.35 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;' +
-        'box-shadow:0 8px 24px rgba(0,0,0,0.45);max-width:340px;';
-      const dot = doc.createElement('span');
-      dot.style.cssText =
-        'width:6px;height:6px;border-radius:50%;background:#4cc2ff;flex-shrink:0;';
-      const label = doc.createElement('span');
-      pill.append(dot, label);
-      shadow.appendChild(pill);
-      host._label = label;
-      doc.documentElement.appendChild(host);
+  function formatRedirectPreview(urlStr) {
+    try {
+      const u = new URL(urlStr, rootScope.location.href);
+      const pathAndQuery = `${u.pathname}${u.search}`;
+      const suffix = pathAndQuery.length > 44 ? `${pathAndQuery.slice(0, 44)}...` : pathAndQuery;
+      return `${u.hostname}${suffix === '/' ? '' : suffix}`;
+    } catch {
+      const raw = String(urlStr || '');
+      return raw.length > 64 ? `${raw.slice(0, 64)}...` : raw || 'about:blank';
     }
-    host._label.textContent = text;
-    if (toastTimer) rootScope.clearTimeout(toastTimer);
-    toastTimer = rootScope.setTimeout(() => {
-      host?.remove();
-    }, 3200);
   }
 
-  function closePrompt() {
-    const existing = activePromptHost || doc.getElementById('edgier-nav-confirm-host');
+  function closeBlockedToast() {
+    if (toastDismissTimer) {
+      rootScope.clearTimeout(toastDismissTimer);
+      toastDismissTimer = null;
+    }
+    const existing = activeToastHost || doc.getElementById('edgier-nav-toast-host');
     if (existing) {
       existing.remove();
-      activePromptHost = null;
+      activeToastHost = null;
     }
   }
 
-  function showConfirmPrompt({ targetUrl, kindLabel, onAllow }) {
+  /**
+   * Non-blocking, transparent Fluent blocked-popup toast.
+   * Always displays:
+   *  - Why it was blocked (e.g. "Suspected hidden overlay (attention grabber)")
+   *  - Exact redirect destination host/path so the user never mistakes it for what they clicked
+   *  - Explicit "Open <host> once" button
+   *  - "Allow <site>" button that expands an inline warning showing the redirect + threat reason
+   *    before allowlisting any suspected click-hijack / overlay / ad-scam site.
+   */
+  function showBlockedToast({ targetUrl, reasonLabel, reasonCode, isSuspicious, onOpenOnce }) {
     if (!doc.documentElement) return;
-    closePrompt();
+    closeBlockedToast();
 
-    const curHost = rootScope.location.hostname.toLowerCase();
+    const curHost = (rootScope.location.hostname || '').toLowerCase();
     const tgtHost = formatHost(targetUrl);
+    const preview = formatRedirectPreview(targetUrl);
+    const labelText = String(reasonLabel || 'Blocked unsolicited popup');
+    const warnBeforeAllow = Boolean(isSuspicious);
 
     const host = doc.createElement('div');
-    host.id = 'edgier-nav-confirm-host';
+    host.id = 'edgier-nav-toast-host';
     host.style.cssText =
-      'position:fixed;top:14px;right:14px;z-index:2147483647;width:360px;max-width:calc(100vw - 28px);';
+      'position:fixed;bottom:16px;right:16px;z-index:2147483647;width:390px;max-width:calc(100vw - 28px);';
     const shadow = host.attachShadow({ mode: 'closed' });
 
     const style = doc.createElement('style');
     style.textContent = `
       * { box-sizing: border-box; }
-      .card {
+      .toast {
         background: #202020;
         color: #f3f3f3;
-        border: 1px solid rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.14);
         border-radius: 9px;
-        padding: 14px;
+        padding: 12px 13px;
         font: 12.5px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
       }
       .hdr {
         display: flex;
         align-items: center;
-        gap: 9px;
+        gap: 8px;
         margin-bottom: 6px;
       }
-      .glyph {
-        width: 24px;
-        height: 24px;
-        border-radius: 5px;
-        background: rgba(255, 255, 255, 0.05);
-        border: 1px solid rgba(255, 255, 255, 0.08);
+      .badge {
         display: inline-flex;
         align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-      }
-      .title {
+        gap: 6px;
+        font-size: 11.5px;
         font-weight: 600;
-        font-size: 13px;
-        color: #f3f3f3;
+        color: #fde047;
         flex: 1;
         min-width: 0;
       }
+      .badge.danger { color: #fca5a5; }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: currentColor;
+        flex-shrink: 0;
+      }
       .close-x {
-        width: 24px;
-        height: 24px;
-        padding: 0;
+        width: 22px;
+        height: 22px;
         border: none;
         border-radius: 5px;
         background: transparent;
         color: #a6a6a6;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
         cursor: pointer;
+        font-size: 15px;
+        line-height: 1;
       }
-      .close-x:hover {
-        background: rgba(255, 255, 255, 0.08);
-        color: #f3f3f3;
-      }
-      .desc {
-        color: #a6a6a6;
-        font-size: 12px;
-        margin: 0 0 8px;
-        word-break: break-word;
-      }
-      .desc strong {
-        color: #e5e5e5;
-        font-weight: 500;
-      }
-      .url {
-        background: rgba(255, 255, 255, 0.04);
-        border: 1px solid rgba(255, 255, 255, 0.07);
-        border-radius: 5px;
+      .close-x:hover { background: rgba(255,255,255,0.08); color: #fff; }
+      .redir {
+        font-size: 11.5px;
+        color: #cbd5e1;
+        background: rgba(0, 0, 0, 0.32);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 6px;
         padding: 6px 8px;
-        color: #cfcfcf;
+        margin-bottom: 9px;
+        word-break: break-all;
+      }
+      .redir-label {
+        color: #94a3b8;
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        display: block;
+        margin-bottom: 2px;
+      }
+      .redir-url {
         font-family: ui-monospace, Consolas, monospace;
-        font-size: 11px;
-        margin-bottom: 11px;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        color: #f8fafc;
+        font-size: 11.5px;
       }
       .actions {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
+        display: flex;
         gap: 6px;
+        flex-wrap: wrap;
       }
       .btn {
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        background: rgba(255, 255, 255, 0.06);
-        color: #f3f3f3;
+        border: 1px solid rgba(255,255,255,0.12);
         border-radius: 6px;
-        padding: 7px 10px;
-        font: 500 12px/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        padding: 5px 10px;
+        font: 500 11.5px/1.25 inherit;
+        background: rgba(255,255,255,0.06);
+        color: #f3f3f3;
         cursor: pointer;
-        white-space: nowrap;
-        transition: background 120ms ease;
       }
-      .btn:hover { background: rgba(255, 255, 255, 0.11); }
-      .btn.allow {
-        background: #4cc2ff;
-        border-color: #4cc2ff;
-        color: #0f1720;
-        font-weight: 600;
+      .btn:hover { background: rgba(255,255,255,0.12); }
+      .btn.primary {
+        background: rgba(76, 194, 255, 0.16);
+        border-color: rgba(76, 194, 255, 0.35);
+        color: #7dd3fc;
       }
-      .btn.allow:hover { background: #60cdff; border-color: #60cdff; }
-      .btn.deny-always {
-        color: #ff99a4;
-        border-color: rgba(255, 153, 164, 0.25);
-        background: rgba(255, 153, 164, 0.06);
+      .btn.primary:hover { background: rgba(76, 194, 255, 0.24); }
+      .btn.warn {
+        background: rgba(248, 113, 113, 0.18);
+        border-color: rgba(248, 113, 113, 0.4);
+        color: #fca5a5;
       }
-      .btn.deny-always:hover {
-        background: rgba(255, 153, 164, 0.15);
+      .btn.warn:hover { background: rgba(248, 113, 113, 0.28); }
+      .confirm-box {
+        margin-top: 8px;
+        padding: 8px 9px;
+        border-radius: 6px;
+        background: rgba(250, 204, 21, 0.1);
+        border: 1px solid rgba(250, 204, 21, 0.32);
+        color: #fef08a;
+        font-size: 11.5px;
       }
-      .foot {
-        margin-top: 9px;
-        display: flex;
-        justify-content: flex-end;
-      }
-      .manage-link {
-        border: none;
-        background: transparent;
-        color: #8f9bb3;
-        font: 500 11px/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-        cursor: pointer;
-        padding: 2px 0;
-        text-decoration: underline;
-      }
-      .manage-link:hover {
-        color: #4cc2ff;
-      }
+      .confirm-box p { margin: 0 0 7px; }
+      .confirm-box strong { color: #fff; }
+      .confirm-box[hidden] { display: none; }
     `;
 
     const card = doc.createElement('div');
-    card.className = 'card';
+    card.className = 'toast';
 
     const hdr = doc.createElement('div');
     hdr.className = 'hdr';
-    const glyph = doc.createElement('span');
-    glyph.className = 'glyph';
-    glyph.innerHTML =
-      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none">' +
-      '<path d="M12 2.4L19.6 5.5V11.3C19.6 16.3 16.4 20.1 12 21.7C7.6 20.1 4.4 16.3 4.4 11.3V5.5Z" stroke="#E6E6E6" stroke-width="1.9" stroke-linejoin="round"/>' +
-      '<rect x="8.4" y="11.2" width="7.2" height="5.2" rx="1.2" fill="#4CC2FF"/>' +
-      '</svg>';
+    const badge = doc.createElement('div');
+    badge.className = warnBeforeAllow ? 'badge danger' : 'badge';
+    const dot = doc.createElement('span');
+    dot.className = 'dot';
     const title = doc.createElement('span');
-    title.className = 'title';
-    title.textContent = kindLabel || 'New tab or popup permission';
-    const closeX = doc.createElement('button');
-    closeX.className = 'close-x';
-    closeX.type = 'button';
-    closeX.title = 'Deny and close';
-    closeX.innerHTML =
-      '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>';
-    closeX.addEventListener('click', () => closePrompt());
-    hdr.append(glyph, title, closeX);
+    title.textContent = `Blocked · ${labelText}`;
+    badge.append(dot, title);
 
-    const desc = doc.createElement('p');
-    desc.className = 'desc';
-    const fromStrong = doc.createElement('strong');
-    fromStrong.textContent = curHost || 'This page';
-    const toStrong = doc.createElement('strong');
-    toStrong.textContent = tgtHost;
-    desc.append(fromStrong, doc.createTextNode(' wants to open '), toStrong);
+    const closeBtn = doc.createElement('button');
+    closeBtn.className = 'close-x';
+    closeBtn.type = 'button';
+    closeBtn.title = 'Dismiss';
+    closeBtn.textContent = '\u00d7';
+    closeBtn.addEventListener('click', closeBlockedToast);
+    hdr.append(badge, closeBtn);
 
-    const urlBox = doc.createElement('div');
-    urlBox.className = 'url';
-    urlBox.title = targetUrl;
-    urlBox.textContent = targetUrl;
+    const redirBox = doc.createElement('div');
+    redirBox.className = 'redir';
+    const redirLabel = doc.createElement('span');
+    redirLabel.className = 'redir-label';
+    redirLabel.textContent = 'Blocked redirect destination (not the button you clicked)';
+    const redirUrl = doc.createElement('span');
+    redirUrl.className = 'redir-url';
+    redirUrl.textContent = preview;
+    redirUrl.title = String(targetUrl || '');
+    redirBox.append(redirLabel, redirUrl);
 
     const actions = doc.createElement('div');
     actions.className = 'actions';
 
-    const allowOnceBtn = doc.createElement('button');
-    allowOnceBtn.className = 'btn allow';
-    allowOnceBtn.type = 'button';
-    allowOnceBtn.textContent = 'Allow this time';
-    allowOnceBtn.addEventListener('click', async () => {
-      closePrompt();
-      await requestPermit(targetUrl);
-      runWithBypass(onAllow);
+    const openOnceBtn = doc.createElement('button');
+    openOnceBtn.className = 'btn primary';
+    openOnceBtn.type = 'button';
+    const shortHost = tgtHost.length > 26 ? `${tgtHost.slice(0, 26)}...` : tgtHost;
+    openOnceBtn.textContent = targetUrl ? `Open ${shortHost} once` : 'Open redirect once';
+    openOnceBtn.title = `Open blocked redirect: ${String(targetUrl || 'about:blank')}`;
+    openOnceBtn.addEventListener('click', () => {
+      closeBlockedToast();
+      requestPermit(targetUrl).then(() => {
+        runWithBypass(() => {
+          if (typeof onOpenOnce === 'function') {
+            onOpenOnce();
+          } else if (targetUrl) {
+            origOpen(targetUrl, '_blank', 'noopener');
+          }
+        });
+      });
     });
 
-    const alwaysBtn = doc.createElement('button');
-    alwaysBtn.className = 'btn';
-    alwaysBtn.type = 'button';
-    alwaysBtn.textContent = 'Allow Always';
-    alwaysBtn.title = `Always allow ${curHost || 'this site'}`;
-    alwaysBtn.addEventListener('click', async () => {
+    const allowSiteBtn = doc.createElement('button');
+    allowSiteBtn.className = 'btn';
+    allowSiteBtn.type = 'button';
+    allowSiteBtn.textContent = curHost ? `Allow ${curHost}` : 'Allow Site';
+
+    const confirmBox = doc.createElement('div');
+    confirmBox.className = 'confirm-box';
+    confirmBox.hidden = true;
+
+    const confirmText = doc.createElement('p');
+    confirmText.textContent = '';
+    const strongReason = doc.createElement('strong');
+    strongReason.textContent = labelText;
+    const strongDest = doc.createElement('strong');
+    strongDest.textContent = preview;
+    confirmText.append(
+      'Warning: ',
+      strongReason,
+      ' tried to redirect to ',
+      strongDest,
+      `. Always allow popups & redirects from ${curHost || 'this site'}?`
+    );
+
+    const confirmActions = doc.createElement('div');
+    confirmActions.className = 'actions';
+    const confirmAllowBtn = doc.createElement('button');
+    confirmAllowBtn.className = 'btn warn';
+    confirmAllowBtn.type = 'button';
+    confirmAllowBtn.textContent = `Confirm Allow ${curHost || 'Site'}`;
+    const cancelAllowBtn = doc.createElement('button');
+    cancelAllowBtn.className = 'btn';
+    cancelAllowBtn.type = 'button';
+    cancelAllowBtn.textContent = 'Cancel';
+
+    function commitAllowSite() {
       if (curHost) {
-        extraAllowedHosts.add(curHost);
         extraDeniedHosts.delete(curHost);
-        rootScope.postMessage(
-          {
-            source: 'edgier-nav-guard-main',
-            type: 'EDGIER_NAV_GUARD_ALLOW_HOST',
-            host: curHost,
-          },
-          '*'
-        );
+        extraAllowedHosts.add(curHost);
+        try {
+          rootScope.postMessage(
+            {
+              source: 'edgier-nav-guard-main',
+              type: 'EDGIER_NAV_GUARD_ALLOW_HOST',
+              host: curHost,
+              reasonCode: reasonCode || 'user_confirmed',
+            },
+            '*'
+          );
+        } catch {}
       }
-      closePrompt();
-      await requestPermit(targetUrl);
-      runWithBypass(onAllow);
-    });
+      closeBlockedToast();
+      requestPermit(targetUrl).then(() => {
+        runWithBypass(() => {
+          if (typeof onOpenOnce === 'function') {
+            onOpenOnce();
+          } else if (targetUrl) {
+            origOpen(targetUrl, '_blank', 'noopener');
+          }
+        });
+      });
+    }
 
-    const denyBtn = doc.createElement('button');
-    denyBtn.className = 'btn';
-    denyBtn.type = 'button';
-    denyBtn.textContent = 'Deny';
-    denyBtn.addEventListener('click', () => {
-      closePrompt();
+    confirmAllowBtn.addEventListener('click', commitAllowSite);
+    cancelAllowBtn.addEventListener('click', () => {
+      confirmBox.hidden = true;
+      scheduleAutoDismiss(5500);
     });
+    confirmActions.append(confirmAllowBtn, cancelAllowBtn);
+    confirmBox.append(confirmText, confirmActions);
 
-    const denyAlwaysBtn = doc.createElement('button');
-    denyAlwaysBtn.className = 'btn deny-always';
-    denyAlwaysBtn.type = 'button';
-    denyAlwaysBtn.textContent = 'Deny Always';
-    denyAlwaysBtn.title = `Always deny popups & new tabs from ${curHost || 'this site'}`;
-    denyAlwaysBtn.addEventListener('click', () => {
-      if (curHost) {
-        extraDeniedHosts.add(curHost);
-        extraAllowedHosts.delete(curHost);
-        rootScope.postMessage(
-          {
-            source: 'edgier-nav-guard-main',
-            type: 'EDGIER_NAV_GUARD_DENY_HOST',
-            host: curHost,
-          },
-          '*'
-        );
+    allowSiteBtn.addEventListener('click', () => {
+      if (warnBeforeAllow && confirmBox.hidden) {
+        if (toastDismissTimer) {
+          rootScope.clearTimeout(toastDismissTimer);
+          toastDismissTimer = null;
+        }
+        confirmBox.hidden = false;
+        return;
       }
-      closePrompt();
-      showToast(`Always denying popups from ${curHost || 'this site'}`);
+      commitAllowSite();
     });
 
-    const foot = doc.createElement('div');
-    foot.className = 'foot';
-    const manageLink = doc.createElement('button');
-    manageLink.className = 'manage-link';
-    manageLink.type = 'button';
-    manageLink.textContent = 'Manage saved permissions';
-    manageLink.addEventListener('click', () => {
-      rootScope.postMessage(
-        {
-          source: 'edgier-nav-guard-main',
-          type: 'EDGIER_OPEN_NAV_SETTINGS',
-        },
-        '*'
-      );
-    });
-    foot.appendChild(manageLink);
-
-    actions.append(allowOnceBtn, alwaysBtn, denyBtn, denyAlwaysBtn);
-    card.append(hdr, desc, urlBox, actions, foot);
+    actions.append(openOnceBtn, allowSiteBtn);
+    card.append(hdr, redirBox, actions, confirmBox);
     shadow.append(style, card);
 
+    function scheduleAutoDismiss(ms) {
+      if (toastDismissTimer) rootScope.clearTimeout(toastDismissTimer);
+      toastDismissTimer = rootScope.setTimeout(() => {
+        closeBlockedToast();
+      }, ms);
+    }
+
+    card.addEventListener('mouseenter', () => {
+      if (toastDismissTimer) {
+        rootScope.clearTimeout(toastDismissTimer);
+        toastDismissTimer = null;
+      }
+    });
+    card.addEventListener('mouseleave', () => {
+      if (confirmBox.hidden) {
+        scheduleAutoDismiss(3500);
+      }
+    });
+
     doc.documentElement.appendChild(host);
-    activePromptHost = host;
+    activeToastHost = host;
+    scheduleAutoDismiss(6000);
   }
 
-  function requestPrompt({ targetUrl, kindLabel, onAllow }) {
+  function requestBlockedToast({ targetUrl, reasonLabel, reasonCode, isSuspicious, onOpenOnce }) {
     try {
       if (rootScope.top && rootScope.top !== rootScope) {
         rootScope.postMessage(
@@ -653,19 +1121,50 @@
             source: 'edgier-nav-guard-main',
             type: 'EDGIER_NAV_GUARD_SUBFRAME_PROMPT',
             targetUrl,
-            kindLabel,
+            reasonLabel,
+            reasonCode,
+            isSuspicious: Boolean(isSuspicious),
           },
           '*'
         );
         return;
       }
     } catch {}
-    showConfirmPrompt({ targetUrl, kindLabel, onAllow });
+    showBlockedToast({ targetUrl, reasonLabel, reasonCode, isSuspicious, onOpenOnce });
   }
 
-  function decideAndHandle({ targetUrl, isNewTab, isTrusted, kindLabel, onAllow }) {
+  function decideAndHandle({
+    targetUrl,
+    isNewTab,
+    isTrusted,
+    intentOverride,
+    isDetachedElement,
+    isScriptedBlank,
+    onAllow,
+  }) {
     if (bypassNext) return onAllow();
     const state = readBridgeState();
+    const recent = intentOverride || getRecentIntent();
+    const multiSpawn = isNewTab ? isRapidMultiSpawn() : false;
+    const intentEval = classifyClickIntent({
+      currentUrl: rootScope.location.href,
+      targetUrl,
+      isNewTab,
+      isTrusted,
+      userRequestedNewTab: recent.userRequestedNewTab,
+      isInsideInteractiveControl: recent.isInsideInteractiveControl,
+      isTransparentOverlay: recent.isTransparentOverlay,
+      clickedHref: recent.clickedHref,
+      isDetachedElement: Boolean(isDetachedElement),
+      isMultiSpawn: multiSpawn,
+      isScriptedBlank: Boolean(isScriptedBlank),
+    });
+
+    const verifiedLinkClick =
+      isTrusted &&
+      !intentEval.suspicious &&
+      (recent.isInsideInteractiveControl || recent.userRequestedNewTab);
+
     const verdict = evaluateNavAction({
       enabled: state.enabled,
       isPrivate: state.isPrivate,
@@ -673,20 +1172,27 @@
       targetUrl,
       isNewTab,
       isTrusted,
+      suspicious: intentEval.suspicious,
+      reasonCode: intentEval.reasonCode,
+      verifiedLinkClick,
       allowlist: state.allowlist,
       denylist: state.denylist,
     });
+
     if (verdict === 'allow') {
       if (isNewTab) {
-        emitPermitAsync(targetUrl);
+        emitPermitAsync(targetUrl, 4000);
       }
       return onAllow();
     }
-    if (verdict === 'block') {
-      showToast(`Blocked popup to ${formatHost(targetUrl)}`);
-      return null;
-    }
-    requestPrompt({ targetUrl, kindLabel, onAllow });
+
+    requestBlockedToast({
+      targetUrl,
+      reasonLabel: intentEval.suspicious ? intentEval.reasonLabel : 'Blocked unverified new tab',
+      reasonCode: intentEval.reasonCode,
+      isSuspicious: intentEval.suspicious,
+      onOpenOnce: onAllow,
+    });
     return null;
   }
 
@@ -694,23 +1200,35 @@
   rootScope.__edgierOrigOpen = origOpen;
   rootScope.open = function edgierGuardedOpen(url, target, features) {
     const resolved = url ? String(url) : '';
-    const isPopupTrigger = true;
+    const rawLower = resolved.trim().toLowerCase();
+    const isScriptedBlank = rawLower === '' || rawLower === 'about:blank' || rawLower.startsWith('javascript:');
+    const recent = getRecentIntent();
     const isTrusted = Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation();
+    const userRequestedNewTab = Boolean(
+      rootScope.event?.button === 1 ||
+        rootScope.event?.ctrlKey ||
+        rootScope.event?.metaKey ||
+        rootScope.event?.shiftKey ||
+        recent.userRequestedNewTab
+    );
     const state = readBridgeState();
     const keepSameTab =
       isTrusted &&
       shouldKeepInCurrentTab({
         noAutoNewTabs: state.noAutoNewTabs,
-        userRequestedNewTab: Boolean(rootScope.event?.ctrlKey || rootScope.event?.metaKey || rootScope.event?.shiftKey),
+        userRequestedNewTab,
+        preserveCurrentTab: shouldPreserveCurrentTab(state),
         features,
         targetUrl: resolved,
         currentUrl: rootScope.location.href,
       });
+
     return decideAndHandle({
       targetUrl: resolved,
-      isNewTab: isPopupTrigger,
+      isNewTab: true,
       isTrusted,
-      kindLabel: 'Allow new tab?',
+      intentOverride: { ...recent, userRequestedNewTab },
+      isScriptedBlank,
       onAllow: () => {
         if (keepSameTab) {
           rootScope.location.assign(new URL(resolved, rootScope.location.href).href);
@@ -730,9 +1248,8 @@
         const userActive = Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation();
         return decideAndHandle({
           targetUrl: String(url || ''),
-          isNewTab: true,
+          isNewTab: false,
           isTrusted: userActive,
-          kindLabel: 'Allow redirect?',
           onAllow: () => origAssign.call(this, url),
         });
       };
@@ -744,9 +1261,8 @@
         const userActive = Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation();
         return decideAndHandle({
           targetUrl: String(url || ''),
-          isNewTab: true,
+          isNewTab: false,
           isTrusted: userActive,
-          kindLabel: 'Allow redirect?',
           onAllow: () => origReplace.call(this, url),
         });
       };
@@ -771,14 +1287,25 @@
         }
         const targetAttr = (this.getAttribute('target') || '').trim().toLowerCase();
         const isBlank = isNewTabTarget(targetAttr);
+        const isDetached = !this.isConnected;
         const state = readBridgeState();
-        if (isBlank || state.isPrivate || !this.isConnected) {
-          const isNewTab = isBlank || !this.isConnected;
+        if (isBlank || state.isPrivate || isDetached) {
+          const isNewTab = isBlank || isDetached;
+          const recent = getRecentIntent();
+          const userRequestedNewTab = Boolean(
+            rootScope.event?.button === 1 ||
+              rootScope.event?.ctrlKey ||
+              rootScope.event?.metaKey ||
+              rootScope.event?.shiftKey ||
+              recent.userRequestedNewTab
+          );
           const keepSameTab =
             isBlank &&
+            !isDetached &&
             shouldKeepInCurrentTab({
               noAutoNewTabs: state.noAutoNewTabs,
-              userRequestedNewTab: Boolean(rootScope.event?.ctrlKey || rootScope.event?.metaKey || rootScope.event?.shiftKey),
+              userRequestedNewTab,
+              preserveCurrentTab: shouldPreserveCurrentTab(state),
               hasDownload: this.hasAttribute('download'),
               targetUrl: this.href,
               currentUrl: rootScope.location.href,
@@ -787,7 +1314,8 @@
             targetUrl: this.href,
             isNewTab,
             isTrusted: Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation(),
-            kindLabel: isNewTab ? 'Allow new tab?' : 'Allow external redirect?',
+            intentOverride: { ...recent, userRequestedNewTab },
+            isDetachedElement: isDetached && !this.hasAttribute('download'),
             onAllow: () => {
               if (keepSameTab) {
                 rootScope.location.assign(this.href);
@@ -817,7 +1345,6 @@
             targetUrl: actionUrl,
             isNewTab: true,
             isTrusted: Boolean(rootScope.event?.isTrusted) || hasRecentUserActivation(),
-            kindLabel: 'Allow new tab?',
             onAllow: () => origFormSubmit.apply(this, args),
           });
         }
@@ -848,6 +1375,19 @@
           : form.action) || rootScope.location.href || ''
       );
       const state = readBridgeState();
+      const recent = getRecentIntent();
+      const userRequestedNewTab = Boolean(
+        event.ctrlKey || event.metaKey || event.shiftKey || recent.userRequestedNewTab
+      );
+      const intentEval = classifyClickIntent({
+        currentUrl: rootScope.location.href,
+        targetUrl: actionUrl,
+        isNewTab: true,
+        isTrusted: Boolean(event.isTrusted),
+        userRequestedNewTab,
+        isInsideInteractiveControl: true,
+        isTransparentOverlay: false,
+      });
       const verdict = evaluateNavAction({
         enabled: state.enabled,
         isPrivate: state.isPrivate,
@@ -855,6 +1395,9 @@
         targetUrl: actionUrl,
         isNewTab: true,
         isTrusted: Boolean(event.isTrusted),
+        suspicious: intentEval.suspicious,
+        reasonCode: intentEval.reasonCode,
+        verifiedLinkClick: Boolean(event.isTrusted) && !intentEval.suspicious,
         allowlist: state.allowlist,
         denylist: state.denylist,
       });
@@ -862,7 +1405,8 @@
         if (
           shouldKeepInCurrentTab({
             noAutoNewTabs: state.noAutoNewTabs,
-            userRequestedNewTab: Boolean(event.ctrlKey || event.metaKey || event.shiftKey),
+            userRequestedNewTab,
+            preserveCurrentTab: shouldPreserveCurrentTab(state),
             targetUrl: actionUrl,
             currentUrl: rootScope.location.href,
           })
@@ -874,22 +1418,19 @@
           }
           return;
         }
-        emitPermitAsync(actionUrl);
+        emitPermitAsync(actionUrl, 4000);
         return;
       }
 
       event.preventDefault();
       event.stopPropagation();
 
-      if (verdict === 'block') {
-        showToast(`Blocked new tab to ${formatHost(actionUrl)}`);
-        return;
-      }
-
-      requestPrompt({
+      requestBlockedToast({
         targetUrl: actionUrl,
-        kindLabel: 'Allow new tab?',
-        onAllow: () => {
+        reasonLabel: intentEval.suspicious ? intentEval.reasonLabel : 'Blocked form new tab',
+        reasonCode: intentEval.reasonCode,
+        isSuspicious: intentEval.suspicious,
+        onOpenOnce: () => {
           if (origFormSubmit) {
             origFormSubmit.call(form);
           } else {
@@ -912,9 +1453,23 @@
       if (!href) return;
 
       const targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
-      const userRequestedNewTab = Boolean(event.ctrlKey || event.metaKey || event.shiftKey);
+      const userRequestedNewTab = Boolean(
+        event.button === 1 || event.ctrlKey || event.metaKey || event.shiftKey
+      );
       const isForcedNewTab = isNewTabTarget(targetAttr);
       const isNewTab = isForcedNewTab || userRequestedNewTab;
+      const overlay = isElementTransparentOverlay(targetEl) || isElementTransparentOverlay(anchor);
+
+      const intentEval = classifyClickIntent({
+        currentUrl: rootScope.location.href,
+        targetUrl: anchor.href,
+        isNewTab,
+        isTrusted: Boolean(event.isTrusted),
+        userRequestedNewTab,
+        isInsideInteractiveControl: !overlay,
+        isTransparentOverlay: overlay,
+        clickedHref: anchor.href,
+      });
 
       const state = readBridgeState();
       const verdict = evaluateNavAction({
@@ -924,6 +1479,9 @@
         targetUrl: anchor.href,
         isNewTab,
         isTrusted: Boolean(event.isTrusted),
+        suspicious: intentEval.suspicious,
+        reasonCode: intentEval.reasonCode,
+        verifiedLinkClick: Boolean(event.isTrusted) && !overlay,
         allowlist: state.allowlist,
         denylist: state.denylist,
       });
@@ -934,6 +1492,7 @@
           shouldKeepInCurrentTab({
             noAutoNewTabs: state.noAutoNewTabs,
             userRequestedNewTab,
+            preserveCurrentTab: shouldPreserveCurrentTab(state),
             hasDownload: anchor.hasAttribute('download'),
             targetUrl: anchor.href,
             currentUrl: rootScope.location.href,
@@ -944,7 +1503,7 @@
           return;
         }
         if (isNewTab) {
-          emitPermitAsync(anchor.href);
+          emitPermitAsync(anchor.href, 4000);
         }
         return;
       }
@@ -952,15 +1511,12 @@
       event.preventDefault();
       event.stopPropagation();
 
-      if (verdict === 'block') {
-        showToast(`Blocked new tab to ${formatHost(anchor.href)}`);
-        return;
-      }
-
-      requestPrompt({
+      requestBlockedToast({
         targetUrl: anchor.href,
-        kindLabel: isNewTab ? 'Allow new tab?' : 'Allow external redirect?',
-        onAllow: () => {
+        reasonLabel: intentEval.suspicious ? intentEval.reasonLabel : 'Blocked unverified link',
+        reasonCode: intentEval.reasonCode,
+        isSuspicious: intentEval.suspicious,
+        onOpenOnce: () => {
           if (isNewTab) {
             origOpen(anchor.href, '_blank', 'noopener');
           } else {
@@ -982,6 +1538,18 @@
       const href = anchor.getAttribute('href');
       if (!href) return;
 
+      const overlay = isElementTransparentOverlay(targetEl) || isElementTransparentOverlay(anchor);
+      const intentEval = classifyClickIntent({
+        currentUrl: rootScope.location.href,
+        targetUrl: anchor.href,
+        isNewTab: true,
+        isTrusted: Boolean(event.isTrusted),
+        userRequestedNewTab: true,
+        isInsideInteractiveControl: !overlay,
+        isTransparentOverlay: overlay,
+        clickedHref: anchor.href,
+      });
+
       const state = readBridgeState();
       const verdict = evaluateNavAction({
         enabled: state.enabled,
@@ -990,26 +1558,26 @@
         targetUrl: anchor.href,
         isNewTab: true,
         isTrusted: Boolean(event.isTrusted),
+        suspicious: intentEval.suspicious,
+        reasonCode: intentEval.reasonCode,
+        verifiedLinkClick: Boolean(event.isTrusted) && !overlay,
         allowlist: state.allowlist,
         denylist: state.denylist,
       });
       if (verdict === 'allow') {
-        emitPermitAsync(anchor.href);
+        emitPermitAsync(anchor.href, 4000);
         return;
       }
 
       event.preventDefault();
       event.stopPropagation();
 
-      if (verdict === 'block') {
-        showToast(`Blocked new tab to ${formatHost(anchor.href)}`);
-        return;
-      }
-
-      requestPrompt({
+      requestBlockedToast({
         targetUrl: anchor.href,
-        kindLabel: 'Allow new tab?',
-        onAllow: () => {
+        reasonLabel: intentEval.suspicious ? intentEval.reasonLabel : 'Blocked middle-click popup',
+        reasonCode: intentEval.reasonCode,
+        isSuspicious: intentEval.suspicious,
+        onOpenOnce: () => {
           origOpen(anchor.href, '_blank', 'noopener');
         },
       });
@@ -1029,16 +1597,20 @@
       (event) => {
         if (event.source !== rootScope) return;
         const d = event.data;
-        if (!d || d.source !== 'edgier-nav-guard-bridge' || d.type !== 'EDGIER_NAV_GUARD_SHOW_PROMPT') {
+        if (!d || d.source !== 'edgier-nav-guard-bridge') {
           return;
         }
-        const targetUrl = String(d.targetUrl || '');
-        if (!targetUrl) return;
-        showConfirmPrompt({
-          targetUrl,
-          kindLabel: String(d.kindLabel || 'Allow new tab?'),
-          onAllow: () => origOpen(targetUrl, '_blank', 'noopener'),
-        });
+        if (d.type === 'EDGIER_NAV_GUARD_SHOW_PROMPT' || d.type === 'EDGIER_NAV_GUARD_SHOW_BLOCKED_TOAST') {
+          const targetUrl = String(d.targetUrl || '');
+          if (!targetUrl) return;
+          showBlockedToast({
+            targetUrl,
+            reasonLabel: String(d.reasonLabel || d.kindLabel || 'Blocked popup redirect'),
+            reasonCode: String(d.reasonCode || 'background_guard'),
+            isSuspicious: d.isSuspicious !== false,
+            onOpenOnce: () => origOpen(targetUrl, '_blank', 'noopener'),
+          });
+        }
       },
       abortCtrl ? { signal: abortCtrl.signal } : false
     );
