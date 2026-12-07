@@ -154,6 +154,17 @@
     return winner ? winner.idx : -1;
   }
 
+  function shouldUseExternalStallRecovery(hostname) {
+    const h = String(hostname || '').trim().toLowerCase();
+    // YouTube uses its own native DASH/MSE ABR & decode-recovery loop; external imperative
+    // `video.currentTime += 0.08` nudges flush its IDR keyframe queue and cause buffering/judder
+    // under CPU load. Keep external stall recovery for generic/HLS HTML5 players only.
+    if (/(^|\.)(youtube|youtube-nocookie)\.com$/i.test(h)) {
+      return false;
+    }
+    return true;
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       pickBestQualityHeight,
@@ -161,7 +172,8 @@
       parseHeightHint,
       pickBestLevelIndex,
       findBufferedGapJumpTarget,
-      findBufferedStallNudgeTarget
+      findBufferedStallNudgeTarget,
+      shouldUseExternalStallRecovery
     };
   }
 
@@ -441,6 +453,7 @@
 
   function scheduleStallRecovery(video) {
     if (!video || video.paused || video.ended) return;
+    if (!shouldUseExternalStallRecovery(location.hostname)) return;
     if (stallTimers.has(video)) return;
     const stalledAt = Number(video.currentTime) || 0;
     stallBaseline.set(video, stalledAt);

@@ -340,6 +340,15 @@ fn try_fast_cold_launch(targets: &[String], extra_edge_flags: &[&str]) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // ABOVE_NORMAL_PRIORITY_CLASS: protects Edge browser, GPU video decoder, and audio
+        // service from starvation when background CPU jobs (Blender/FFmpeg/builds) hit 100%.
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        edge_cmd.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+
     if !targets.is_empty() {
         edge_cmd.arg("--").args(targets);
     }

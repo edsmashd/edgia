@@ -709,9 +709,11 @@ async fn post_preconnect(Json(payload): Json<PreconnectPayload>) -> Response {
 
 #[cfg(windows)]
 async fn boost_edgier_browser_priority(active: bool) {
-    let prio_val = if active { "AboveNormal" } else { "Normal" };
+    // Always keep Edgia's core browser, GPU compositor/decoder, and audio service at AboveNormal
+    // so heavy background CPU workloads (e.g. Blender/FFmpeg/Python) never starve video decode or audio.
+    let renderer_prio = if active { "AboveNormal" } else { "Normal" };
     let script = format!(
-        "$procs = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*Edgier*profile*' }}; foreach ($p in $procs) {{ try {{ (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue).PriorityClass = '{prio_val}' }} catch {{}} }}"
+        "$procs = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*Edgier*profile*' }}; foreach ($p in $procs) {{ try {{ $cl = [string]$p.CommandLine; $isCore = ($cl -notmatch '--type=') -or ($cl -match '--type=gpu-process') -or ($cl -match 'audio\\.mojom\\.AudioService'); $target = if ($isCore) {{ 'AboveNormal' }} else {{ '{renderer_prio}' }}; (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue).PriorityClass = $target }} catch {{}} }}"
     );
     let _ = tokio::process::Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])

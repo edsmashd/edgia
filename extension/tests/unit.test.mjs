@@ -1806,3 +1806,12 @@ test('dnr-adblock-rules.json uses strict valid MV3 ResourceType values and never
     }
   }
 });
+
+test('Video Stall Recovery: skips YouTube native MSE/DASH player to prevent decode-flush judder under CPU load', () => {
+  const { shouldUseExternalStallRecovery } = require('../content/video-quality-main.js');
+  assert.equal(shouldUseExternalStallRecovery('www.youtube.com'), false);
+  assert.equal(shouldUseExternalStallRecovery('m.youtube.com'), false);
+  assert.equal(shouldUseExternalStallRecovery('www.youtube-nocookie.com'), false);
+  assert.equal(shouldUseExternalStallRecovery('vimeo.com'), true);
+  assert.equal(shouldUseExternalStallRecovery('stream.example.com'), true);
+});
