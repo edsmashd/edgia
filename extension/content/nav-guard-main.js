@@ -352,7 +352,6 @@
   let bypassNext = false;
   let lastTrustedGestureAt = 0;
   let activeWebRtcCount = 0;
-  let activeMediaCapture = false;
   let userEditedContent = false;
   let lastSpawnAt = 0;
   let lastSpawnCount = 0;
@@ -371,7 +370,9 @@
     isTrusted: false,
   };
 
-  // Passive WebRTC + Media Capture detectors (zero polling, catches Meet/Zoom/Teams/Discord/Huddles)
+  // Passive WebRTC call detector (zero polling, catches Meet/Zoom/Teams/Discord/Huddles
+  // without touching navigator.mediaDevices.getUserMedia/getDisplayMedia so meeting note-takers
+  // and screen recorders never see their media hooks replaced).
   try {
     if (typeof rootScope.RTCPeerConnection === 'function' && !rootScope.__edgierRtcHooked) {
       const OrigRTC = rootScope.RTCPeerConnection;
@@ -402,30 +403,6 @@
       Object.setPrototypeOf(WrappedRTC, OrigRTC);
       rootScope.RTCPeerConnection = WrappedRTC;
       rootScope.__edgierRtcHooked = true;
-    }
-  } catch {}
-
-  try {
-    if (
-      rootScope.navigator?.mediaDevices?.getUserMedia &&
-      !rootScope.__edgierGumHooked
-    ) {
-      const md = rootScope.navigator.mediaDevices;
-      const origGum = md.getUserMedia.bind(md);
-      md.getUserMedia = function (...args) {
-        return origGum(...args).then((stream) => {
-          activeMediaCapture = true;
-          try {
-            const tracks = stream.getTracks ? stream.getTracks() : [];
-            const update = () => {
-              activeMediaCapture = tracks.some((t) => t.readyState === 'live');
-            };
-            tracks.forEach((t) => t.addEventListener('ended', update, { once: true }));
-          } catch {}
-          return stream;
-        });
-      };
-      rootScope.__edgierGumHooked = true;
     }
   } catch {}
 
@@ -462,7 +439,7 @@
 
   function shouldPreserveCurrentTab(state) {
     if (state?.isPinned) return true;
-    if (activeWebRtcCount > 0 || activeMediaCapture) return true;
+    if (activeWebRtcCount > 0) return true;
     if (userEditedContent) return true;
     if (hasActiveMediaPlayback()) return true;
     return false;

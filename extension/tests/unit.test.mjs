@@ -1725,6 +1725,13 @@ test('shouldKeepInCurrentTab keeps noisy same-origin tabs while preserving calls
     clickedHref: 'https://meet.google.com/abc-defg-hij'
   });
   assert.equal(legitMeetLink.suspicious, false);
+
+  // Regression guard: nav-guard-main.js must NEVER overwrite navigator.mediaDevices.getUserMedia
+  // or getDisplayMedia (prevents colliding with meeting note-takers and screen recorders).
+  const nodeFs = require('node:fs');
+  const navGuardSrc = nodeFs.readFileSync(require.resolve('../content/nav-guard-main.js'), 'utf8');
+  assert.equal(/\bgetUserMedia\s*=/.test(navGuardSrc), false);
+  assert.equal(/\bgetDisplayMedia\s*=/.test(navGuardSrc), false);
 });
 
 test('Pinned Tabs Eager Preload: wakes unloaded or discarded background http(s) pinned tabs only', () => {
