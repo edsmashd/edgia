@@ -71,6 +71,8 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let updater_handle = edgier_core::updater::spawn_update_scheduler(Arc::clone(&state));
+
     let proxy_handle = tokio::spawn(proxy_fut);
     let api_handle = tokio::spawn(api_fut);
 
@@ -87,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     reaper_handle.abort();
+    updater_handle.abort();
     state.vault.lock();
     Ok(())
 }

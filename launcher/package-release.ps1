@@ -2,6 +2,9 @@
 param(
     [string]$Version = 'v0.1.1',
     [string]$OutDir = '',
+    [string]$RepoSlug = 'edsmashd/edgia',
+    [string]$CommitSha = '',
+    [string]$Notes = '',
     [switch]$DryRun
 )
 
@@ -39,18 +42,20 @@ $copyDirs = @(
 
 $zipPath = Join-Path $OutDir 'edgia-win64.zip'
 $checksumsPath = Join-Path $OutDir 'checksums.txt'
+$latestJsonPath = Join-Path $OutDir 'latest.json'
 
 if ($DryRun) {
     [ordered]@{
-        dry_run        = $true
-        version        = $Version
-        repo_root      = $repoRoot
-        out_dir        = $OutDir
-        zip_path       = $zipPath
-        checksums_path = $checksumsPath
-        required_bins  = $requiredBins
-        root_files     = $rootFiles
-        copy_dirs      = $copyDirs
+        dry_run          = $true
+        version          = $Version
+        repo_root        = $repoRoot
+        out_dir          = $OutDir
+        zip_path         = $zipPath
+        checksums_path   = $checksumsPath
+        latest_json_path = $latestJsonPath
+        required_bins    = $requiredBins
+        root_files       = $rootFiles
+        copy_dirs        = $copyDirs
     } | ConvertTo-Json -Depth 4
     exit 0
 }
@@ -116,14 +121,39 @@ try {
     $checksumLine = "$zipHash  edgia-win64.zip"
     [System.IO.File]::WriteAllText($checksumsPath, ($checksumLine + "`n"), [System.Text.UTF8Encoding]::new($false))
 
-    $sizeMb = [Math]::Round(((Get-Item -LiteralPath $zipPath).Length / 1MB), 2)
+    $cleanVer = $Version.Trim().TrimStart('v', 'V')
+    $tagName = 'v' + $cleanVer
+    if ([string]::IsNullOrWhiteSpace($CommitSha)) {
+        try {
+            $CommitSha = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+        } catch {
+            $CommitSha = ''
+        }
+    }
+    $sizeBytes = (Get-Item -LiteralPath $zipPath).Length
+    $latestPayload = [ordered]@{
+        version       = $cleanVer
+        tag           = $tagName
+        commit        = $CommitSha
+        published_at  = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        asset         = 'edgia-win64.zip'
+        sha256        = $zipHash
+        size_bytes    = $sizeBytes
+        download_url  = "https://github.com/$RepoSlug/releases/download/$tagName/edgia-win64.zip"
+        checksums_url = "https://github.com/$RepoSlug/releases/download/$tagName/checksums.txt"
+        notes         = $Notes
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($latestJsonPath, ($latestPayload + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+    $sizeMb = [Math]::Round(($sizeBytes / 1MB), 2)
     [ordered]@{
-        ok             = $true
-        version        = $Version
-        zip_path       = $zipPath
-        size_mb        = $sizeMb
-        sha256         = $zipHash
-        checksums_path = $checksumsPath
+        ok               = $true
+        version          = $Version
+        zip_path         = $zipPath
+        size_mb          = $sizeMb
+        sha256           = $zipHash
+        checksums_path   = $checksumsPath
+        latest_json_path = $latestJsonPath
     } | ConvertTo-Json -Depth 4
 } finally {
     if (Test-Path -LiteralPath $stageDir) {

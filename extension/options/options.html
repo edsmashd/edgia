@@ -50,6 +50,82 @@
       </div>
     </section>
 
+    <!-- 0a. Edgia Auto-Updates -->
+    <section class="card" id="updates-card">
+      <h2>Edgia Auto-Updates</h2>
+      <div class="upd-summary">
+        <div class="upd-summary-top">
+          <strong id="upd-version-line">Installed: &mdash;</strong>
+          <span id="upd-status-pill" class="upd-pill">Checking...</span>
+        </div>
+        <div id="upd-meta-line" class="hint">Updates stage safely in the background and apply on next restart &mdash; never interrupting active calls.</div>
+      </div>
+
+      <label class="check">
+        <input id="upd-enabled" type="checkbox" checked>
+        <span><strong>Enable Auto-Updates</strong> &mdash; check GitHub Releases for new Edgia versions</span>
+      </label>
+
+      <label class="field">
+        <span>Update Mode</span>
+        <select id="upd-mode">
+          <option value="automatic">Automatic &mdash; stage in background, apply on next restart (Default)</option>
+          <option value="scheduled">Scheduled &mdash; check &amp; stage on a schedule</option>
+          <option value="manual">Notify only &mdash; let me download manually</option>
+        </select>
+      </label>
+
+      <label id="upd-interval-wrap" class="field">
+        <span>Background Check Frequency</span>
+        <select id="upd-interval-hours">
+          <option value="1">Every hour</option>
+          <option value="6" selected>Every 6 hours (Default)</option>
+          <option value="12">Every 12 hours</option>
+          <option value="24">Once a day (24 hours)</option>
+        </select>
+      </label>
+
+      <div id="upd-schedule-wrap" class="subgrid" hidden>
+        <label class="field">
+          <span>Cadence</span>
+          <select id="upd-cadence">
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+          </select>
+        </label>
+        <label id="upd-day-wrap" class="field" hidden>
+          <span>Day of Week</span>
+          <select id="upd-day">
+            <option value="0">Sunday</option>
+            <option value="1">Monday</option>
+            <option value="2">Tuesday</option>
+            <option value="3">Wednesday</option>
+            <option value="4">Thursday</option>
+            <option value="5">Friday</option>
+            <option value="6">Saturday</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Update Window Start (Local Time)</span>
+          <input id="upd-time" type="time" value="03:00">
+        </label>
+      </div>
+
+      <label id="upd-git-wrap" class="check" hidden>
+        <input id="upd-allow-git" type="checkbox">
+        <span>Allow binary auto-apply over this local <code>.git</code> checkout (off by default to protect local dev edits)</span>
+      </label>
+
+      <div class="actions">
+        <button id="upd-save-btn" class="btn primary">Save Update Settings</button>
+        <button id="upd-check-btn" class="btn">Check Now</button>
+        <button id="upd-stage-btn" class="btn primary" hidden>Download &amp; Stage Update</button>
+        <button id="upd-apply-btn" class="btn primary" hidden>Apply &amp; Restart Edgia</button>
+        <button id="upd-cancel-btn" class="btn danger" hidden>Discard Staged</button>
+        <span id="upd-msg" class="msg"></span>
+      </div>
+    </section>
+
     <!-- 0b-nt. New Tab Page -->
     <section class="card" id="newtab-card">
       <h2>New Tab Page</h2>

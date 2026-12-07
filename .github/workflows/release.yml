@@ -1,0 +1,183 @@
+name: Edgia Release & Nightly Version Rollover
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "extension/manifest.json"
+  schedule:
+    # Midnight local time (00:00 UTC+7 = 17:00 UTC) daily rollover when new commits landed
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+    inputs:
+      bump_patch:
+        description: "Increment patch version before publishing release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: edgia-release
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release_ref: ${{ steps.plan.outputs.release_ref }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Determine release plan (immediate version bump vs midnight rollover)
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          CUR_VER=$(node -p "JSON.parse(require('fs').readFileSync('extension/manifest.json', 'utf8')).version.trim()")
+          LAST_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n 1 || true)
+          TAG_EXISTS=0
+          if git rev-parse -q --verify "refs/tags/v${CUR_VER}" >/dev/null; then
+            TAG_EXISTS=1
+          fi
+
+          EVENT="${{ github.event_name }}"
+          BUMP_INPUT="${{ inputs.bump_patch || false }}"
+
+          if [[ "$EVENT" == "schedule" || ( "$EVENT" == "workflow_dispatch" && "$BUMP_INPUT" == "true" ) ]]; then
+            if [[ -n "$LAST_TAG" ]]; then
+              NEW_COMMITS=$(git rev-list "${LAST_TAG}..HEAD" --count)
+              if [[ "$NEW_COMMITS" == "0" ]]; then
+                echo "No updates committed since ${LAST_TAG} — skipping version rollover."
+                echo "should_release=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+
+            if [[ "$TAG_EXISTS" == "0" ]]; then
+              echo "Version v${CUR_VER} is already bumped and unreleased — publishing v${CUR_VER}."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+              echo "version=${CUR_VER}" >> "$GITHUB_OUTPUT"
+              echo "tag=v${CUR_VER}" >> "$GITHUB_OUTPUT"
+              echo "release_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "prev_tag=${LAST_TAG}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            IFS='.' read -r MAJ MIN PAT <<< "$CUR_VER"
+            NEXT_VER="${MAJ}.${MIN}.$((PAT + 1))"
+            node -e "
+              const fs = require('fs');
+              const p = 'extension/manifest.json';
+              const raw = fs.readFileSync(p, 'utf8');
+              const updated = raw.replace(/\"version\"\s*:\s*\"[^\"]+\"/, '\"version\": \"${NEXT_VER}\"');
+              if (updated === raw) throw new Error('Failed to update version in manifest.json');
+              fs.writeFileSync(p, updated, 'utf8');
+            "
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add extension/manifest.json
+            git commit -m "chore(release): nightly version rollover to v${NEXT_VER}"
+            git push origin HEAD:main
+
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+            echo "tag=v${NEXT_VER}" >> "$GITHUB_OUTPUT"
+            echo "release_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "prev_tag=${LAST_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$TAG_EXISTS" == "1" ]]; then
+              echo "Tag v${CUR_VER} already exists — skipping duplicate release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Immediate release triggered for v${CUR_VER}."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${CUR_VER}" >> "$GITHUB_OUTPUT"
+            echo "tag=v${CUR_VER}" >> "$GITHUB_OUTPUT"
+            echo "release_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            echo "prev_tag=${LAST_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-publish:
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.release_ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run extension unit tests and invariants
+        shell: pwsh
+        run: |
+          node --test extension/tests/unit.test.mjs
+          node scripts/verify-invariants.mjs
+
+      - name: Run Rust workspace tests
+        working-directory: shield
+        shell: pwsh
+        run: cargo test --workspace -- --test-threads=4
+
+      - name: Build Windows release binaries
+        shell: pwsh
+        run: cargo build --release --manifest-path shield\Cargo.toml
+
+      - name: Package edgia-win64.zip, checksums.txt, and latest.json
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          PREV_TAG: ${{ needs.prepare-release.outputs.prev_tag }}
+          COMMIT_SHA: ${{ needs.prepare-release.outputs.release_ref }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $outDir = Join-Path $PWD "release-dist"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          if ([string]::IsNullOrWhiteSpace($env:PREV_TAG)) {
+            $logLines = & git log -n 20 --pretty=format:"- %s (%h)"
+          } else {
+            $logLines = & git log "$($env:PREV_TAG)..HEAD" --pretty=format:"- %s (%h)"
+          }
+          $notesBody = "Automated Edgia release $($env:TAG).`n`n### Changes`n" + ($logLines -join "`n")
+          $notesPath = Join-Path $outDir "release-notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notesBody, [System.Text.UTF8Encoding]::new($false))
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\launcher\package-release.ps1 `
+            -Version $env:TAG `
+            -OutDir $outDir `
+            -RepoSlug $env:REPO_SLUG `
+            -CommitSha $env:COMMIT_SHA `
+            -Notes $notesBody
+
+      - name: Create GitHub Release and upload assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          COMMIT_SHA: ${{ needs.prepare-release.outputs.release_ref }}
+        run: |
+          gh release create $env:TAG `
+            release-dist\edgia-win64.zip `
+            release-dist\checksums.txt `
+            release-dist\latest.json `
+            --title "Edgia $($env:TAG)" `
+            --notes-file release-dist\release-notes.md `
+            --target $env:COMMIT_SHA `
+            --latest

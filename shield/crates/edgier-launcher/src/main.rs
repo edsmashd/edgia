@@ -2,6 +2,7 @@
 
 mod jumplist;
 mod taskbar;
+mod updater;
 
 use std::collections::HashSet;
 use std::env;
@@ -24,6 +25,7 @@ enum LaunchMode {
     IsolatedWindow,
     InPrivate,
     RefreshJumpList,
+    ApplyUpdateAndRelaunch,
     OpenTargets(Vec<String>),
     PassThrough,
 }
@@ -45,6 +47,9 @@ fn parse_launch_mode(args: &[String]) -> LaunchMode {
         }
         if a.eq_ignore_ascii_case("--refresh-jumplist") {
             return LaunchMode::RefreshJumpList;
+        }
+        if a.eq_ignore_ascii_case("--apply-update-and-relaunch") {
+            return LaunchMode::ApplyUpdateAndRelaunch;
         }
     }
     if let Some(targets) = extract_open_targets(args) {
@@ -491,6 +496,7 @@ fn try_fast_new_window_in_running_edgier() -> bool {
 
 fn main() {
     set_app_id();
+    updater::cleanup_old_launcher_binary();
 
     let forwarded: Vec<String> = env::args().skip(1).collect();
     let mode = parse_launch_mode(&forwarded);
@@ -498,6 +504,60 @@ fn main() {
     if mode == LaunchMode::RefreshJumpList {
         let ok = jumplist::register_edgier_jumplist();
         std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    if mode == LaunchMode::ApplyUpdateAndRelaunch {
+        if let (Some(repo_root), Some(local_app_data)) =
+            (find_repo_root(), env::var_os("LOCALAPPDATA"))
+        {
+            let data_dir = PathBuf::from(local_app_data).join("Edgier");
+            let _ = updater::apply_pending_update(&repo_root, &data_dir, true, true);
+        }
+        let _ = jumplist::register_edgier_jumplist();
+        let before_hwnds = taskbar::list_visible_chrome_hwnds();
+        if try_fast_cold_launch(&[], &[]) {
+            taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+            return;
+        }
+        if let Some(script) = find_launch_script() {
+            let shell = resolve_pwsh();
+            let mut cmd = Command::new(&shell);
+            cmd.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let _ = cmd.spawn();
+            taskbar::stamp_edgier_windows_after_launch(&before_hwnds);
+        }
+        return;
+    }
+
+    // Apply any staged background update cleanly on cold launch (zero-cost <0.05ms no-op when none pending)
+    if env::var_os("EDGIER_DATA_DIR").is_none() {
+        if let (Some(repo_root), Some(local_app_data)) =
+            (find_repo_root(), env::var_os("LOCALAPPDATA"))
+        {
+            let data_dir = PathBuf::from(local_app_data).join("Edgier");
+            if data_dir.join("updates").join("pending-update.ini").is_file() {
+                let running =
+                    taskbar::is_edgier_profile_edge_running() || shield_is_healthy_any_desktop();
+                let _ = updater::apply_pending_update(&repo_root, &data_dir, false, running);
+            }
+        }
     }
 
     let skip_stamping = forwarded.iter().any(|arg| {
@@ -565,7 +625,7 @@ fn main() {
                 return;
             }
         }
-        LaunchMode::RefreshJumpList | LaunchMode::PassThrough => {}
+        LaunchMode::RefreshJumpList | LaunchMode::ApplyUpdateAndRelaunch | LaunchMode::PassThrough => {}
     }
 
     let Some(script) = find_launch_script() else {
@@ -646,6 +706,10 @@ mod tests {
         assert_eq!(
             parse_launch_mode(&["--refresh-jumplist".to_string()]),
             LaunchMode::RefreshJumpList
+        );
+        assert_eq!(
+            parse_launch_mode(&["--apply-update-and-relaunch".to_string()]),
+            LaunchMode::ApplyUpdateAndRelaunch
         );
         assert_eq!(
             parse_launch_mode(&["-DryRun".to_string()]),

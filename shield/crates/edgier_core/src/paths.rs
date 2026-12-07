@@ -118,6 +118,30 @@ impl EdgierPaths {
     pub fn accounts_path(&self) -> PathBuf {
         self.root.join("accounts.json")
     }
+
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+
+    pub fn staged_updates_dir(&self) -> PathBuf {
+        self.updates_dir().join("staged")
+    }
+
+    pub fn update_config_path(&self) -> PathBuf {
+        self.root.join("update-config.json")
+    }
+
+    pub fn update_state_path(&self) -> PathBuf {
+        self.root.join("update-state.json")
+    }
+
+    pub fn pending_update_ini_path(&self) -> PathBuf {
+        self.updates_dir().join("pending-update.ini")
+    }
+
+    pub fn last_applied_ini_path(&self) -> PathBuf {
+        self.updates_dir().join("last-applied.ini")
+    }
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {

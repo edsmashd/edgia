@@ -56,6 +56,7 @@ pub struct AppState {
     pub meet_priority_active: AtomicBool,
     pub agent: crate::agent::AgentBridgeState,
     pub accounts: crate::accounts::AccountManager,
+    pub updater: crate::updater::UpdateManager,
 }
 
 impl AppState {
@@ -83,6 +84,7 @@ impl AppState {
         let media_accel = Arc::new(MediaAccelerator::new());
         let media_dl = Arc::new(MediaDownloader::new());
         let accounts = crate::accounts::AccountManager::load(paths.accounts_path());
+        let updater = crate::updater::UpdateManager::load(paths.clone());
         let (stats_tx, _) = broadcast::channel(64);
 
         Ok(Arc::new(Self {
@@ -109,6 +111,7 @@ impl AppState {
             meet_priority_active: AtomicBool::new(false),
             agent: crate::agent::AgentBridgeState::new(),
             accounts,
+            updater,
         }))
     }
 

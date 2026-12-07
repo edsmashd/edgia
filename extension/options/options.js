@@ -1186,10 +1186,213 @@ $('import-settings-btn')?.addEventListener('click', async () => {
   await refreshAll();
 });
 
+function pad2(n) {
+  return String(Math.max(0, Number(n) || 0)).padStart(2, '0');
+}
+
+function syncUpdateControlsVisibility() {
+  const mode = $('upd-mode')?.value || 'automatic';
+  const cadence = $('upd-cadence')?.value || 'daily';
+  const isScheduled = mode === 'scheduled';
+  if ($('upd-schedule-wrap')) $('upd-schedule-wrap').hidden = !isScheduled;
+  if ($('upd-interval-wrap')) $('upd-interval-wrap').hidden = isScheduled;
+  if ($('upd-day-wrap')) $('upd-day-wrap').hidden = !isScheduled || cadence !== 'weekly';
+}
+
+function renderUpdateStatus(data) {
+  if (!data) return;
+  const installed = data.installed_version || chrome.runtime.getManifest?.().version || '0.0.0';
+  const st = data.state || {};
+  const cfg = data.config || {};
+  const latest = st.latest_version || null;
+
+  if ($('upd-version-line')) {
+    $('upd-version-line').textContent = latest
+      ? `Installed: v${installed}  ·  Latest: v${latest}`
+      : `Installed: v${installed}`;
+  }
+
+  const pill = $('upd-status-pill');
+  if (pill) {
+    let label = 'Idle';
+    let tone = 'info';
+    if (data.staged_ready) {
+      label = `Staged v${st.staged_version} — applies on restart`;
+      tone = 'ok';
+    } else if (st.status === 'downloading') {
+      label = 'Downloading & verifying...';
+      tone = 'info';
+    } else if (st.status === 'checking') {
+      label = 'Checking GitHub Releases...';
+      tone = 'info';
+    } else if (data.update_available) {
+      label = `Update available (v${latest})`;
+      tone = 'warn';
+    } else if (st.status === 'up_to_date') {
+      label = 'Up to date';
+      tone = 'ok';
+    } else if (st.status === 'error') {
+      label = 'Check failed';
+      tone = 'err';
+    } else if (!cfg.enabled) {
+      label = 'Auto-updates paused';
+      tone = 'warn';
+    }
+    pill.textContent = label;
+    pill.dataset.tone = tone;
+  }
+
+  if ($('upd-meta-line')) {
+    const parts = [];
+    if (st.last_checked_at) {
+      parts.push(`Last checked: ${new Date(st.last_checked_at).toLocaleString()}`);
+    }
+    if (st.last_applied_version) {
+      parts.push(`Last applied: v${st.last_applied_version}`);
+    }
+    if (st.last_error) {
+      parts.push(`Error: ${st.last_error}`);
+    }
+    if (data.staged_ready) {
+      parts.push('SHA-256 verified and ready — will apply automatically next time Edgia starts.');
+    } else if (!parts.length) {
+      parts.push('Updates stage safely in the background and apply on next restart — never interrupting active calls.');
+    }
+    $('upd-meta-line').textContent = parts.join(' · ');
+  }
+
+  if ($('upd-enabled')) $('upd-enabled').checked = cfg.enabled !== false;
+  if ($('upd-mode') && cfg.mode) $('upd-mode').value = cfg.mode;
+  if ($('upd-interval-hours') && cfg.check_interval_hours) {
+    const allowed = ['1', '6', '12', '24'];
+    const val = String(cfg.check_interval_hours);
+    $('upd-interval-hours').value = allowed.includes(val) ? val : '6';
+  }
+  if ($('upd-cadence') && cfg.schedule_cadence) $('upd-cadence').value = cfg.schedule_cadence;
+  if ($('upd-day') && cfg.schedule_day != null) $('upd-day').value = String(cfg.schedule_day);
+  if ($('upd-time') && cfg.schedule_hour != null && cfg.schedule_minute != null) {
+    $('upd-time').value = `${pad2(cfg.schedule_hour)}:${pad2(cfg.schedule_minute)}`;
+  }
+  if ($('upd-git-wrap')) $('upd-git-wrap').hidden = !data.is_git_checkout;
+  if ($('upd-allow-git')) $('upd-allow-git').checked = Boolean(cfg.allow_update_git_checkout);
+
+  if ($('upd-stage-btn')) $('upd-stage-btn').hidden = !(data.update_available && !data.staged_ready);
+  if ($('upd-apply-btn')) $('upd-apply-btn').hidden = !data.staged_ready;
+  if ($('upd-cancel-btn')) $('upd-cancel-btn').hidden = !data.staged_ready;
+
+  syncUpdateControlsVisibility();
+}
+
+async function loadUpdateSettings() {
+  const res = await apiFetch('/v1/updates/status');
+  if (!res.ok || !res.data) {
+    const manifestVer = chrome.runtime.getManifest?.().version || '—';
+    if ($('upd-version-line')) $('upd-version-line').textContent = `Installed: v${manifestVer}`;
+    if ($('upd-status-pill')) {
+      $('upd-status-pill').textContent = 'Shield offline';
+      $('upd-status-pill').dataset.tone = 'warn';
+    }
+    syncUpdateControlsVisibility();
+    return;
+  }
+  renderUpdateStatus(res.data);
+}
+
+$('upd-mode')?.addEventListener('change', syncUpdateControlsVisibility);
+$('upd-cadence')?.addEventListener('change', syncUpdateControlsVisibility);
+
+$('upd-save-btn')?.addEventListener('click', async () => {
+  const timeVal = ($('upd-time')?.value || '03:00').split(':');
+  const hour = Math.min(23, Math.max(0, Number.parseInt(timeVal[0], 10) || 0));
+  const minute = Math.min(59, Math.max(0, Number.parseInt(timeVal[1], 10) || 0));
+  const body = {
+    enabled: Boolean($('upd-enabled')?.checked),
+    mode: $('upd-mode')?.value || 'automatic',
+    check_interval_hours: Number.parseInt($('upd-interval-hours')?.value || '6', 10) || 6,
+    schedule_cadence: $('upd-cadence')?.value || 'daily',
+    schedule_day: Number.parseInt($('upd-day')?.value || '0', 10) || 0,
+    schedule_hour: hour,
+    schedule_minute: minute,
+    allow_update_git_checkout: Boolean($('upd-allow-git')?.checked)
+  };
+  const res = await apiFetch('/v1/updates/config', { method: 'PATCH', body });
+  if (res.ok && res.data?.status) {
+    renderUpdateStatus(res.data.status);
+    showMsg('upd-msg', 'Update preferences saved.');
+  } else {
+    showMsg('upd-msg', res.error || 'Could not save update settings.', true);
+  }
+});
+
+$('upd-check-btn')?.addEventListener('click', async () => {
+  const btn = $('upd-check-btn');
+  btn.disabled = true;
+  showMsg('upd-msg', 'Checking GitHub Releases...');
+  try {
+    const res = await apiFetch('/v1/updates/check', { method: 'POST', body: {}, timeoutMs: 60000 });
+    if (res.ok && res.data) {
+      renderUpdateStatus(res.data);
+      if (res.data.staged_ready) {
+        showMsg('upd-msg', `v${res.data.state.staged_version} downloaded, SHA-256 verified, and staged for next restart.`);
+      } else if (res.data.update_available) {
+        showMsg('upd-msg', `Edgia v${res.data.state.latest_version} is available.`);
+      } else {
+        showMsg('upd-msg', `You are on the latest version (v${res.data.installed_version}).`);
+      }
+    } else {
+      if (res.data?.status) renderUpdateStatus(res.data.status);
+      showMsg('upd-msg', res.error || 'Update check failed.', true);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('upd-stage-btn')?.addEventListener('click', async () => {
+  const btn = $('upd-stage-btn');
+  btn.disabled = true;
+  showMsg('upd-msg', 'Downloading & verifying SHA-256 checksum...');
+  try {
+    const res = await apiFetch('/v1/updates/stage', { method: 'POST', timeoutMs: 120000 });
+    if (res.ok && res.data) {
+      renderUpdateStatus(res.data);
+      showMsg('upd-msg', `v${res.data.state?.staged_version || ''} staged. It will apply cleanly on next restart.`);
+    } else {
+      if (res.data?.status) renderUpdateStatus(res.data.status);
+      showMsg('upd-msg', res.error || 'Download/stage failed.', true);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('upd-apply-btn')?.addEventListener('click', async () => {
+  if (!window.confirm('Close Edgia, apply the staged update, and relaunch now?')) return;
+  const btn = $('upd-apply-btn');
+  btn.disabled = true;
+  showMsg('upd-msg', 'Applying update and restarting Edgia...');
+  const res = await apiFetch('/v1/updates/apply-restart', { method: 'POST' });
+  if (!res.ok) {
+    btn.disabled = false;
+    showMsg('upd-msg', res.error || 'Could not trigger restart.', true);
+  }
+});
+
+$('upd-cancel-btn')?.addEventListener('click', async () => {
+  const res = await apiFetch('/v1/updates/cancel', { method: 'POST' });
+  if (res.ok && res.data) {
+    renderUpdateStatus(res.data);
+    showMsg('upd-msg', 'Staged update discarded.');
+  } else {
+    showMsg('upd-msg', res.error || 'Could not discard staged update.', true);
+  }
+});
+
 async function refreshAll() {
   await loadBridgeSettings();
   await Promise.all([
     loadSystemStartupSettings(),
+    loadUpdateSettings(),
     loadNewTabSettings(),
     loadAgentBridgeStatus(),
     loadSiteProfiles(),

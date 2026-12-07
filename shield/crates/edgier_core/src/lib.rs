@@ -14,6 +14,7 @@ pub mod quarantine;
 pub mod scrub;
 pub mod state;
 pub mod tls_ca;
+pub mod updater;
 pub mod vault;
 pub mod win_taskbar;
 pub mod win_tray;

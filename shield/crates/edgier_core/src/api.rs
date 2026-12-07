@@ -81,6 +81,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/qos/meet", post(post_qos_meet))
         .route("/v1/preconnect", post(post_preconnect))
         .route("/v1/system/startup", get(get_system_startup).patch(patch_system_startup))
+        .route("/v1/updates/status", get(get_updates_status))
+        .route("/v1/updates/config", patch(patch_updates_config))
+        .route("/v1/updates/check", post(post_updates_check))
+        .route("/v1/updates/stage", post(post_updates_stage))
+        .route("/v1/updates/cancel", post(post_updates_cancel))
+        .route("/v1/updates/apply-restart", post(post_updates_apply_restart))
         .route("/v1/accounts", get(get_accounts))
         .route("/v1/accounts/whoami", get(get_accounts_whoami))
         .route("/v1/accounts/open", post(post_accounts_open))
@@ -1585,6 +1591,114 @@ async fn post_inprivate_sessions_clear(State(state): State<Arc<AppState>>) -> Re
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct CheckUpdateBody {
+    auto_stage: Option<bool>,
+}
+
+async fn get_updates_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.updater.status_response())
+}
+
+async fn patch_updates_config(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<crate::updater::UpdateConfigPatch>,
+) -> Response {
+    match state.updater.update_config(patch) {
+        Ok(cfg) => Json(json!({
+            "ok": true,
+            "config": cfg,
+            "status": state.updater.status_response()
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_updates_check(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<CheckUpdateBody>>,
+) -> Response {
+    let cfg = state.updater.config_snapshot();
+    let auto_stage = body
+        .and_then(|b| b.0.auto_stage)
+        .unwrap_or(cfg.enabled && cfg.mode == crate::updater::UpdateMode::Automatic);
+    let socks = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .socks_upstream
+        .clone();
+    match state
+        .updater
+        .check_updates(socks.as_deref(), auto_stage, None)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": err.to_string(),
+                "status": state.updater.status_response()
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_updates_stage(State(state): State<Arc<AppState>>) -> Response {
+    let socks = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .socks_upstream
+        .clone();
+    match state.updater.stage_update(socks.as_deref()).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": err.to_string(),
+                "status": state.updater.status_response()
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_updates_cancel(State(state): State<Arc<AppState>>) -> Response {
+    match state.updater.cancel_staged() {
+        Ok(()) => Json(state.updater.status_response()).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_updates_apply_restart(State(state): State<Arc<AppState>>) -> Response {
+    match state.updater.spawn_apply_and_restart() {
+        Ok(target_version) => Json(json!({
+            "ok": true,
+            "restarting": true,
+            "target_version": target_version
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::PRECONDITION_FAILED,
             Json(json!({ "ok": false, "error": err.to_string() })),
         )
             .into_response(),
