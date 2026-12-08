@@ -49,6 +49,7 @@ pub struct SimpleUpstreamResponse {
     pub status: u16,
     pub content_type: Option<String>,
     pub content_range: Option<String>,
+    pub content_encoding: Option<String>,
     pub cors: CachedCorsHeaders,
     pub body: Bytes,
 }
@@ -958,6 +959,12 @@ async fn handle_http_exchange(
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
 
+    let req_if_range_hdr = req
+        .headers()
+        .get(http::header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
     // 6. Serve warm HLS segment or 4K video Range chunk directly from localhost RAM
     // Skip cache/prefetch for cookie-authenticated or signed-token media to avoid CDN throttling,
     // single-use token burn, or Normal<->InPrivate cache collisions.
@@ -966,25 +973,27 @@ async fn handle_http_exchange(
     if method == Method::GET && !is_native && !signed_or_auth_media {
         if req_range_hdr.is_none() && is_hls_segment_url(&full_url) {
             if let Some(seg) = state.media_accel.try_get_hls_segment(&full_url) {
-                if !meet_qos {
-                    let next_segs = state.media_accel.next_hls_segments(&full_url);
-                    if !next_segs.is_empty() {
-                        spawn_hls_prefetch(
-                            Arc::clone(&state.media_accel),
-                            next_segs,
-                            ctx_headers.clone(),
-                            cfg.socks_upstream.clone(),
-                        );
+                if seg.cors.allows_request_origin(ctx_headers.origin.as_deref()) {
+                    if !meet_qos {
+                        let next_segs = state.media_accel.next_hls_segments(&full_url);
+                        if !next_segs.is_empty() {
+                            spawn_hls_prefetch(
+                                Arc::clone(&state.media_accel),
+                                next_segs,
+                                ctx_headers.clone(),
+                                cfg.socks_upstream.clone(),
+                            );
+                        }
                     }
+                    let len = seg.data.len();
+                    let builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, seg.content_type)
+                        .header(http::header::CONTENT_LENGTH, len.to_string())
+                        .header("X-Edgier-Cache", "HIT");
+                    let builder = apply_cached_cors_headers(builder, &seg.cors);
+                    return builder.body(full_body(seg.data)).unwrap_or_else(|_| fallback_502());
                 }
-                let len = seg.data.len();
-                let builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(http::header::CONTENT_TYPE, seg.content_type)
-                    .header(http::header::CONTENT_LENGTH, len.to_string())
-                    .header("X-Edgier-Cache", "HIT");
-                let builder = apply_cached_cors_headers(builder, &seg.cors);
-                return builder.body(full_body(seg.data)).unwrap_or_else(|_| fallback_502());
             }
         }
         if let Some(ref raw_range) = req_range_hdr {
@@ -994,29 +1003,33 @@ async fn handle_http_exchange(
                         .media_accel
                         .try_serve_cached_range(&full_url, req_start, req_end)
                     {
-                        state
-                            .media_accel
-                            .note_active_chunk(&full_url, actual_end / PREFETCH_CHUNK_SIZE);
-                        if !meet_qos {
-                            spawn_range_prefetch(
-                                Arc::clone(&state.media_accel),
-                                full_url.clone(),
-                                actual_end / PREFETCH_CHUNK_SIZE,
-                                total,
-                                ctx_headers.clone(),
-                                cfg.socks_upstream.clone(),
-                            );
+                        if cors.allows_request_origin(ctx_headers.origin.as_deref())
+                            && cors.matches_if_range(req_if_range_hdr.as_deref())
+                        {
+                            state
+                                .media_accel
+                                .note_active_chunk(&full_url, actual_end / PREFETCH_CHUNK_SIZE);
+                            if !meet_qos {
+                                spawn_range_prefetch(
+                                    Arc::clone(&state.media_accel),
+                                    full_url.clone(),
+                                    actual_end / PREFETCH_CHUNK_SIZE,
+                                    total,
+                                    ctx_headers.clone(),
+                                    cfg.socks_upstream.clone(),
+                                );
+                            }
+                            let content_range = format!("bytes {actual_start}-{actual_end}/{total}");
+                            let builder = Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(http::header::CONTENT_TYPE, ct)
+                                .header(http::header::ACCEPT_RANGES, "bytes")
+                                .header(http::header::CONTENT_RANGE, content_range)
+                                .header(http::header::CONTENT_LENGTH, slice.len().to_string())
+                                .header("X-Edgier-Cache", "HIT");
+                            let builder = apply_cached_cors_headers(builder, &cors);
+                            return builder.body(full_body(slice)).unwrap_or_else(|_| fallback_502());
                         }
-                        let content_range = format!("bytes {actual_start}-{actual_end}/{total}");
-                        let builder = Response::builder()
-                            .status(StatusCode::PARTIAL_CONTENT)
-                            .header(http::header::CONTENT_TYPE, ct)
-                            .header(http::header::ACCEPT_RANGES, "bytes")
-                            .header(http::header::CONTENT_RANGE, content_range)
-                            .header(http::header::CONTENT_LENGTH, slice.len().to_string())
-                            .header("X-Edgier-Cache", "HIT");
-                        let builder = apply_cached_cors_headers(builder, &cors);
-                        return builder.body(full_body(slice)).unwrap_or_else(|_| fallback_502());
                     }
                 }
             }
@@ -1303,14 +1316,21 @@ async fn handle_http_exchange(
             if !all_segs.is_empty() && !signed_or_auth_media {
                 state.media_accel.record_hls_playlist_order(&all_segs);
                 if !meet_qos {
-                    let initial_segs: Vec<String> =
-                        all_segs.into_iter().take(HLS_PREFETCH_AHEAD).collect();
-                    spawn_hls_prefetch(
-                        Arc::clone(&state.media_accel),
-                        initial_segs,
-                        ctx_headers,
-                        cfg.socks_upstream.clone(),
-                    );
+                    // Skip seg0 so we never compete with the player's own immediate seg0 fetch;
+                    // pre-warm seg1..seg3 gently in the background for instant seamless playback.
+                    let initial_segs: Vec<String> = all_segs
+                        .into_iter()
+                        .skip(1)
+                        .take(HLS_PREFETCH_AHEAD.min(3))
+                        .collect();
+                    if !initial_segs.is_empty() {
+                        spawn_hls_prefetch(
+                            Arc::clone(&state.media_accel),
+                            initial_segs,
+                            ctx_headers,
+                            cfg.socks_upstream.clone(),
+                        );
+                    }
                 }
             }
             if cfg.preferred_video_height > 0 {
@@ -1556,12 +1576,18 @@ pub async fn fetch_upstream_simple(
             .get(http::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
+        let content_encoding = resp
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
         let body = resp.into_body().collect().await?.to_bytes();
 
         return Ok(SimpleUpstreamResponse {
             status: status.as_u16(),
             content_type,
             content_range,
+            content_encoding,
             cors,
             body,
         });

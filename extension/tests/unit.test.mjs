@@ -1807,11 +1807,19 @@ test('dnr-adblock-rules.json uses strict valid MV3 ResourceType values and never
   }
 });
 
-test('Video Stall Recovery: skips YouTube native MSE/DASH player to prevent decode-flush judder under CPU load', () => {
+test('Video Stall Recovery: skips YouTube native MSE/DASH player and never forces in-buffer seeks', () => {
   const { shouldUseExternalStallRecovery } = require('../content/video-quality-main.js');
   assert.equal(shouldUseExternalStallRecovery('www.youtube.com'), false);
   assert.equal(shouldUseExternalStallRecovery('m.youtube.com'), false);
   assert.equal(shouldUseExternalStallRecovery('www.youtube-nocookie.com'), false);
   assert.equal(shouldUseExternalStallRecovery('vimeo.com'), true);
   assert.equal(shouldUseExternalStallRecovery('stream.example.com'), true);
+
+  // Regression guard: scheduleStallRecovery must never call findBufferedStallNudgeTarget
+  // (imperative +0.08s seeks inside an already-loaded buffer flush MSE/HLS decoders and cause buffering loops).
+  const nodeFs = require('node:fs');
+  const src = nodeFs.readFileSync(require.resolve('../content/video-quality-main.js'), 'utf8');
+  const schedIdx = src.indexOf('function scheduleStallRecovery');
+  const schedSlice = src.slice(schedIdx, schedIdx + 1600);
+  assert.equal(schedSlice.includes('findBufferedStallNudgeTarget'), false);
 });

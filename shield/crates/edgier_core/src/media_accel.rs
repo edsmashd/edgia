@@ -58,6 +58,36 @@ impl CachedCorsHeaders {
             || self.etag.is_some()
             || self.last_modified.is_some()
     }
+
+    /// Ensures a cached CORS response is safe to serve for a request with `req_origin`.
+    /// Prevents CORS rejections when an InPrivate or cross-origin embed requests a segment
+    /// whose cached entry lacked `Access-Control-Allow-Origin` or belonged to another origin.
+    pub fn allows_request_origin(&self, req_origin: Option<&str>) -> bool {
+        let Some(origin) = req_origin.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let Some(allowed) = self.allow_origin.as_deref().map(str::trim) else {
+            return false;
+        };
+        allowed == "*" || allowed.eq_ignore_ascii_case(origin)
+    }
+
+    pub fn matches_if_range(&self, if_range: Option<&str>) -> bool {
+        let Some(cond) = if_range.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        if let Some(ref etag) = self.etag {
+            if etag.trim() == cond {
+                return true;
+            }
+        }
+        if let Some(ref lm) = self.last_modified {
+            if lm.trim() == cond {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -315,7 +345,9 @@ impl MediaAccelerator {
             ));
         }
 
-        // Open-ended range request: serve current chunk and stitch next chunk if warm (up to 8 MiB).
+        // Open-ended range request: serve from cache ONLY if we can deliver through EOF
+        // or a contiguous 2-chunk (8 MiB) burst; otherwise let the browser stream continuously
+        // from upstream without artificial 4 MiB reconnect stalls.
         let start_chunk = req_start / PREFETCH_CHUNK_SIZE;
         let first_chunk = self.chunks.get(&(url.to_string(), start_chunk))?;
         let chunk_base = start_chunk * PREFETCH_CHUNK_SIZE;
@@ -326,7 +358,19 @@ impl MediaAccelerator {
         let first_end_abs = (chunk_base + first_chunk.len() as u64 - 1).min(meta.total_bytes - 1);
         let first_avail = (first_end_abs - req_start) as usize + 1;
 
-        if first_chunk.len() as u64 == PREFETCH_CHUNK_SIZE && first_end_abs + 1 < meta.total_bytes {
+        if first_end_abs + 1 >= meta.total_bytes {
+            let slice = first_chunk.slice(offset_in_chunk..offset_in_chunk + first_avail);
+            return Some((
+                slice,
+                req_start,
+                first_end_abs,
+                meta.total_bytes,
+                meta.content_type,
+                meta.cors,
+            ));
+        }
+
+        if first_chunk.len() as u64 == PREFETCH_CHUNK_SIZE {
             if let Some(second_chunk) = self.chunks.get(&(url.to_string(), start_chunk + 1)) {
                 let second_base = (start_chunk + 1) * PREFETCH_CHUNK_SIZE;
                 let second_end_abs =
@@ -350,15 +394,7 @@ impl MediaAccelerator {
             }
         }
 
-        let slice = first_chunk.slice(offset_in_chunk..offset_in_chunk + first_avail);
-        Some((
-            slice,
-            req_start,
-            first_end_abs,
-            meta.total_bytes,
-            meta.content_type,
-            meta.cors,
-        ))
+        None
     }
 
     pub fn try_get_hls_segment(&self, url: &str) -> Option<CachedHlsSegment> {
@@ -701,64 +737,74 @@ pub fn spawn_range_prefetch(
                     let expected_len = byte_end - byte_start + 1;
                     let range_val = format!("bytes={byte_start}-{byte_end}");
                     let t0 = Instant::now();
-                    match crate::proxy::fetch_upstream_simple(
-                        "GET",
-                        &url_c,
-                        Some(&range_val),
-                        &hdrs_c,
-                        socks_c.as_deref(),
+                    let fetched = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        crate::proxy::fetch_upstream_simple(
+                            "GET",
+                            &url_c,
+                            Some(&range_val),
+                            &hdrs_c,
+                            socks_c.as_deref(),
+                        ),
                     )
-                    .await
-                    {
-                        Ok(resp) if resp.status == 206 => {
-                            if let Some((cs, ce, ct_total)) =
-                                resp.content_range.as_deref().and_then(parse_content_range)
-                            {
-                                if cs == byte_start
-                                    && ce >= cs
-                                    && (ce - cs + 1) == expected_len
-                                    && resp.body.len() as u64 == expected_len
+                    .await;
+                    match fetched {
+                        Ok(Ok(resp)) if resp.status == 206 => {
+                            let is_encoded = resp
+                                .content_encoding
+                                .as_deref()
+                                .map(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity"))
+                                .unwrap_or(false);
+                            if !is_encoded {
+                                if let Some((cs, ce, ct_total)) =
+                                    resp.content_range.as_deref().and_then(parse_content_range)
                                 {
-                                    accel_c.cache_chunk(&url_c, idx, resp.body);
-                                    if resp.cors.has_any() {
-                                        let ct = resp
-                                            .content_type
-                                            .unwrap_or_else(|| "video/mp4".to_string());
-                                        accel_c.record_meta_with_cors(
-                                            &url_c,
-                                            ct_total,
-                                            &ct,
-                                            resp.cors,
-                                        );
-                                    }
-                                    let prev_streams = accel_c.effective_streams(&url_c);
-                                    let next_streams =
-                                        accel_c.record_chunk_success(&url_c, expected_len, t0.elapsed());
-                                    // If adaptive ramp unlocked more streams, immediately fill the new lookahead window
-                                    if next_streams > prev_streams
-                                        && accel_c.current_seek_generation(&url_c) == spawn_gen
+                                    if cs == byte_start
+                                        && ce >= cs
+                                        && (ce - cs + 1) == expected_len
+                                        && resp.body.len() as u64 == expected_len
                                     {
-                                        let cur_active = accel_c
-                                            .latest_chunk_per_url
-                                            .get(&url_c)
-                                            .map(|v| *v)
-                                            .unwrap_or(start_chunk_idx);
-                                        spawn_range_prefetch(
-                                            Arc::clone(&accel_c),
-                                            url_c.clone(),
-                                            cur_active,
-                                            total_bytes,
-                                            hdrs_c,
-                                            socks_c,
-                                        );
+                                        accel_c.cache_chunk(&url_c, idx, resp.body);
+                                        if resp.cors.has_any() {
+                                            let ct = resp
+                                                .content_type
+                                                .unwrap_or_else(|| "video/mp4".to_string());
+                                            accel_c.record_meta_with_cors(
+                                                &url_c,
+                                                ct_total,
+                                                &ct,
+                                                resp.cors,
+                                            );
+                                        }
+                                        let prev_streams = accel_c.effective_streams(&url_c);
+                                        let next_streams =
+                                            accel_c.record_chunk_success(&url_c, expected_len, t0.elapsed());
+                                        // If adaptive ramp unlocked more streams, immediately fill the new lookahead window
+                                        if next_streams > prev_streams
+                                            && accel_c.current_seek_generation(&url_c) == spawn_gen
+                                        {
+                                            let cur_active = accel_c
+                                                .latest_chunk_per_url
+                                                .get(&url_c)
+                                                .map(|v| *v)
+                                                .unwrap_or(start_chunk_idx);
+                                            spawn_range_prefetch(
+                                                Arc::clone(&accel_c),
+                                                url_c.clone(),
+                                                cur_active,
+                                                total_bytes,
+                                                hdrs_c,
+                                                socks_c,
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                        Ok(resp) if matches!(resp.status, 403 | 429 | 503) => {
+                        Ok(Ok(resp)) if matches!(resp.status, 403 | 429 | 503) => {
                             accel_c.record_host_pushback(&url_c);
                         }
-                        Err(_) => {
+                        Ok(Err(_)) | Err(_) => {
                             accel_c.record_host_pushback(&url_c);
                         }
                         _ => {}
@@ -799,34 +845,44 @@ pub fn spawn_hls_prefetch(
         tokio::spawn(async move {
             if let Ok(_permit) = accel_c.hls_prefetch_sem.acquire().await {
                 let t0 = Instant::now();
-                match crate::proxy::fetch_upstream_simple(
-                    "GET",
-                    &seg_url,
-                    None,
-                    &hdrs_c,
-                    socks_c.as_deref(),
+                let fetched = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    crate::proxy::fetch_upstream_simple(
+                        "GET",
+                        &seg_url,
+                        None,
+                        &hdrs_c,
+                        socks_c.as_deref(),
+                    ),
                 )
-                .await
-                {
-                    Ok(resp) if resp.status == 200 && resp.body.len() <= MAX_HLS_SEGMENT_BYTES => {
-                        let byte_len = resp.body.len() as u64;
-                        let ct = resp
-                            .content_type
-                            .unwrap_or_else(|| "video/mp2t".to_string());
-                        accel_c.cache_hls_segment(
-                            &seg_url,
-                            CachedHlsSegment {
-                                content_type: ct,
-                                cors: resp.cors,
-                                data: resp.body,
-                            },
-                        );
-                        accel_c.record_chunk_success(&hk, byte_len, t0.elapsed());
+                .await;
+                match fetched {
+                    Ok(Ok(resp)) if resp.status == 200 && resp.body.len() <= MAX_HLS_SEGMENT_BYTES => {
+                        let is_encoded = resp
+                            .content_encoding
+                            .as_deref()
+                            .map(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity"))
+                            .unwrap_or(false);
+                        if !is_encoded {
+                            let byte_len = resp.body.len() as u64;
+                            let ct = resp
+                                .content_type
+                                .unwrap_or_else(|| "video/mp2t".to_string());
+                            accel_c.cache_hls_segment(
+                                &seg_url,
+                                CachedHlsSegment {
+                                    content_type: ct,
+                                    cors: resp.cors,
+                                    data: resp.body,
+                                },
+                            );
+                            accel_c.record_chunk_success(&hk, byte_len, t0.elapsed());
+                        }
                     }
-                    Ok(resp) if matches!(resp.status, 403 | 429 | 503) => {
+                    Ok(Ok(resp)) if matches!(resp.status, 403 | 429 | 503) => {
                         accel_c.record_host_pushback(&hk);
                     }
-                    Err(_) => {
+                    Ok(Err(_)) | Err(_) => {
                         accel_c.record_host_pushback(&hk);
                     }
                     _ => {}
@@ -906,5 +962,24 @@ mod tests {
         accel.note_active_chunk(url, 12);
         assert_eq!(accel.current_seek_generation(url), 1);
         assert_eq!(accel.seek_cancel_events.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cors_and_if_range_cache_gates_prevent_cross_origin_and_stale_hits() {
+        let mut cors = super::CachedCorsHeaders::default();
+        assert!(cors.allows_request_origin(None));
+        assert!(!cors.allows_request_origin(Some("https://player.example")));
+
+        cors.allow_origin = Some("https://player.example".to_string());
+        assert!(cors.allows_request_origin(Some("https://player.example")));
+        assert!(!cors.allows_request_origin(Some("https://other.example")));
+
+        cors.allow_origin = Some("*".to_string());
+        assert!(cors.allows_request_origin(Some("https://other.example")));
+
+        cors.etag = Some("\"v1\"".to_string());
+        assert!(cors.matches_if_range(None));
+        assert!(cors.matches_if_range(Some("\"v1\"")));
+        assert!(!cors.matches_if_range(Some("\"v2\"")));
     }
 }

@@ -433,7 +433,6 @@
   }
 
   const stallTimers = new WeakMap();
-  const bufferedStallTimers = new WeakMap();
   const stallBaseline = new WeakMap();
   const lastNudgeAt = new WeakMap();
 
@@ -442,11 +441,6 @@
     if (tid) {
       clearTimeout(tid);
       stallTimers.delete(video);
-    }
-    const btid = bufferedStallTimers.get(video);
-    if (btid) {
-      clearTimeout(btid);
-      bufferedStallTimers.delete(video);
     }
     stallBaseline.delete(video);
   }
@@ -457,62 +451,36 @@
     if (stallTimers.has(video)) return;
     const stalledAt = Number(video.currentTime) || 0;
     stallBaseline.set(video, stalledAt);
+    // Wait 1200ms before acting, and ONLY jump across genuine empty buffer holes
+    // (disjoint buffered ranges). Never force an imperative currentTime seek inside
+    // an already-contiguous buffered range (which flushes MSE/hls.js decoders and
+    // causes endless buffering loops even when the timeline shows preloaded data).
     const tid = setTimeout(() => {
       stallTimers.delete(video);
       const baseTime = stallBaseline.get(video);
+      stallBaseline.delete(video);
       if (video.paused || video.ended || video.readyState >= 3) {
-        stallBaseline.delete(video);
         return;
       }
       const curTime = Number(video.currentTime) || 0;
       if (typeof baseTime === 'number' && Math.abs(curTime - baseTime) >= 0.05) {
-        stallBaseline.delete(video);
         return;
       }
       const prevNudge = lastNudgeAt.get(video) || 0;
       const now = Date.now();
-      if (now - prevNudge < 2500) {
-        stallBaseline.delete(video);
+      if (now - prevNudge < 4000) {
         return;
       }
 
       const jump = findBufferedGapJumpTarget(curTime, video.buffered);
       if (jump !== null) {
-        stallBaseline.delete(video);
         lastNudgeAt.set(video, now);
         try {
           video.currentTime = jump;
           video.play().catch(() => {});
         } catch {}
-        return;
       }
-
-      // If plenty of video is ALREADY buffered ahead (>= 1.0s) yet playback is still frozen,
-      // wait 800ms more (1.25s total) and apply a tiny +0.08s decoder unstick nudge (max once/5s).
-      if (!bufferedStallTimers.has(video) && findBufferedStallNudgeTarget(curTime, video.buffered) !== null) {
-        const btid = setTimeout(() => {
-          bufferedStallTimers.delete(video);
-          const bBase = stallBaseline.get(video);
-          stallBaseline.delete(video);
-          if (video.paused || video.ended || video.readyState >= 3) return;
-          const tNow = Number(video.currentTime) || 0;
-          if (typeof bBase === 'number' && Math.abs(tNow - bBase) >= 0.02) return;
-          const now2 = Date.now();
-          if (now2 - (lastNudgeAt.get(video) || 0) < 5000) return;
-          const nudge = findBufferedStallNudgeTarget(tNow, video.buffered);
-          if (nudge !== null) {
-            lastNudgeAt.set(video, now2);
-            try {
-              video.currentTime = nudge;
-              video.play().catch(() => {});
-            } catch {}
-          }
-        }, 800);
-        bufferedStallTimers.set(video, btid);
-      } else {
-        stallBaseline.delete(video);
-      }
-    }, 450);
+    }, 1200);
     stallTimers.set(video, tid);
   }
 
