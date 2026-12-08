@@ -137,6 +137,9 @@ pub struct MediaAccelerator {
     /// RAM-only (never written to disk, InPrivate-safe) cache of clean video CDN hostnames
     /// automatically promoted to direct zero-MITM TCP passthrough after serving clean video/*.
     pub dynamic_media_bypass: Cache<String, ()>,
+    /// Hosts whose HLS segments return Cache-Control: no-store/private; skip background prefetch
+    /// so singleflight waiters never stall waiting on a segment that cannot be cached.
+    pub no_store_hls_hosts: Cache<String, ()>,
     pub latest_chunk_per_url: DashMap<String, u64>,
     pub adaptive_state: DashMap<String, AdaptiveStreamState>,
     pub in_flight_chunks: DashMap<(String, u64), Arc<Notify>>,
@@ -180,14 +183,18 @@ impl MediaAccelerator {
                 .max_capacity(512)
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
+            no_store_hls_hosts: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
             latest_chunk_per_url: DashMap::new(),
             adaptive_state: DashMap::new(),
             in_flight_chunks: DashMap::new(),
             in_flight_hls: DashMap::new(),
             range_prefetch_sem: Arc::new(Semaphore::new(MAX_ADAPTIVE_STREAMS as usize)),
-            // Limit concurrent HLS prefetch streams to 2 so rolling lookahead warms 6 segments
-            // smoothly without ever starving foreground playback on a single H2 socket.
-            hls_prefetch_sem: Arc::new(Semaphore::new(2)),
+            // Limit concurrent HLS prefetch to 1 gentle worker so lookahead warms RAM smoothly
+            // without ever competing with foreground playback on bandwidth-capped or 5x-jitter Wi-Fi.
+            hls_prefetch_sem: Arc::new(Semaphore::new(1)),
             active_foreground_media: Arc::new(AtomicU64::new(0)),
             adaptive_ramp_events: AtomicU64::new(0),
             adaptive_backoff_events: AtomicU64::new(0),
@@ -213,6 +220,16 @@ impl MediaAccelerator {
     pub fn is_dynamic_media_bypass(&self, host: &str) -> bool {
         let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
         !norm.is_empty() && self.dynamic_media_bypass.get(&norm).is_some()
+    }
+
+    pub fn mark_no_store_hls(&self, host_key: &str) {
+        if !host_key.is_empty() {
+            self.no_store_hls_hosts.insert(host_key.to_string(), ());
+        }
+    }
+
+    pub fn is_no_store_hls(&self, host_key: &str) -> bool {
+        !host_key.is_empty() && self.no_store_hls_hosts.get(host_key).is_some()
     }
 
     pub fn foreground_media_busy(&self) -> bool {
@@ -971,6 +988,9 @@ pub fn spawn_hls_prefetch_with_delay(
         .and_then(|u| Url::parse(u).ok())
         .and_then(|u| u.host_str().map(|h| format!("hls://{h}")))
         .unwrap_or_else(|| "hls://default".to_string());
+    if accel.is_no_store_hls(&host_key) {
+        return;
+    }
     let limit = if accel.is_in_backoff(&host_key) {
         1
     } else {
@@ -994,8 +1014,18 @@ pub fn spawn_hls_prefetch_with_delay(
             if initial_delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(initial_delay_ms)).await;
             }
-            if accel_c.foreground_media_busy() {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+            // Yield cleanly while foreground seg_0/media is actively downloading (up to 6s)
+            // so background prefetch never splits airtime on bandwidth-capped or 5x-jitter Wi-Fi links.
+            for _ in 0..60 {
+                if !accel_c.foreground_media_busy() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if accel_c.is_no_store_hls(&hk) {
+                accel_c.in_flight_hls.remove(&seg_url);
+                notify.notify_waiters();
+                return;
             }
             if let Ok(_permit) = accel_c.hls_prefetch_sem.acquire().await {
                 let t0 = Instant::now();
@@ -1018,7 +1048,9 @@ pub fn spawn_hls_prefetch_with_delay(
                             .as_deref()
                             .map(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity"))
                             .unwrap_or(false);
-                        if !is_encoded && !resp.no_store {
+                        if resp.no_store {
+                            accel_c.mark_no_store_hls(&hk);
+                        } else if !is_encoded {
                             let byte_len = resp.body.len() as u64;
                             let ct = resp
                                 .content_type
@@ -1207,5 +1239,13 @@ mod tests {
         assert!(!accel.is_dynamic_media_bypass("cdn-video.example.net"));
         accel.mark_dynamic_media_bypass("CDN-Video.Example.Net.");
         assert!(accel.is_dynamic_media_bypass("cdn-video.example.net"));
+    }
+
+    #[test]
+    fn no_store_hls_hosts_suppress_wasted_prefetch() {
+        let accel = MediaAccelerator::new();
+        assert!(!accel.is_no_store_hls("hls://live.example.net"));
+        accel.mark_no_store_hls("hls://live.example.net");
+        assert!(accel.is_no_store_hls("hls://live.example.net"));
     }
 }

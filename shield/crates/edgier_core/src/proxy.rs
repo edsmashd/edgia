@@ -214,7 +214,7 @@ static SHARED_POOL_CLIENT: OnceLock<Client<DirectEdgierConnector, ProxyBody>> = 
 static HEDGE_POOL_CLIENT: OnceLock<Client<DirectEdgierConnector, ProxyBody>> = OnceLock::new();
 static DNS_CACHE: OnceLock<Cache<(String, u16), Vec<SocketAddr>>> = OnceLock::new();
 
-const MEDIA_HEDGE_DELAY_MS: u64 = 900;
+const MEDIA_HEDGE_DELAY_MS: u64 = 650;
 
 fn dns_cache() -> &'static Cache<(String, u16), Vec<SocketAddr>> {
     DNS_CACHE.get_or_init(|| {
@@ -936,7 +936,7 @@ async fn handle_http_exchange(
     host: &str,
     port: u16,
     mut req: Request<Incoming>,
-    retire_mitm: Option<Arc<tokio::sync::Notify>>,
+    _retire_mitm: Option<Arc<tokio::sync::Notify>>,
 ) -> Response<ProxyBody> {
     let cfg = Arc::clone(&*state.config.read().expect("config lock poisoned"));
     let overrides = Arc::clone(&*state.overrides.read().expect("overrides lock poisoned"));
@@ -1569,6 +1569,14 @@ async fn handle_http_exchange(
         let promoted_hls_cdn = !is_local_test_host
             && !drm
             && is_distinct_media_host(host, ctx_headers.referer.as_deref());
+        let resp_no_store = resp_headers
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .map(|cc| {
+                let low = cc.to_ascii_lowercase();
+                low.contains("no-store") || low.contains("private")
+            })
+            .unwrap_or(false);
         if promoted_hls_cdn {
             // Promote dedicated external HLS media CDN hosts to direct passthrough for all
             // subsequent connections, WITHOUT sending GOAWAY on the already-warm master.m3u8
@@ -1576,11 +1584,10 @@ async fn handle_http_exchange(
             // handshake to high-RTT overseas CDNs before the first frame paints).
             state.media_accel.mark_dynamic_media_bypass(host);
         }
-        if !drm && !promoted_hls_cdn {
+        if !drm && !promoted_hls_cdn && !resp_no_store {
             // Move playlist segment parsing & lookahead scheduling off the HTTP response critical path
             // so the player receives the .m3u8 manifest with 0ms added latency and starts seg0 immediately.
-            // We also preserve the original manifest variant ordering so fast-start ABR plays seg0
-            // immediately while video-quality-main.js smoothly upgrades on seg1+.
+            // Prefetch yields while foreground seg0 downloads, then warms seg1+ into RAM for 1ms delivery.
             if !signed_or_auth_media {
                 let text_owned = text.into_owned();
                 let url_owned = full_url.clone();
@@ -1637,14 +1644,9 @@ async fn handle_http_exchange(
             && is_distinct_media_host(host, ctx_headers.referer.as_deref())
             && (is_promotable_video || is_promotable_hls_seg)
         {
+            // Promote clean external media CDN hosts for all future connections WITHOUT sending
+            // a mid-stream GOAWAY on the active playing video's already-warm HTTP/2 socket.
             state.media_accel.mark_dynamic_media_bypass(host);
-            if let Some(ref notify) = retire_mitm {
-                notify.notify_one();
-            }
-        } else if !is_local_test_host && state.media_accel.is_dynamic_media_bypass(host) {
-            if let Some(ref notify) = retire_mitm {
-                notify.notify_one();
-            }
         }
         // Never spam global media_dl catalog with individual .ts/.m4s segments (only real video files/manifests).
         if !is_hls_segment_url(&full_url) {

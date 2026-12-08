@@ -187,6 +187,7 @@ function createJitterMediaServer(fixtureDir) {
           ? 'video/mp2t'
           : 'application/octet-stream';
 
+    const cacheCtrl = curProfile === 'nostore5x' ? 'no-store' : 'public, max-age=60';
     const range = req.headers.range;
     if (range && ext === '.mp4') {
       const m = /^bytes=(\d+)-(\d*)$/.exec(range);
@@ -203,7 +204,7 @@ function createJitterMediaServer(fixtureDir) {
           'Accept-Ranges': 'bytes',
           'Content-Range': `bytes ${start}-${end}/${stat.size}`,
           'Content-Length': String(len),
-          'Cache-Control': 'no-store'
+          'Cache-Control': cacheCtrl
         });
         await writeThrottled(res, buf, curProfile, reqIdx);
         return;
@@ -215,7 +216,7 @@ function createJitterMediaServer(fixtureDir) {
       'Content-Type': ct,
       'Accept-Ranges': 'bytes',
       'Content-Length': String(buf.length),
-      'Cache-Control': 'no-store'
+      'Cache-Control': cacheCtrl
     });
     await writeThrottled(res, buf, curProfile, reqIdx);
   });
@@ -713,6 +714,9 @@ async function runStack(stackName, edgeArgs, loadExt, baseUrl, resetProfile) {
   try {
     if (loadExt) await new Promise((r) => setTimeout(r, 1500));
     const page = await ctx.newPage();
+    // Identical 600ms warm-up on BOTH stacks so cold browser/SW boot noise never skews T1
+    await page.goto(`${baseUrl}/player.html`, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await page.waitForTimeout(600);
 
     resetProfile('clean', 101);
     await safeRun('T1_clean_mp4', () => measureLocalVideo(page, { baseUrl, kind: 'mp4', file: 'rigor_1080p60.mp4', durationMs: 5500 }));
@@ -728,6 +732,9 @@ async function runStack(stackName, edgeArgs, loadExt, baseUrl, resetProfile) {
 
     resetProfile('chaos5x', 454);
     await safeRun('T4b_chaos5x_blackout_hls', () => measureLocalVideo(page, { baseUrl, kind: 'hls', file: 'rigor_hls.m3u8', durationMs: 8500 }));
+
+    resetProfile('nostore5x', 484);
+    await safeRun('T4c_nostore5x_live_hls', () => measureLocalVideo(page, { baseUrl, kind: 'hls', file: 'rigor_hls.m3u8', durationMs: 7500 }));
 
     resetProfile('clean', 505);
     await safeRun('T5_pts_offset_deadlock', () => measureLocalVideo(page, { baseUrl, kind: 'hls', file: 'rigor_pts_offset.m3u8', durationMs: 4500, forceZeroStart: true }));
