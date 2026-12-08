@@ -82,6 +82,55 @@ pub fn is_edgier_profile_cmdline(cmd: &str) -> bool {
     lower.contains("edgier\\profile") || lower.contains("edgier/profile")
 }
 
+/// Returns true when a dual-GPU system should route Chromium's GPU process to the discrete GPU:
+/// - Plugged into AC power (desktop or docked laptop), OR
+/// - Multiple monitors connected (external displays on hybrid laptops are typically wired to the dGPU,
+///   avoiding cross-adapter 4K PCIe copies, 512 MB iGPU VRAM exhaustion, and iGPU VCN encoder deadlocks).
+/// Unplugged single-screen laptops stay on the iGPU to preserve battery life; single-GPU systems treat
+/// `--force_high_performance_gpu` as a harmless no-op.
+pub fn should_prefer_high_performance_gpu(on_ac_power: bool, monitor_count: i32) -> bool {
+    on_ac_power || monitor_count > 1
+}
+
+#[cfg(windows)]
+pub fn detect_prefer_high_performance_gpu() -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+    const SM_CMONITORS: i32 = 80;
+    let mut sps = SystemPowerStatus::default();
+    let on_ac = unsafe {
+        if GetSystemPowerStatus(&mut sps) != 0 {
+            // 1 = Online (AC), 255 = Unknown (desktop without battery)
+            sps.ac_line_status != 0
+        } else {
+            true
+        }
+    };
+    let monitors = unsafe { GetSystemMetrics(SM_CMONITORS) }.max(1);
+    should_prefer_high_performance_gpu(on_ac, monitors)
+}
+
+#[cfg(not(windows))]
+pub fn detect_prefer_high_performance_gpu() -> bool {
+    false
+}
+
 /// Returns true when a high-priority real-time session (Google Meet or Fullscreen video) is active.
 pub fn is_high_priority_session(state: &AppState) -> bool {
     state.meet_priority_active.load(Ordering::Relaxed)
@@ -650,32 +699,23 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
                         continue;
                     }
                     let cur_prio = GetPriorityClass(h);
-                    if meet_active {
-                        if cur_prio != ABOVE_NORMAL_PRIORITY_CLASS {
-                            let _ = SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);
-                        }
+                    // Keep core real-time media processes (Gpu, AudioService, NetworkService,
+                    // MediaUtility/VideoCaptureService, Browser) strictly ABOVE renderers at
+                    // ABOVE_NORMAL (10), even during Meet calls, so background tabs can never
+                    // preempt GPU video decode/encode or camera/screen-share pipelines.
+                    if cur_prio == HIGH_PRIORITY_CLASS || cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
+                        let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
+                        stats.renderers_demoted += 1;
+                    }
+                    if playback_active && cur_prio != HIGH_PRIORITY_CLASS {
                         if !was_unthrottled {
                             disable_throttling_and_timer_cap(h);
                             next_unthrottled_renderers.insert(pid);
                         }
                         stats.renderers_boosted += 1;
-                    } else {
-                        // Match Stock Edge renderer scheduling: never starve newly focused tabs
-                        // behind High-priority sibling renderers, and never force EcoQoS ON.
-                        if cur_prio == HIGH_PRIORITY_CLASS || cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
-                            let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
-                            stats.renderers_demoted += 1;
-                        }
-                        if playback_active && cur_prio == NORMAL_PRIORITY_CLASS {
-                            if !was_unthrottled {
-                                disable_throttling_and_timer_cap(h);
-                                next_unthrottled_renderers.insert(pid);
-                            }
-                            stats.renderers_boosted += 1;
-                        } else if was_unthrottled {
-                            let _ = set_eco_qos(h, 0, 0);
-                            next_unthrottled_renderers.remove(&pid);
-                        }
+                    } else if was_unthrottled {
+                        let _ = set_eco_qos(h, 0, 0);
+                        next_unthrottled_renderers.remove(&pid);
                     }
                     let _ = CloseHandle(h);
                 }
@@ -788,5 +828,14 @@ mod tests {
         // 7s after active burst: hold expired -> drops back to idle
         let (_, a3) = tracker.update_samples(t0 + Duration::from_secs(9), &s1, &[500]);
         assert!(!a3);
+    }
+
+    #[test]
+    fn gpu_preference_enables_dgpu_when_plugged_in_or_multi_monitor() {
+        assert!(should_prefer_high_performance_gpu(true, 1));
+        assert!(should_prefer_high_performance_gpu(true, 3));
+        assert!(should_prefer_high_performance_gpu(false, 2));
+        // Unplugged single-screen laptop preserves battery on iGPU
+        assert!(!should_prefer_high_performance_gpu(false, 1));
     }
 }

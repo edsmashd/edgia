@@ -112,6 +112,51 @@ fn needs_crash_session_restore(prefs_json: &str) -> bool {
     compact.contains("\"exit_type\":\"Crashed\"") || compact.contains("\"exited_cleanly\":false")
 }
 
+/// Prefer Chromium's discrete/high-performance GPU when on AC power or multi-monitor
+/// (avoids cross-adapter 4K fullscreen PCIe copies, 512 MB iGPU VRAM exhaustion, and iGPU
+/// dual-encode camera/screen-share deadlocks, while saving battery on unplugged single-screen laptops).
+fn should_prefer_high_performance_gpu(on_ac_power: bool, monitor_count: i32) -> bool {
+    on_ac_power || monitor_count > 1
+}
+
+#[cfg(windows)]
+fn detect_prefer_high_performance_gpu() -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+    const SM_CMONITORS: i32 = 80;
+    let mut sps = SystemPowerStatus::default();
+    let on_ac = unsafe {
+        if GetSystemPowerStatus(&mut sps) != 0 {
+            sps.ac_line_status != 0
+        } else {
+            true
+        }
+    };
+    let monitors = unsafe { GetSystemMetrics(SM_CMONITORS) }.max(1);
+    should_prefer_high_performance_gpu(on_ac, monitors)
+}
+
+#[cfg(not(windows))]
+fn detect_prefer_high_performance_gpu() -> bool {
+    false
+}
+
 fn purge_stale_sw_cache_if_bumped(repo_root: &Path, profile_dir: &Path) {
     let manifest_path = repo_root.join("extension").join("manifest.json");
     let profile_default = profile_dir.join("Default");
@@ -348,6 +393,9 @@ fn try_fast_cold_launch(targets: &[String], extra_edge_flags: &[&str]) -> bool {
 
     if restore_after_crash {
         edge_cmd.arg("--restore-last-session");
+    }
+    if !is_headless_boost && detect_prefer_high_performance_gpu() {
+        edge_cmd.arg("--force_high_performance_gpu");
     }
 
     for flag in extra_edge_flags {
@@ -807,5 +855,13 @@ mod tests {
         assert!(!is_health_body_default_desktop(
             r#"{"ok":false,"desktop_name":"Default"}"#
         ));
+    }
+
+    #[test]
+    fn high_performance_gpu_preference_respects_power_and_monitors() {
+        assert!(super::should_prefer_high_performance_gpu(true, 1));
+        assert!(super::should_prefer_high_performance_gpu(true, 3));
+        assert!(super::should_prefer_high_performance_gpu(false, 2));
+        assert!(!super::should_prefer_high_performance_gpu(false, 1));
     }
 }

@@ -210,6 +210,9 @@ pub fn spawn_isolated_account_window(
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--new-window");
+    if crate::win_qos::detect_prefer_high_performance_gpu() {
+        cmd.arg("--force_high_performance_gpu");
+    }
 
     if let Some(repo_root) = find_repo_root_from_exe() {
         let mut ext_dirs = Vec::new();
