@@ -84,7 +84,8 @@
     INLINE_STYLE_ID,
     RESCUE_STYLE_ID,
     EXCLUDE_STYLE_ID,
-    VIDEO_FIX_STYLE_ID
+    VIDEO_FIX_STYLE_ID,
+    'edgier-video-overlay-opt'
   ]);
 
   const fetchedSheetCache = new Map();
@@ -287,7 +288,7 @@
         const vw = window.innerWidth || 1280;
         const vh = window.innerHeight || 800;
         const minArea = Math.max(vw * vh * 0.35, 180000);
-        const candidates = body.querySelectorAll(':scope > div, :scope > main, :scope > section, ytd-app, #__next, #root, #app, .app, main, [role="main"]');
+        const candidates = body.querySelectorAll(':scope > div, :scope > main, :scope > section, ytd-app, #__next, #__nuxt, .v-application, #root, #app, .app, main, [role="main"]');
         let bestArea = 0;
         const limit = Math.min(candidates.length, 10);
         for (let i = 0; i < limit; i++) {
@@ -1211,29 +1212,34 @@
 
   let pendingForceRescue = false;
 
+  function isVideoPlaybackActive() {
+    const st = document.documentElement?.dataset?.edgierVideoState;
+    return st === 'playing' || st === 'fullscreen';
+  }
+
   function scheduleRebuild(forceRescue = false) {
     if (isExcluded || isNativeDark) return;
-    if (document.documentElement?.dataset?.edgierVideoState === 'fullscreen') return;
+    if (isVideoPlaybackActive()) return;
     if (forceRescue) pendingForceRescue = true;
     if (rebuildTimer) clearTimeout(rebuildTimer);
     rebuildTimer = setTimeout(() => {
       rebuildTimer = null;
       const force = pendingForceRescue;
       pendingForceRescue = false;
-      if (!isExcluded && !isNativeDark && document.documentElement?.dataset?.edgierVideoState !== 'fullscreen') {
+      if (!isExcluded && !isNativeDark && !isVideoPlaybackActive()) {
         rebuildDynamicDarkCss(force);
       }
     }, 450);
   }
 
   const COLOR_STYLE_PROP_RE = /(?:color|background|border|outline|shadow|fill|stroke|display|visibility|opacity)/i;
-  const IGNORED_MUTATION_ANCESTOR_SEL = 'video, audio, .html5-video-player, .ytp-chrome-bottom, yt-live-chat-app, .vjs-control-bar, .plyr__controls, .jwplayer, .vp-player, .shaka-video-container, mux-player, media-controller, .wistia_chrome, .video-player, [role="progressbar"], [role="slider"]';
+  const IGNORED_MUTATION_ANCESTOR_SEL = 'video, audio, .html5-video-player, .ytp-chrome-bottom, yt-live-chat-app, .vjs-control-bar, .plyr__controls, .jwplayer, .vp-player, .shaka-video-container, mux-player, media-controller, .wistia_chrome, .video-player, .hls-player-wrapper, [role="progressbar"], [role="slider"]';
 
   function startObserver() {
     if (observer || isExcluded || isNativeDark || !document.documentElement) return;
     observer = new MutationObserver((mutations) => {
       if (isApplying || isRescuing || isExcluded || isNativeDark) return;
-      if (document.documentElement?.dataset?.edgierVideoState === 'fullscreen') return;
+      if (isVideoPlaybackActive()) return;
       let shouldRebuild = false;
       for (const m of mutations) {
         if (m.type === 'attributes') {

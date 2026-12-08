@@ -154,13 +154,23 @@
     return winner ? winner.idx : -1;
   }
 
-  function shouldUseExternalStallRecovery(hostname) {
+  function shouldUseExternalStallRecovery(hostname, videoOrSrc) {
     const h = String(hostname || '').trim().toLowerCase();
     // YouTube uses its own native DASH/MSE ABR & decode-recovery loop; external imperative
-    // `video.currentTime += 0.08` nudges flush its IDR keyframe queue and cause buffering/judder
-    // under CPU load. Keep external stall recovery for generic/HLS HTML5 players only.
+    // `video.currentTime` nudges flush its IDR keyframe queue and cause buffering/judder
+    // under CPU load.
     if (/(^|\.)(youtube|youtube-nocookie)\.com$/i.test(h)) {
       return false;
+    }
+    // Any MediaSource/MSE player (hls.js, dash.js, shaka, video.js VHS, custom blob: players)
+    // runs its own JS buffer & gap-jump controller; external seeks fight its SourceBuffer and
+    // trigger re-buffering/decoder flushes inside already-loaded bars.
+    if (typeof videoOrSrc === 'string') {
+      if (/^blob:/i.test(videoOrSrc.trim())) return false;
+    } else if (videoOrSrc && typeof videoOrSrc === 'object') {
+      if (videoOrSrc.srcObject) return false;
+      const src = String(videoOrSrc.currentSrc || videoOrSrc.src || '').trim();
+      if (/^blob:/i.test(src)) return false;
     }
     return true;
   }
@@ -209,9 +219,46 @@
   const appliedHlsSrcs = new WeakMap();
   const trackedVideos = new Set();
 
+  const VIDEO_OVERLAY_STYLE_ID = 'edgier-video-overlay-opt';
+
+  function ensureVideoOverlayStyle() {
+    if (document.getElementById(VIDEO_OVERLAY_STYLE_ID)) return;
+    const parent = document.head || document.documentElement;
+    if (!parent) return;
+    const style = document.createElement('style');
+    style.id = VIDEO_OVERLAY_STYLE_ID;
+    // Suppress CSS backdrop-filter blur overlays directly atop actively playing <video> containers
+    // so Windows DirectComposition hardware video overlays (MPO) stay engaged instead of falling
+    // back to 3D GPU shader blur compositing on every frame.
+    style.textContent = [
+      'html[data-edgier-video-state="playing"] [data-edgier-video-host="1"] *,',
+      'html[data-edgier-video-state="fullscreen"] [data-edgier-video-host="1"] * {',
+      '  backdrop-filter: none !important;',
+      '  -webkit-backdrop-filter: none !important;',
+      '}'
+    ].join('\n');
+    parent.appendChild(style);
+  }
+
+  function tagVideoOverlayHost(video) {
+    if (!video || !video.parentElement) return;
+    let cur = video.parentElement;
+    for (let depth = 0; depth < 2 && cur; depth += 1) {
+      const tag = String(cur.tagName || '').toUpperCase();
+      if (['BODY', 'HTML', 'MAIN', 'ARTICLE', 'HEADER', 'NAV', 'FOOTER'].includes(tag)) break;
+      if (cur.querySelector && cur.querySelector('main, article, nav, header, footer')) break;
+      if (cur.dataset && cur.dataset.edgierVideoHost !== '1') {
+        cur.dataset.edgierVideoHost = '1';
+      }
+      cur = cur.parentElement;
+    }
+  }
+
   function trackVideoElement(video) {
     if (video && video.tagName === 'VIDEO') {
       trackedVideos.add(video);
+      ensureVideoOverlayStyle();
+      tagVideoOverlayHost(video);
     }
   }
 
@@ -501,7 +548,7 @@
 
   function scheduleStallRecovery(video) {
     if (!video || video.paused || video.ended) return;
-    if (!shouldUseExternalStallRecovery(location.hostname)) return;
+    if (!shouldUseExternalStallRecovery(location.hostname, video)) return;
     if (stallTimers.has(video)) return;
     const stalledAt = Number(video.currentTime) || 0;
     stallBaseline.set(video, stalledAt);

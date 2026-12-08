@@ -493,7 +493,23 @@ async fn handle_outer_request(
     }
 
     let scheme = uri.scheme_str().unwrap_or("http");
-    Ok(handle_http_exchange(state, scheme, &host, port, req).await)
+    Ok(handle_http_exchange(state, scheme, &host, port, req, None).await)
+}
+
+fn is_distinct_media_host(host: &str, referer: Option<&str>) -> bool {
+    let Some(raw) = referer else {
+        return true;
+    };
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return true;
+    };
+    let Some(ref_host) = parsed.host_str() else {
+        return true;
+    };
+    !host
+        .trim()
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(ref_host.trim().trim_end_matches('.'))
 }
 
 fn is_clean_static_cdn_host(host: &str) -> bool {
@@ -761,11 +777,17 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
             return;
         };
         let io = TokioIo::new(tls_stream);
+        let retire_notify = Arc::new(tokio::sync::Notify::new());
+        let retire_for_svc = Arc::clone(&retire_notify);
         let svc = service_fn(move |inner_req: Request<Incoming>| {
             let st_inner = Arc::clone(&state_clone);
             let h = host_clone.clone();
+            let retire_req = Arc::clone(&retire_for_svc);
             async move {
-                Ok::<_, hyper::Error>(handle_http_exchange(st_inner, "https", &h, port, inner_req).await)
+                Ok::<_, hyper::Error>(
+                    handle_http_exchange(st_inner, "https", &h, port, inner_req, Some(retire_req))
+                        .await,
+                )
             }
         });
         // CRITICAL (Hyper 1.13.0): Do NOT call .adaptive_window(true) after initial_*_window_size;
@@ -778,8 +800,24 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
             .max_frame_size(Some(64 * 1024))
             .max_send_buf_size(2 * 1024 * 1024)
             .max_header_list_size(512 * 1024);
-        if let Err(err) = srv_builder.serve_connection_with_upgrades(io, svc).await {
-            tracing::debug!("MITM inner HTTP connection closed: {err}");
+        let conn = srv_builder.serve_connection_with_upgrades(io, svc);
+        tokio::pin!(conn);
+        let mut graceful_sent = false;
+        loop {
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(err) = res {
+                        tracing::debug!("MITM inner HTTP connection closed: {err}");
+                    }
+                    break;
+                }
+                _ = retire_notify.notified(), if !graceful_sent => {
+                    graceful_sent = true;
+                    // Clean H2 GOAWAY / H1 keep-alive close: lets every in-flight response finish
+                    // with zero error while forcing the next segment/seek onto a fresh direct tunnel.
+                    conn.as_mut().graceful_shutdown();
+                }
+            }
         }
     });
 
@@ -809,6 +847,7 @@ async fn handle_http_exchange(
     host: &str,
     port: u16,
     mut req: Request<Incoming>,
+    retire_mitm: Option<Arc<tokio::sync::Notify>>,
 ) -> Response<ProxyBody> {
     let cfg = Arc::clone(&*state.config.read().expect("config lock poisoned"));
     let overrides = Arc::clone(&*state.overrides.read().expect("overrides lock poisoned"));
@@ -1412,7 +1451,18 @@ async fn handle_http_exchange(
             drm,
             ctx_headers.clone(),
         );
-        if !drm {
+        let promoted_hls_cdn = !is_local_test_host
+            && !drm
+            && is_distinct_media_host(host, ctx_headers.referer.as_deref());
+        if promoted_hls_cdn {
+            // Promote dedicated external HLS media CDN hosts immediately to direct passthrough and
+            // gracefully retire this MITM socket so segments fetch straight over direct TCP/TLS.
+            state.media_accel.mark_dynamic_media_bypass(host);
+            if let Some(ref notify) = retire_mitm {
+                notify.notify_one();
+            }
+        }
+        if !drm && !promoted_hls_cdn {
             // Move playlist segment parsing & lookahead scheduling off the HTTP response critical path
             // so the player receives the .m3u8 manifest with 0ms added latency and starts seg0 immediately.
             // We also preserve the original manifest variant ordering so fast-start ABR plays seg0
@@ -1461,14 +1511,26 @@ async fn handle_http_exchange(
         let parsed_cr = content_range_hdr.as_deref().and_then(parse_content_range);
         let total_bytes = parsed_cr.map(|(_, _, t)| t).or(content_len);
         // Dynamic Clean-Media Auto-Bypass (hardware-agnostic & generalizable to EVERY video CDN):
-        // Once any non-blocklisted external host serves a clean video stream (>= 1 MiB), promote
-        // that host in RAM-only cache so subsequent seeks & connections bypass double-TLS MITM
-        // and stream via fast 128 KiB direct passthrough (never persisted to disk -> InPrivate-safe).
+        // Once any distinct non-blocklisted external host serves a clean video stream (>= 1 MiB)
+        // or HLS media segment (>= 64 KiB), promote that host in RAM-only cache and gracefully
+        // retire this MITM socket (H2 GOAWAY / H1 close) so even the current video's next segment
+        // or seek switches immediately to 128 KiB direct passthrough (never persisted to disk).
+        let is_promotable_video = is_video_content_type(&ct_str)
+            && total_bytes.map(|b| b >= 1024 * 1024).unwrap_or(false);
+        let is_promotable_hls_seg = is_hls_segment_url(&full_url)
+            && total_bytes.map(|b| b >= 64 * 1024).unwrap_or(false);
         if !is_local_test_host
-            && is_video_content_type(&ct_str)
-            && total_bytes.map(|b| b >= 1024 * 1024).unwrap_or(false)
+            && is_distinct_media_host(host, ctx_headers.referer.as_deref())
+            && (is_promotable_video || is_promotable_hls_seg)
         {
             state.media_accel.mark_dynamic_media_bypass(host);
+            if let Some(ref notify) = retire_mitm {
+                notify.notify_one();
+            }
+        } else if !is_local_test_host && state.media_accel.is_dynamic_media_bypass(host) {
+            if let Some(ref notify) = retire_mitm {
+                notify.notify_one();
+            }
         }
         // Never spam global media_dl catalog with individual .ts/.m4s segments (only real video files/manifests).
         if !is_hls_segment_url(&full_url) {
@@ -2544,5 +2606,27 @@ fn effective_site_level(
         p_lvl
     } else {
         h_lvl
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_media_host_protects_page_origin_and_promotes_cdns() {
+        assert!(!is_distinct_media_host(
+            "example.com",
+            Some("https://example.com/watch?v=1")
+        ));
+        assert!(!is_distinct_media_host(
+            "EXAMPLE.COM.",
+            Some("https://example.com/video/123")
+        ));
+        assert!(is_distinct_media_host(
+            "cdn-media.storage.example.net",
+            Some("https://example.com/video/123")
+        ));
+        assert!(is_distinct_media_host("cdn-media.storage.example.net", None));
     }
 }

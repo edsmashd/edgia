@@ -48,7 +48,8 @@ const {
   parseHeightHint,
   pickBestLevelIndex,
   findBufferedGapJumpTarget,
-  findBufferedStallNudgeTarget
+  findBufferedStallNudgeTarget,
+  shouldUseExternalStallRecovery
 } = require('../content/video-quality-main.js');
 const { evaluateNavAction } = require('../content/nav-guard-main.js');
 const { buildOnlyLightCss, buildVideoPlayerControlsFixCss, hostMatchesPattern, isProtectedControlSelector } = require('../content/dark-exclude.js');
@@ -1957,4 +1958,12 @@ test('Video QoS aggregator: prioritizes fullscreen > playing/audible > idle acro
   assert.equal(computeAggregateVideoQosState(new Map(), new Set([42])), 'playing');
   assert.equal(computeAggregateVideoQosState(new Map([[1, 'playing']]), new Set()), 'playing');
   assert.equal(computeAggregateVideoQosState(new Map([[1, 'playing'], [2, 'fullscreen']]), new Set([42])), 'fullscreen');
+});
+
+test('MSE Stall Guard: skips external stall recovery on blob:/srcObject MSE players while keeping progressive MP4s', () => {
+  assert.equal(shouldUseExternalStallRecovery('www.youtube.com'), false);
+  assert.equal(shouldUseExternalStallRecovery('example-video.net', 'blob:https://example-video.net/1234'), false);
+  assert.equal(shouldUseExternalStallRecovery('example-video.net', { currentSrc: 'blob:https://example-video.net/abcd' }), false);
+  assert.equal(shouldUseExternalStallRecovery('example-video.net', { srcObject: {} }), false);
+  assert.equal(shouldUseExternalStallRecovery('example-video.net', { currentSrc: 'https://cdn.example-video.net/clip.mp4' }), true);
 });
