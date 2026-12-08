@@ -230,7 +230,7 @@
     }, { capture: true, passive: true });
   }
 
-  function applyYouTubeQuality(forceAfterFirstFrame = false) {
+  function applyYouTubeQuality() {
     const target = getPreferredHeight();
     if (target <= 0) return true;
     if (!isYouTubeHost()) return true;
@@ -241,13 +241,6 @@
     const player = document.getElementById('movie_player');
     if (!player || typeof player.getAvailableQualityLevels !== 'function') return false;
 
-    const mainVideo = player.querySelector('video.html5-main-video') || player.querySelector('video');
-    // Fast-Start First: NEVER lock quality before frame 1 has started decoding/playing,
-    // so playback begins instantaneously and upgrades seamlessly once frame 1 is on screen.
-    if (!forceAfterFirstFrame && mainVideo && (mainVideo.readyState < 2 || (mainVideo.currentTime || 0) < 0.05)) {
-      return false;
-    }
-
     const key = `${videoId}:${target}`;
     if (lastAppliedYtKey === key) return true;
 
@@ -255,11 +248,10 @@
       const levels = player.getAvailableQualityLevels();
       const range = buildYouTubeQualityRange(levels, target);
       if (!range) return false;
+      // Gently set ABR ceiling range without forcing an imperative mid-stream setPlaybackQuality()
+      // flush, so YouTube's native DASH/MSE pipeline ramps smoothly without buffer jumps.
       if (typeof player.setPlaybackQualityRange === 'function') {
         player.setPlaybackQualityRange(range.min, range.max);
-      }
-      if (typeof player.setPlaybackQuality === 'function') {
-        player.setPlaybackQuality(range.max);
       }
       lastAppliedYtKey = key;
       return true;
@@ -271,11 +263,11 @@
   function scheduleYouTubeRetry(delayMs = 0) {
     if (!isYouTubeHost()) return;
     const run = () => {
-      if (!applyYouTubeQuality(false)) {
+      if (!applyYouTubeQuality()) {
         if (ytRetryTimerA) clearTimeout(ytRetryTimerA);
         if (ytRetryTimerB) clearTimeout(ytRetryTimerB);
-        ytRetryTimerA = setTimeout(() => applyYouTubeQuality(false), 600);
-        ytRetryTimerB = setTimeout(() => applyYouTubeQuality(true), 1800);
+        ytRetryTimerA = setTimeout(applyYouTubeQuality, 600);
+        ytRetryTimerB = setTimeout(applyYouTubeQuality, 1800);
       }
     };
     if (delayMs > 0) {
@@ -484,9 +476,10 @@
     document.addEventListener(mediaEvt, (e) => {
       if (e.target && e.target.tagName === 'VIDEO') {
         trackVideoElement(e.target);
-        if (mediaEvt === 'playing') {
-          scheduleYouTubeRetry(50);
-        } else {
+        if (mediaEvt === 'loadedmetadata') {
+          scheduleYouTubeRetry(0);
+        }
+        if (mediaEvt !== 'playing') {
           applyHtml5Quality(e.target);
         }
       }
@@ -655,81 +648,35 @@
 
       lastSurfaceKickAt.set(video, Date.now());
       try {
-        // Gentle compositor re-attach without synchronous offsetWidth reflow
+        // Gentle compositor re-attach only — NEVER imperatively seek currentTime backwards
+        // (imperative seeks flush MSE/hardware decode queues and make playback jump).
         const prevTransform = video.style.transform;
         video.style.transform = prevTransform ? `${prevTransform} translateZ(0)` : 'translateZ(0)';
         requestAnimationFrame(() => {
           video.style.transform = prevTransform;
         });
-        const cur = Number(video.currentTime) || 0;
-        if (cur > 0.05) {
-          video.currentTime = Math.max(0, cur - 0.001);
-        } else {
-          video.currentTime = cur;
-        }
-        video.play().catch(() => {});
       } catch {}
     }, 1200);
   }
 
-  // --- Unified Fullscreen & Active-Video Compute Mode Bus ---
-  const FS_SHED_STYLE_ID = 'edgier-video-fs-shed';
+  // --- Unified Fullscreen & Active-Video State Bus (zero DOM layout mutations) ---
   let currentVideoState = 'idle';
-
-  function clearFullscreenShed() {
-    const styleEl = document.getElementById(FS_SHED_STYLE_ID);
-    if (styleEl) styleEl.remove();
-    const marked = document.querySelectorAll('[data-edgier-fs-ancestor="1"]');
-    for (let i = 0; i < marked.length; i += 1) {
-      marked[i].removeAttribute('data-edgier-fs-ancestor');
-    }
-  }
-
-  function applyFullscreenShed(fsEl) {
-    clearFullscreenShed();
-    if (!fsEl || !document.head) return;
-    let cur = fsEl;
-    while (cur && cur !== document.documentElement) {
-      cur.setAttribute('data-edgier-fs-ancestor', '1');
-      cur = cur.parentElement;
-    }
-    const styleEl = document.createElement('style');
-    styleEl.id = FS_SHED_STYLE_ID;
-    // Pause layout/paint/animations on all offscreen DOM siblings outside the fullscreen video tree
-    // while keeping DirectComposition MPO untouched on the active video surface.
-    styleEl.textContent = [
-      'body > :not([data-edgier-fs-ancestor="1"]) {',
-      '  content-visibility: hidden !important;',
-      '  animation-play-state: paused !important;',
-      '  transition: none !important;',
-      '}',
-      '[data-edgier-fs-ancestor="1"] > :not([data-edgier-fs-ancestor="1"]):not(video) {',
-      '  animation-play-state: paused !important;',
-      '}'
-    ].join('\n');
-    document.head.appendChild(styleEl);
-  }
 
   function computeVideoState() {
     const fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
     if (fsEl && (fsEl.tagName === 'VIDEO' || fsEl.querySelector?.('video'))) {
-      return { state: 'fullscreen', fsEl };
+      return 'fullscreen';
     }
     for (const v of collectDocumentVideos()) {
       if (v && !v.paused && !v.ended && v.readyState >= 2) {
-        return { state: 'playing', fsEl: null };
+        return 'playing';
       }
     }
-    return { state: 'idle', fsEl: null };
+    return 'idle';
   }
 
   function syncVideoComputeState() {
-    const { state, fsEl } = computeVideoState();
-    if (state === 'fullscreen' && fsEl) {
-      applyFullscreenShed(fsEl);
-    } else {
-      clearFullscreenShed();
-    }
+    const state = computeVideoState();
     if (state === currentVideoState) return;
     currentVideoState = state;
     if (document.documentElement) {

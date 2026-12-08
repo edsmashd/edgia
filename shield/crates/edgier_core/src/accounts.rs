@@ -203,7 +203,6 @@ pub fn spawn_isolated_account_window(
     let mut cmd = Command::new(&edge_exe);
     cmd.arg(format!("--user-data-dir={}", profile_root.display()))
         .arg(format!("--profile-directory={}", account.profile_dir))
-        .arg("--enable-gpu-rasterization")
         .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
         .arg(format!("--proxy-bypass-list={DEFAULT_BYPASS_LIST}"))
         .arg("--enable-features=PlatformHEVCDecoderSupport,ParallelDownloading")

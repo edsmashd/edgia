@@ -324,7 +324,6 @@ fn try_fast_cold_launch(targets: &[String], extra_edge_flags: &[&str]) -> bool {
     let mut edge_cmd = Command::new(&edge_exe);
     edge_cmd
         .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("--enable-gpu-rasterization")
         .arg("--proxy-server=http://127.0.0.1:18420")
         .arg(format!("--proxy-bypass-list={}", DEFAULT_BYPASS_LIST))
         .arg(format!("--load-extension={}", ext_dirs.join(",")))

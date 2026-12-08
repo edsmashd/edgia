@@ -132,8 +132,6 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
     const PROCESS_POWER_THROTTLING: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
     const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
@@ -375,28 +373,18 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
                         }
                         set_eco_qos(h, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
                         stats.renderers_boosted += 1;
-                    } else if fullscreen_active {
-                        // In fullscreen video: Chromium already marks dormant background tabs at
-                        // IDLE or BELOW_NORMAL priority; put those into Windows 11 EcoQoS ON so
-                        // P-cores and thermal headroom stay dedicated to the fullscreen video!
-                        if cur_prio == IDLE_PRIORITY_CLASS || cur_prio == BELOW_NORMAL_PRIORITY_CLASS {
-                            set_eco_qos(
-                                h,
-                                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                            );
-                            stats.dormant_eco_throttled += 1;
-                        } else {
-                            set_eco_qos(h, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
-                            stats.renderers_boosted += 1;
-                        }
                     } else if playing_or_fs {
-                        // Active windowed video: ensure foreground renderer is not EcoQoS-throttled.
+                        // Never force EcoQoS ON for renderers (especially on multi-monitor setups where
+                        // an unfocused video window can be marked Idle by Chromium). Instead ensure active
+                        // normal/elevated renderers stay free of Windows EcoQoS throttling.
                         if cur_prio == NORMAL_PRIORITY_CLASS || cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
                             set_eco_qos(h, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+                            stats.renderers_boosted += 1;
+                        } else {
+                            set_eco_qos(h, 0, 0);
                         }
                     } else {
-                        // Idle: return renderer EcoQoS control back to Windows/Chromium defaults.
+                        // Idle: return renderer priority & EcoQoS control back to Windows/Chromium defaults.
                         if cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
                             let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
                         }
@@ -447,7 +435,7 @@ mod tests {
 
     #[test]
     fn filters_strictly_to_edgier_profile() {
-        assert!(is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="C:\Profiles\x\AppData\Local\Edgier\profile""#));
-        assert!(!is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="C:\Profiles\x\AppData\Local\Microsoft\Edge\User Data""#));
+        assert!(is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="D:\TestData\Edgier\profile""#));
+        assert!(!is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="D:\TestData\Microsoft\Edge\User Data""#));
     }
 }

@@ -426,7 +426,6 @@ elseif ($PSBoundParameters.ContainsKey('SocksProxy')) {
 
 $edgeArgs = @(
     "--user-data-dir=`"$ProfileDir`""
-    '--enable-gpu-rasterization'
     "--proxy-server=`"http://127.0.0.1:$ProxyPort`""
     "--proxy-bypass-list=`"$BypassList`""
     "--load-extension=`"$loadExtValue`""

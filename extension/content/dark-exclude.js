@@ -42,10 +42,18 @@
   if (typeof document === 'undefined' || typeof window === 'undefined') {
     return;
   }
-  // Skip tiny/hidden ad or tracking iframes immediately (0ms overhead on nested iframes)
+  // Skip tiny/hidden ad, tracking, and dedicated video-player embed iframes immediately (0ms overhead)
   if (window !== window.top) {
     const href = String(location.href || '');
     if (href === 'about:blank' || href.startsWith('javascript:')) return;
+    const lowerHost = String(location.hostname || '').toLowerCase();
+    const lowerPath = String(location.pathname || '').toLowerCase();
+    if (
+      /^(player\.vimeo\.com|player\.twitch\.tv|iframe\.mediadelivery\.net|iframe\.videodelivery\.net|iframe\.cloudflarestream\.com|fast\.wistia\.net)$/i.test(lowerHost) ||
+      (/(^|\.)(youtube|youtube-nocookie|loom|dailymotion)\.com$/i.test(lowerHost) && lowerPath.startsWith('/embed'))
+    ) {
+      return;
+    }
     if (window.innerWidth > 0 && window.innerHeight > 0 && window.innerWidth < 120 && window.innerHeight < 80) {
       return;
     }

@@ -134,6 +134,9 @@ pub struct MediaAccelerator {
     pub meta: Cache<String, MediaMeta>,
     pub hls_segments: Cache<String, CachedHlsSegment>,
     pub hls_next_segments: Cache<String, Vec<String>>,
+    /// RAM-only (never written to disk, InPrivate-safe) cache of clean video CDN hostnames
+    /// automatically promoted to direct zero-MITM TCP passthrough after serving clean video/*.
+    pub dynamic_media_bypass: Cache<String, ()>,
     pub latest_chunk_per_url: DashMap<String, u64>,
     pub adaptive_state: DashMap<String, AdaptiveStreamState>,
     pub in_flight_chunks: DashMap<(String, u64), Arc<Notify>>,
@@ -173,6 +176,10 @@ impl MediaAccelerator {
                 .max_capacity(4096)
                 .time_to_live(Duration::from_secs(300))
                 .build(),
+            dynamic_media_bypass: Cache::builder()
+                .max_capacity(512)
+                .time_to_live(Duration::from_secs(3600))
+                .build(),
             latest_chunk_per_url: DashMap::new(),
             adaptive_state: DashMap::new(),
             in_flight_chunks: DashMap::new(),
@@ -194,6 +201,18 @@ impl MediaAccelerator {
         ForegroundMediaGuard {
             counter: Arc::clone(&self.active_foreground_media),
         }
+    }
+
+    pub fn mark_dynamic_media_bypass(&self, host: &str) {
+        let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !norm.is_empty() {
+            self.dynamic_media_bypass.insert(norm, ());
+        }
+    }
+
+    pub fn is_dynamic_media_bypass(&self, host: &str) -> bool {
+        let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        !norm.is_empty() && self.dynamic_media_bypass.get(&norm).is_some()
     }
 
     pub fn foreground_media_busy(&self) -> bool {
@@ -1180,5 +1199,13 @@ mod tests {
             accel.get_chunk(url, 0).as_deref(),
             Some(&b"MOOV_INIT_HEADER"[..])
         );
+    }
+
+    #[test]
+    fn dynamic_media_bypass_promotes_clean_video_hosts_in_ram() {
+        let accel = MediaAccelerator::new();
+        assert!(!accel.is_dynamic_media_bypass("cdn-video.example.net"));
+        accel.mark_dynamic_media_bypass("CDN-Video.Example.Net.");
+        assert!(accel.is_dynamic_media_bypass("cdn-video.example.net"));
     }
 }

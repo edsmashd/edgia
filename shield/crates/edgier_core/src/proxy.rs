@@ -614,10 +614,12 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
 
     let (host, port) = split_host_port(&auth, 443);
     let cfg = Arc::clone(&*state.config.read().expect("config lock poisoned"));
-    let static_cdn_fast = is_clean_static_cdn_host(&host) && {
-        let overrides = state.overrides.read().expect("overrides lock poisoned");
-        state.filter_snapshot().is_blocked_host(&host, &overrides).is_none()
-    };
+    let static_cdn_fast = (is_clean_static_cdn_host(&host)
+        || state.media_accel.is_dynamic_media_bypass(&host))
+        && {
+            let overrides = state.overrides.read().expect("overrides lock poisoned");
+            state.filter_snapshot().is_blocked_host(&host, &overrides).is_none()
+        };
     let bypass = is_bypass_host(&host, &cfg.bypass_mitm)
         || resolve_site_level(&host, &cfg.site_profiles) == SiteProtectionLevel::Native
         || static_cdn_fast;
@@ -1458,6 +1460,16 @@ async fn handle_http_exchange(
     {
         let parsed_cr = content_range_hdr.as_deref().and_then(parse_content_range);
         let total_bytes = parsed_cr.map(|(_, _, t)| t).or(content_len);
+        // Dynamic Clean-Media Auto-Bypass (hardware-agnostic & generalizable to EVERY video CDN):
+        // Once any non-blocklisted external host serves a clean video stream (>= 1 MiB), promote
+        // that host in RAM-only cache so subsequent seeks & connections bypass double-TLS MITM
+        // and stream via fast 128 KiB direct passthrough (never persisted to disk -> InPrivate-safe).
+        if !is_local_test_host
+            && is_video_content_type(&ct_str)
+            && total_bytes.map(|b| b >= 1024 * 1024).unwrap_or(false)
+        {
+            state.media_accel.mark_dynamic_media_bypass(host);
+        }
         // Never spam global media_dl catalog with individual .ts/.m4s segments (only real video files/manifests).
         if !is_hls_segment_url(&full_url) {
             state.media_dl.record_detected(
@@ -1518,17 +1530,20 @@ async fn handle_http_exchange(
                             cfg.socks_upstream.clone(),
                         );
                     }
+                    // Only tee exact 4 MiB closed chunks; NEVER wrap huge open-ended progressive MP4s
+                    // (e.g. 200-800 MB `Range: bytes=0-`) in an extra Tokio channel task — let them
+                    // stream 100% zero-copy straight from upstream to Edge just like Native Edge!
                     let exact_chunk = start % PREFETCH_CHUNK_SIZE == 0
                         && end >= start
-                        && (end - start + 1) == PREFETCH_CHUNK_SIZE;
-                    let pin_init_chunk = start == 0 && state.media_accel.get_chunk(&full_url, 0).is_none();
-                    if exact_chunk || pin_init_chunk {
+                        && (end - start + 1) == PREFETCH_CHUNK_SIZE
+                        && !req_is_open_ended;
+                    if exact_chunk {
                         let teed_body = tee_and_cache_206_body(
                             upstream_resp.into_body(),
                             Arc::clone(&state.media_accel),
                             full_url.clone(),
                             start / PREFETCH_CHUNK_SIZE,
-                            pin_init_chunk && !exact_chunk,
+                            false,
                         );
                         let mut builder = Response::builder().status(status);
                         for (k, v) in resp_headers.iter() {
