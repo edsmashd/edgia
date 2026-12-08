@@ -103,12 +103,67 @@
     return Number((bestStart + 0.02).toFixed(3));
   }
 
+  const HERO_PRELOAD_CAP_SEC = 12;
+
+  function isManagedAdaptivePlatformHost(hostname) {
+    const h = String(hostname || '').trim().toLowerCase();
+    if (!h) return false;
+    return /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be|x\.com|twitter\.com|twitch\.tv|netflix\.com|primevideo\.com|disneyplus\.com|hulu\.com|max\.com|tv\.apple\.com|tiktok\.com|instagram\.com|reddit\.com|vimeo\.com)$/i.test(h);
+  }
+
   function shouldPromoteDedicatedIframePreload({ isSubframe, videoCount, preload, readyState, saveData }) {
     if (!isSubframe || saveData) return false;
     if ((Number(videoCount) || 0) !== 1) return false;
     if ((Number(readyState) || 0) >= 3) return false;
     const p = String(preload || '').trim().toLowerCase();
     return p === '' || p === 'none' || p === 'metadata';
+  }
+
+  function shouldPrimeHeroVideoPreload({
+    hostname,
+    isSubframe,
+    isVisible,
+    videoCount,
+    preload,
+    bufferedSeconds = 0,
+    paused,
+    ended,
+    autoplay,
+    loop,
+    hasError,
+    src,
+    hasSrcObject,
+    hasSourceChild,
+    rectWidth,
+    rectHeight,
+    inViewport,
+    saveData,
+    effectiveType
+  }) {
+    if (!isVisible || saveData) return false;
+    const eff = String(effectiveType || '').trim().toLowerCase();
+    if (eff === 'slow-2g' || eff === '2g') return false;
+    if (isManagedAdaptivePlatformHost(hostname)) return false;
+    if ((Number(videoCount) || 0) !== 1) return false;
+    if (!paused || ended || autoplay || loop || hasError) return false;
+    if (hasSrcObject) return false;
+    const s = String(src || '').trim();
+    if (/^blob:/i.test(s)) return false;
+    if (!s && !hasSourceChild) return false;
+    if ((Number(bufferedSeconds) || 0) >= HERO_PRELOAD_CAP_SEC) return false;
+    if (!isSubframe) {
+      if (!inViewport) return false;
+      if ((Number(rectWidth) || 0) < 320 || (Number(rectHeight) || 0) < 180) return false;
+    }
+    const p = String(preload || '').trim().toLowerCase();
+    return p === '' || p === 'none' || p === 'metadata';
+  }
+
+  function shouldCapPausedPreload({ isPrimed, paused, bufferedSeconds, capSeconds = HERO_PRELOAD_CAP_SEC }) {
+    if (!isPrimed || !paused) return false;
+    const b = Number(bufferedSeconds);
+    const cap = Number(capSeconds) || HERO_PRELOAD_CAP_SEC;
+    return Number.isFinite(b) && b >= cap;
   }
 
   function shouldPreservePreloadedSource({
@@ -302,7 +357,10 @@
       findBufferedGapJumpTarget,
       findInitialStartGapTarget,
       applyJitterResilientHlsConfig,
+      isManagedAdaptivePlatformHost,
       shouldPromoteDedicatedIframePreload,
+      shouldPrimeHeroVideoPreload,
+      shouldCapPausedPreload,
       shouldPreservePreloadedSource,
       shouldSkipRedundantInitialLoad,
       findBufferedStallNudgeTarget,
@@ -328,8 +386,45 @@
   const appliedVideoSrcs = new WeakMap();
   const appliedHlsSrcs = new WeakMap();
   const promotedMultiSourceMap = new WeakMap();
+  const primedHeroPreloadVideos = new WeakMap();
   const playedVideos = new WeakSet();
   const trackedVideos = new Set();
+
+  let preloadBudgetSeq = 0;
+  const preloadBudgetWaiters = new Map();
+  let lastBudgetResult = null; // { allowed, ts }
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window || !ev.data || ev.data.type !== 'EDGIER_PRELOAD_BUDGET_RES') return;
+    const cb = preloadBudgetWaiters.get(ev.data.id);
+    if (!cb) return;
+    preloadBudgetWaiters.delete(ev.data.id);
+    const allowed = ev.data.allowed === true;
+    lastBudgetResult = { allowed, ts: Date.now() };
+    try { cb(allowed); } catch {}
+  });
+
+  function queryCrossTabPreloadBudget(cb) {
+    const now = Date.now();
+    if (lastBudgetResult && now - lastBudgetResult.ts < 800) {
+      cb(lastBudgetResult.allowed);
+      return;
+    }
+    const id = ++preloadBudgetSeq;
+    let settled = false;
+    const finish = (allowed) => {
+      if (settled) return;
+      settled = true;
+      preloadBudgetWaiters.delete(id);
+      cb(allowed);
+    };
+    preloadBudgetWaiters.set(id, finish);
+    setTimeout(() => finish(false), 1200);
+    try {
+      window.postMessage({ type: 'EDGIER_PRELOAD_BUDGET_REQ', id }, '*');
+    } catch {
+      finish(false);
+    }
+  }
 
   // Preserve preloaded multi-<source> streams when an ad-fallback player resets video.src to a
   // lower-resolution sibling and calls load() on Play click (avoids aborting the in-flight moov
@@ -649,40 +744,113 @@
               lastPreservedAt: 0
             });
             appliedVideoSrcs.set(video, `${win.el.src}:${target}`);
-            maybeBoostDedicatedIframePreload(video);
+            maybePrimeHeroVideoPreload(video);
             return;
           }
         }
       }
     }
 
-    maybeBoostDedicatedIframePreload(video);
+    maybePrimeHeroVideoPreload(video);
 
     if (!hasPlayerApi && (video.currentSrc || video.src)) {
       appliedVideoSrcs.set(video, srcKey);
     }
   }
 
-  function maybeBoostDedicatedIframePreload(video) {
-    if (!video || video.tagName !== 'VIDEO') return;
-    let isSubframe = false;
-    try { isSubframe = window.top !== window; } catch { isSubframe = true; }
-    const videoCount = document.getElementsByTagName('video').length;
-    if (shouldPromoteDedicatedIframePreload({
-      isSubframe,
-      videoCount,
-      preload: video.preload,
-      readyState: video.readyState,
-      saveData: Boolean(navigator.connection?.saveData)
-    })) {
+  function getInitialBufferedSeconds(ranges) {
+    const pairs = normalizeBufferedRanges(ranges);
+    if (pairs.length === 0) return 0;
+    const [start, end] = pairs[0];
+    return start <= 1.0 ? Math.max(0, end - start) : 0;
+  }
+
+  function releasePrimedHeroPreload(video, restoreAutoForPlay = false) {
+    const entry = primedHeroPreloadVideos.get(video);
+    if (!entry) return;
+    primedHeroPreloadVideos.delete(video);
+    if (restoreAutoForPlay && (entry.capped || entry.pausedOnHide)) {
       try {
-        const srcUrl = video.currentSrc || video.src || video.querySelector('source')?.src || '';
-        if (srcUrl && /^https?:/i.test(srcUrl)) {
-          maybePreconnectOrigin(new URL(srcUrl).origin);
+        if (video.preload === 'metadata' || video.preload === 'none') {
+          video.preload = 'auto';
         }
-        video.preload = 'auto';
       } catch {}
     }
+  }
+
+  function maybePrimeHeroVideoPreload(video) {
+    if (!video || video.tagName !== 'VIDEO' || isPageUnloading) return;
+    if (primedHeroPreloadVideos.has(video) || playedVideos.has(video)) return;
+    if (document.visibilityState !== 'visible') return;
+    if (isManagedAdaptivePlatformHost(location.hostname)) return;
+    const videoCount = document.getElementsByTagName('video').length;
+    if (videoCount !== 1) return;
+    if (!video.paused || video.ended || video.autoplay || video.loop || video.error) return;
+    if (video.srcObject) return;
+    const srcUrl = video.currentSrc || video.src || video.querySelector('source')?.src || '';
+    if (!srcUrl || /^blob:/i.test(srcUrl)) return;
+    const bufferedSeconds = getInitialBufferedSeconds(video.buffered);
+    if (bufferedSeconds >= HERO_PRELOAD_CAP_SEC) return;
+    const p = String(video.preload || '').trim().toLowerCase();
+    if (p !== '' && p !== 'none' && p !== 'metadata') return;
+
+    let isSubframe = false;
+    try { isSubframe = window.top !== window; } catch { isSubframe = true; }
+    let rectWidth = 0;
+    let rectHeight = 0;
+    let inViewport = true;
+    if (!isSubframe && typeof video.getBoundingClientRect === 'function') {
+      const rect = video.getBoundingClientRect();
+      rectWidth = rect.width;
+      rectHeight = rect.height;
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      inViewport = rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
+    }
+
+    if (!shouldPrimeHeroVideoPreload({
+      hostname: location.hostname,
+      isSubframe,
+      isVisible: document.visibilityState === 'visible',
+      videoCount,
+      preload: video.preload,
+      bufferedSeconds,
+      paused: video.paused,
+      ended: video.ended,
+      autoplay: video.autoplay,
+      loop: video.loop,
+      hasError: Boolean(video.error),
+      src: srcUrl,
+      hasSrcObject: Boolean(video.srcObject),
+      hasSourceChild: Boolean(video.querySelector('source')),
+      rectWidth,
+      rectHeight,
+      inViewport,
+      saveData: Boolean(navigator.connection?.saveData),
+      effectiveType: navigator.connection?.effectiveType || ''
+    })) {
+      return;
+    }
+
+    // Check cross-tab playback budget (never steal Wi-Fi/CDN slots if another tab is playing or in a call)
+    queryCrossTabPreloadBudget((allowed) => {
+      if (!allowed || isPageUnloading || document.visibilityState !== 'visible') return;
+      if (!video.isConnected || !video.paused || video.ended || video.error) return;
+      if (getInitialBufferedSeconds(video.buffered) >= HERO_PRELOAD_CAP_SEC) return;
+      if (primedHeroPreloadVideos.has(video) || playedVideos.has(video)) return;
+      try {
+        if (/^https?:/i.test(srcUrl)) {
+          maybePreconnectOrigin(new URL(srcUrl).origin);
+        }
+        primedHeroPreloadVideos.set(video, {
+          origPreload: video.preload || 'metadata',
+          capped: false,
+          pausedOnHide: false
+        });
+        trackVideoElement(video);
+        video.preload = 'auto';
+      } catch {}
+    });
   }
 
   function hookHlsConstructor(HlsCtor) {
@@ -768,6 +936,9 @@
           promotedMultiSourceMap.delete(e.target);
         } else {
           applyHtml5Quality(e.target);
+          if (mediaEvt === 'loadstart' || mediaEvt === 'loadedmetadata') {
+            maybePrimeHeroVideoPreload(e.target);
+          }
         }
       }
     }, true);
@@ -778,6 +949,7 @@
     for (let i = 0; i < vids.length; i += 1) {
       trackVideoElement(vids[i]);
       applyHtml5Quality(vids[i]);
+      maybePrimeHeroVideoPreload(vids[i]);
     }
   }, { once: true });
 
@@ -1077,6 +1249,9 @@
       if (isPageUnloading) return;
       if (e.target && e.target.tagName === 'VIDEO') {
         trackVideoElement(e.target);
+        if (ev === 'play' || ev === 'playing') {
+          releasePrimedHeroPreload(e.target, true);
+        }
         syncLocalVideoOverlayState(e.target, ev === 'play' || ev === 'playing');
         syncVideoComputeState();
       }
@@ -1106,10 +1281,20 @@
     if (!target) return;
 
     const video = target.tagName === 'VIDEO' ? target : target.closest?.('video');
-    if (video && video.paused && video.readyState < 2 && (video.preload === 'none' || video.preload === 'metadata' || !video.preload)) {
+    if (
+      video
+      && !isManagedAdaptivePlatformHost(location.hostname)
+      && !video.srcObject
+      && !/^blob:/i.test(video.currentSrc || video.src || '')
+      && video.paused
+      && video.readyState < 2
+      && (video.preload === 'none' || video.preload === 'metadata' || !video.preload)
+    ) {
       clearTimeout(hoverPreloadTimer);
       hoverPreloadTimer = setTimeout(() => {
-        if (video.isConnected && video.paused && video.readyState < 2) {
+        if (video.isConnected && video.paused && video.readyState < 2 && document.visibilityState === 'visible') {
+          primedHeroPreloadVideos.set(video, { origPreload: video.preload || 'metadata', capped: false, pausedOnHide: false });
+          trackVideoElement(video);
           video.preload = 'auto';
         }
       }, 120);
@@ -1148,15 +1333,70 @@
     }
   }, { capture: true, passive: true });
 
+  // Cap pre-play hero preload at ~12s while paused so Chromium stops downloading once
+  // instant-start buffer is ready without flushing already-buffered frames.
+  document.addEventListener(
+    'progress',
+    (e) => {
+      const video = e.target;
+      if (!video || video.tagName !== 'VIDEO') return;
+      const entry = primedHeroPreloadVideos.get(video);
+      if (!entry || entry.capped) return;
+      if (!video.paused) {
+        releasePrimedHeroPreload(video, true);
+        return;
+      }
+      const bufferedSec = getInitialBufferedSeconds(video.buffered);
+      if (shouldCapPausedPreload({
+        isPrimed: true,
+        paused: video.paused,
+        bufferedSeconds: bufferedSec,
+        capSeconds: HERO_PRELOAD_CAP_SEC
+      })) {
+        entry.capped = true;
+        try {
+          if (video.preload === 'auto') {
+            video.preload = 'metadata';
+          }
+        } catch {}
+      }
+    },
+    true
+  );
+
+  let visibleHeroPrimeTimer = null;
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       wasDocumentHidden = true;
+      if (visibleHeroPrimeTimer) {
+        clearTimeout(visibleHeroPrimeTimer);
+        visibleHeroPrimeTimer = null;
+      }
+      // Pause pre-play downloading immediately when leaving a tab (never touch playing videos)
+      for (const v of collectDocumentVideos()) {
+        const entry = primedHeroPreloadVideos.get(v);
+        if (entry && v.paused && v.preload === 'auto') {
+          entry.pausedOnHide = true;
+          try { v.preload = 'metadata'; } catch {}
+        }
+      }
       return;
     }
     if (document.visibilityState === 'visible' && wasDocumentHidden) {
       wasDocumentHidden = false;
       for (const v of collectDocumentVideos()) {
         checkAndRecoverBlackVideoSurface(v);
+      }
+      // If a watch tab was opened in the background and never primed yet, prime gently after paint settles
+      if (!isManagedAdaptivePlatformHost(location.hostname)) {
+        visibleHeroPrimeTimer = setTimeout(() => {
+          visibleHeroPrimeTimer = null;
+          if (document.visibilityState !== 'visible') return;
+          const vids = document.getElementsByTagName('video');
+          if (vids.length === 1 && vids[0].paused && getInitialBufferedSeconds(vids[0].buffered) < HERO_PRELOAD_CAP_SEC) {
+            maybePrimeHeroVideoPreload(vids[0]);
+          }
+        }, 180);
       }
     }
   });

@@ -93,8 +93,27 @@
       }
     };
     window.addEventListener('message', (ev) => {
-      if (ev.source !== window || !ev.data || ev.data.type !== 'EDGIER_VIDEO_STATE') return;
-      reportVideoState(ev.data.state, false);
+      if (ev.source !== window || !ev.data) return;
+      if (ev.data.type === 'EDGIER_VIDEO_STATE') {
+        reportVideoState(ev.data.state, false);
+        return;
+      }
+      if (ev.data.type === 'EDGIER_PRELOAD_BUDGET_REQ') {
+        const reqId = ev.data.id;
+        try {
+          chrome.runtime.sendMessage({ type: 'EDGIER_CAN_PRELOAD_VIDEO' }, (resp) => {
+            void chrome.runtime?.lastError;
+            const allowed = resp && typeof resp.allowed === 'boolean' ? resp.allowed : true;
+            try {
+              window.postMessage({ type: 'EDGIER_PRELOAD_BUDGET_RES', id: reqId, allowed }, '*');
+            } catch {}
+          });
+        } catch {
+          try {
+            window.postMessage({ type: 'EDGIER_PRELOAD_BUDGET_RES', id: reqId, allowed: true }, '*');
+          } catch {}
+        }
+      }
     });
     // Cancel any pending debounce timer on pagehide WITHOUT firing synchronous close-time IPC
     // (service-worker chrome.tabs.onRemoved already clears activeVideoTabs cleanly after window close).

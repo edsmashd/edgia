@@ -954,6 +954,25 @@ export function computeAggregateVideoQosState(videoTabStates, audibleTabIds) {
   return hasPlaying ? 'playing' : 'idle';
 }
 
+export function canTabPreloadHeroVideo(senderTabId, videoTabStates, audibleTabIds, isMeetCallActive = false) {
+  if (isMeetCallActive) return false;
+  if (videoTabStates && typeof videoTabStates.entries === 'function') {
+    for (const [tid, st] of videoTabStates.entries()) {
+      if (tid !== senderTabId && (st === 'playing' || st === 'fullscreen')) {
+        return false;
+      }
+    }
+  }
+  if (audibleTabIds && typeof audibleTabIds.values === 'function') {
+    for (const tid of audibleTabIds.values()) {
+      if (tid !== senderTabId) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function getAggregateVideoState() {
   return computeAggregateVideoQosState(activeVideoTabs, audibleTabs);
 }
@@ -2161,6 +2180,12 @@ function scheduleAutoSyncPinnedTabs() {
             syncVideoQosState();
           }
           sendResponse({ ok: true, aggregate: getAggregateVideoState() });
+          return;
+        }
+        case 'EDGIER_CAN_PRELOAD_VIDEO': {
+          const tabId = sender?.tab?.id;
+          const allowed = canTabPreloadHeroVideo(tabId, activeVideoTabs, audibleTabs, meetQosActive);
+          sendResponse({ ok: true, allowed });
           return;
         }
         case 'EDGIER_GET_MEET_QOS': {

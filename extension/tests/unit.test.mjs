@@ -32,7 +32,8 @@ import {
   evaluateBackgroundInPrivateTab,
   shouldPromptWindowIsolation,
   shouldPrivateLockEngage,
-  computeAggregateVideoQosState
+  computeAggregateVideoQosState,
+  canTabPreloadHeroVideo
 } from '../background/service-worker.js';
 
 const require = createRequire(import.meta.url);
@@ -50,7 +51,10 @@ const {
   findBufferedGapJumpTarget,
   findInitialStartGapTarget,
   applyJitterResilientHlsConfig,
+  isManagedAdaptivePlatformHost,
   shouldPromoteDedicatedIframePreload,
+  shouldPrimeHeroVideoPreload,
+  shouldCapPausedPreload,
   shouldPreservePreloadedSource,
   shouldSkipRedundantInitialLoad,
   findBufferedStallNudgeTarget,
@@ -2119,4 +2123,63 @@ test('Preloaded Multi-Source Startup Guard: preserves active promoted stream aga
     bestSrc: 'https://cdn.example/1080.mp4',
     preservedRecently: false
   }), false);
+});
+
+test('Foreground Single-Hero Preload & Cross-Tab Budget: primes only foreground watch videos, skips YouTube/feeds/background/busy tabs, caps at 12s', () => {
+  // Cross-tab budget: allows when idle, blocks when another tab is playing, fullscreen, audible, or in a Meet call
+  assert.equal(canTabPreloadHeroVideo(10, new Map(), new Set(), false), true);
+  assert.equal(canTabPreloadHeroVideo(10, new Map([[10, 'playing']]), new Set([10]), false), true);
+  assert.equal(canTabPreloadHeroVideo(10, new Map([[20, 'playing']]), new Set(), false), false);
+  assert.equal(canTabPreloadHeroVideo(10, new Map([[20, 'fullscreen']]), new Set(), false), false);
+  assert.equal(canTabPreloadHeroVideo(10, new Map(), new Set([20]), false), false);
+  assert.equal(canTabPreloadHeroVideo(10, new Map(), new Set(), true), false);
+
+  // Managed adaptive streaming & feed platforms are never touched (protects YouTube homescreen transitions & X feeds)
+  assert.equal(isManagedAdaptivePlatformHost('www.youtube.com'), true);
+  assert.equal(isManagedAdaptivePlatformHost('x.com'), true);
+  assert.equal(isManagedAdaptivePlatformHost('www.netflix.com'), true);
+  assert.equal(isManagedAdaptivePlatformHost('www.twitch.tv'), true);
+  assert.equal(isManagedAdaptivePlatformHost('video.example.org'), false);
+
+  const baseHero = {
+    hostname: 'video.example.org',
+    isSubframe: false,
+    isVisible: true,
+    videoCount: 1,
+    preload: 'metadata',
+    bufferedSeconds: 2.5,
+    paused: true,
+    ended: false,
+    autoplay: false,
+    loop: false,
+    hasError: false,
+    src: 'https://cdn.example.org/clip.mp4',
+    hasSrcObject: false,
+    hasSourceChild: false,
+    rectWidth: 960,
+    rectHeight: 540,
+    inViewport: true,
+    saveData: false,
+    effectiveType: '4g'
+  };
+  assert.equal(shouldPrimeHeroVideoPreload(baseHero), true);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, isSubframe: true, rectWidth: 0, rectHeight: 0, inViewport: false }), true);
+  // Negative guards: YouTube, background tab, multi-video grid, blob/MSE, offscreen/tiny, autoplay, 2g/saveData
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, hostname: 'www.youtube.com' }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, isVisible: false }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, videoCount: 2 }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, src: 'blob:https://video.example.org/abc' }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, hasSrcObject: true }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, rectWidth: 200, rectHeight: 120 }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, inViewport: false }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, autoplay: true }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, bufferedSeconds: 12.5 }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, saveData: true }), false);
+  assert.equal(shouldPrimeHeroVideoPreload({ ...baseHero, effectiveType: '2g' }), false);
+
+  // 12-second pre-play cap triggers only while primed and paused
+  assert.equal(shouldCapPausedPreload({ isPrimed: true, paused: true, bufferedSeconds: 11.9 }), false);
+  assert.equal(shouldCapPausedPreload({ isPrimed: true, paused: true, bufferedSeconds: 12.1 }), true);
+  assert.equal(shouldCapPausedPreload({ isPrimed: true, paused: false, bufferedSeconds: 15.0 }), false);
+  assert.equal(shouldCapPausedPreload({ isPrimed: false, paused: true, bufferedSeconds: 20.0 }), false);
 });
