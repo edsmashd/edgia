@@ -851,8 +851,12 @@
     }, 1800);
   }
 
-  // --- Unified Fullscreen & Active-Video State Bus (zero DOM layout mutations) ---
+  // --- Unified Fullscreen & Active-Video State Bus (zero DOM layout mutations on close) ---
   let currentVideoState = 'idle';
+  let isPageUnloading = false;
+  window.addEventListener('pagehide', () => {
+    isPageUnloading = true;
+  }, { passive: true });
 
   function computeVideoState() {
     const fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
@@ -868,6 +872,7 @@
   }
 
   function syncVideoComputeState() {
+    if (isPageUnloading) return;
     const state = computeVideoState();
     if (state === currentVideoState) return;
     currentVideoState = state;
@@ -884,6 +889,7 @@
 
   for (const ev of ['play', 'playing', 'pause', 'ended']) {
     document.addEventListener(ev, (e) => {
+      if (isPageUnloading) return;
       if (e.target && e.target.tagName === 'VIDEO') {
         trackVideoElement(e.target);
         syncLocalVideoOverlayState(e.target, ev === 'play' || ev === 'playing');

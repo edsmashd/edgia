@@ -415,6 +415,171 @@ async function measureYouTubeTabReturn(ctx) {
   return { ...protoInfo, ...ret };
 }
 
+async function measurePublicVideo(ctx, url, { clickPlaySelector = null, hlsUrl = null, baseUrl = null, durationMs = 5500 } = {}) {
+  const page = await ctx.newPage();
+  try {
+    if (hlsUrl && baseUrl) {
+      await page.goto(`${baseUrl}/player.html`, { waitUntil: 'domcontentloaded', timeout: 15000 });
+      return await page.evaluate(async ({ src, dur }) => {
+        const v = document.getElementById('v');
+        const t0 = performance.now();
+        let ttffMs = null;
+        const frames = [];
+        let waitingCount = 0;
+        let waitBuf = 0;
+        v.addEventListener('waiting', () => {
+          waitingCount++;
+          if (v.buffered.length && v.buffered.end(v.buffered.length - 1) - v.currentTime >= 1.0) waitBuf++;
+        });
+        const hls = new window.Hls({ enableWorker: true });
+        hls.loadSource(src);
+        hls.attachMedia(v);
+        let active = true;
+        const cb = (now) => {
+          if (!active) return;
+          if (ttffMs === null) ttffMs = Math.round(now - t0);
+          frames.push(now);
+          v.requestVideoFrameCallback(cb);
+        };
+        v.requestVideoFrameCallback(cb);
+        try { await v.play(); } catch {}
+        const q0 = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : { totalVideoFrames: 0, droppedVideoFrames: 0 };
+        await new Promise((r) => setTimeout(r, dur));
+        active = false;
+        const q1 = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : { totalVideoFrames: 0, droppedVideoFrames: 0 };
+        const span = frames.length >= 2 ? (frames[frames.length - 1] - frames[0]) / 1000 : 1;
+        return {
+          ttffMs: ttffMs ?? -1,
+          fps: frames.length >= 2 ? Number((frames.length / Math.max(0.5, span)).toFixed(1)) : 0,
+          tEnd: Number((v.currentTime || 0).toFixed(2)),
+          rs: v.readyState,
+          totalF: q1.totalVideoFrames - q0.totalVideoFrames,
+          droppedF: q1.droppedVideoFrames - q0.droppedVideoFrames,
+          waitingCount,
+          waitBuf
+        };
+      }, { src: hlsUrl, dur: durationMs });
+    }
+
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    const hasVid = await page.waitForSelector('video', { state: 'attached', timeout: 14000 }).then(() => true).catch(() => false);
+    if (!hasVid) return { skipped: true, reason: 'no video element rendered' };
+    if (clickPlaySelector) {
+      await page.locator(clickPlaySelector).first().click({ timeout: 2500 }).catch(() => {});
+    }
+    return await page.evaluate(async (dur) => {
+      const v = document.querySelector('video');
+      v.muted = true;
+      const t0 = performance.now();
+      let ttffMs = null;
+      const frames = [];
+      let waitingCount = 0;
+      let waitBuf = 0;
+      v.addEventListener('waiting', () => {
+        waitingCount++;
+        if (v.buffered.length && v.buffered.end(v.buffered.length - 1) - v.currentTime >= 1.0) waitBuf++;
+      });
+      let active = true;
+      const cb = (now) => {
+        if (!active) return;
+        if (ttffMs === null) ttffMs = Math.round(now - t0);
+        frames.push(now);
+        v.requestVideoFrameCallback(cb);
+      };
+      v.requestVideoFrameCallback(cb);
+      try { await v.play(); } catch {}
+      const q0 = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : { totalVideoFrames: 0, droppedVideoFrames: 0 };
+      await new Promise((r) => setTimeout(r, dur));
+      active = false;
+      const q1 = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : { totalVideoFrames: 0, droppedVideoFrames: 0 };
+      const span = frames.length >= 2 ? (frames[frames.length - 1] - frames[0]) / 1000 : 1;
+      const protos = [...new Set(performance.getEntriesByType('resource')
+        .filter((e) => /googlevideo|vimeocdn|twimg|googleapis|mux\.dev/i.test(e.name))
+        .map((e) => e.nextHopProtocol || 'unknown'))];
+      return {
+        protocols: protos,
+        ttffMs: ttffMs ?? -1,
+        fps: frames.length >= 2 ? Number((frames.length / Math.max(0.5, span)).toFixed(1)) : 0,
+        tEnd: Number((v.currentTime || 0).toFixed(2)),
+        rs: v.readyState,
+        totalF: q1.totalVideoFrames - q0.totalVideoFrames,
+        droppedF: q1.droppedVideoFrames - q0.droppedVideoFrames,
+        waitingCount,
+        waitBuf
+      };
+    }, durationMs);
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+async function measureRealWin32XClose(dir, ctx) {
+  const page = await ctx.newPage();
+  await page.goto('https://www.youtube.com/watch?v=aqz-KE-bpKQ', { waitUntil: 'domcontentloaded', timeout: 20000 });
+  await page.waitForSelector('video', { state: 'attached', timeout: 14000 }).catch(() => {});
+  const playing = await page.evaluate(async () => {
+    const v = document.querySelector('video');
+    if (!v) return false;
+    v.muted = true;
+    try { await v.play(); } catch {}
+    const dl = performance.now() + 5000;
+    while ((v.readyState < 2 || v.currentTime < 0.8) && performance.now() < dl) {
+      if (v.paused) { try { await v.play(); } catch {} }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return !v.paused && v.currentTime >= 0.3;
+  });
+  const ps = `
+    Add-Type -TypeDefinition @'
+    using System;
+    using System.Runtime.InteropServices;
+    using System.Text;
+    public static class WinCloseProbeRigor {
+      public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+      [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+      [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+      [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+      [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+      [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int max);
+      [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+      public static IntPtr FindMainWindow(uint targetPid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+          if (!IsWindowVisible(h)) return true;
+          uint p; GetWindowThreadProcessId(h, out p);
+          if (p != targetPid) return true;
+          var sb = new StringBuilder(64);
+          GetClassName(h, sb, 64);
+          if (sb.ToString() == "Chrome_WidgetWin_1") { found = h; return false; }
+          return true;
+        }, IntPtr.Zero);
+        return found;
+      }
+    }
+'@
+    $profileDir = '${dir.replace(/'/g, "''")}'
+    $browserProc = Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($profileDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -notlike '*--type=*' } |
+      Select-Object -First 1
+    if (-not $browserProc) { Write-Output '{"error":"no_browser_proc"}'; exit 0 }
+    $hwnd = [WinCloseProbeRigor]::FindMainWindow([uint32]$browserProc.ProcessId)
+    if ($hwnd -eq [IntPtr]::Zero) { Write-Output '{"error":"no_visible_hwnd"}'; exit 0 }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $posted = [WinCloseProbeRigor]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    $vanishMs = -1
+    while ($sw.ElapsedMilliseconds -lt 4000) {
+      if (-not [WinCloseProbeRigor]::IsWindow($hwnd) -or -not [WinCloseProbeRigor]::IsWindowVisible($hwnd)) {
+        $vanishMs = $sw.ElapsedMilliseconds
+        break
+      }
+      Start-Sleep -Milliseconds 15
+    }
+    Write-Output ("{""posted"":$($posted.ToString().ToLower()),""windowVanishMs"":$vanishMs,""hung"":$(($vanishMs -lt 0 -or $vanishMs -gt 1500).ToString().ToLower())}")
+  `;
+  const raw = execFileSync('pwsh', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 20000 }).trim();
+  return { playing, ...JSON.parse(raw.split('\n').pop()) };
+}
+
 async function measureLiveX(ctx) {
   const page = await ctx.newPage();
   await page.goto('https://x.com/SpaceX/status/1845442658397049011', { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
@@ -522,10 +687,15 @@ async function runStack(stackName, edgeArgs, loadExt, baseUrl, resetProfile) {
     await page.close().catch(() => {});
 
     await safeRun('T7_youtube_tab_return', () => measureYouTubeTabReturn(ctx));
-    await safeRun('T9_live_x_video', () => measureLiveX(ctx));
+    await safeRun('T7b_youtube_video2_costa_rica', () => measurePublicVideo(ctx, 'https://www.youtube.com/watch?v=LXb3EKWsInQ', { durationMs: 5500 }));
+    await safeRun('T9a_mux_public_hls', () => measurePublicVideo(ctx, null, { hlsUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8', baseUrl, durationMs: 6000 }));
+    await safeRun('T9b_vimeo_embed', () => measurePublicVideo(ctx, 'https://player.vimeo.com/video/76979871?muted=1&autoplay=1', { clickPlaySelector: 'button[aria-label*="Play" i], .vp-target', durationMs: 5500 }));
+    await safeRun('T9c_gcs_public_mp4', () => measurePublicVideo(ctx, 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4', { durationMs: 5500 }));
+    await safeRun('T9d_live_x_video', () => measureLiveX(ctx));
+    await safeRun('T11_instant_x_close', () => measureRealWin32XClose(dir, ctx));
   } finally {
     await ctx.close().catch(() => {});
-    fs.rmSync(dir, { recursive: true, force: true });
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
   return out;
 }

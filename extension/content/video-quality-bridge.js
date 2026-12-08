@@ -96,6 +96,13 @@
       if (ev.source !== window || !ev.data || ev.data.type !== 'EDGIER_VIDEO_STATE') return;
       reportVideoState(ev.data.state, false);
     });
-    window.addEventListener('pagehide', () => reportVideoState('idle', true), { passive: true });
+    // Cancel any pending debounce timer on pagehide WITHOUT firing synchronous close-time IPC
+    // (service-worker chrome.tabs.onRemoved already clears activeVideoTabs cleanly after window close).
+    window.addEventListener('pagehide', () => {
+      if (videoStateTimer) {
+        clearTimeout(videoStateTimer);
+        videoStateTimer = null;
+      }
+    }, { passive: true });
   }
 })();

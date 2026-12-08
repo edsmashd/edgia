@@ -2015,3 +2015,9 @@ test('5x Wi-Fi Jitter HLS Cushion: deepens default buffer and speeds retry witho
   assert.equal(alreadyDeep.maxBufferLength, 60);
   assert.equal(alreadyDeep.fragLoadingRetryDelay, 300);
 });
+
+test('Instant Window Close Hygiene: video-quality-bridge never fires synchronous IPC on pagehide', async () => {
+  const fs = await import('node:fs');
+  const bridgeSrc = fs.readFileSync(new URL('../content/video-quality-bridge.js', import.meta.url), 'utf8');
+  assert.equal(/pagehide[\s\S]{0,120}reportVideoState/.test(bridgeSrc), false, 'pagehide must not fire synchronous video state IPC');
+});

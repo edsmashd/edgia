@@ -958,6 +958,22 @@ function getAggregateVideoState() {
   return computeAggregateVideoQosState(activeVideoTabs, audibleTabs);
 }
 
+let videoQosSyncTimer = null;
+function scheduleSyncVideoQosState(delayMs = 0) {
+  if (videoQosSyncTimer) {
+    clearTimeout(videoQosSyncTimer);
+    videoQosSyncTimer = null;
+  }
+  if (delayMs <= 0) {
+    syncVideoQosState();
+    return;
+  }
+  videoQosSyncTimer = setTimeout(() => {
+    videoQosSyncTimer = null;
+    syncVideoQosState();
+  }, delayMs);
+}
+
 function syncVideoQosState() {
   const agg = getAggregateVideoState();
   if (agg === lastReportedVideoQosState) return;
@@ -1460,7 +1476,9 @@ function scheduleAutoSyncPinnedTabs() {
       const hadVideo = activeVideoTabs.delete(tabId);
       const hadAudio = audibleTabs.delete(tabId);
       if (hadVideo || hadAudio) {
-        syncVideoQosState();
+        // Defer QoS POST during window close so WM_CLOSE (X button) never contends with
+        // native Win32 QoS sweeps or SW fetch activity while Edge tears down processes.
+        scheduleSyncVideoQosState(removeInfo?.isWindowClosing ? 650 : 120);
       }
       if (meetQosActive) {
         setTimeout(() => syncMeetPriorityState(), 200);
@@ -1725,7 +1743,9 @@ function scheduleAutoSyncPinnedTabs() {
         hasRestoredForWindowSession = false;
       }
       if (!remaining.some((w) => Boolean(w.incognito))) {
-        await lockInPrivateSessionStore();
+        setTimeout(() => {
+          lockInPrivateSessionStore().catch(() => {});
+        }, 250);
       }
     } catch {
       // Ignore
