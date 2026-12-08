@@ -48,6 +48,7 @@ const {
   parseHeightHint,
   pickBestLevelIndex,
   findBufferedGapJumpTarget,
+  findInitialStartGapTarget,
   findBufferedStallNudgeTarget,
   shouldUseExternalStallRecovery
 } = require('../content/video-quality-main.js');
@@ -1967,4 +1968,20 @@ test('MSE Stall Guard: skips external stall recovery on blob:/srcObject MSE play
   assert.equal(shouldUseExternalStallRecovery('example-video.net', { currentSrc: 'blob:https://example-video.net/abcd' }), false);
   assert.equal(shouldUseExternalStallRecovery('example-video.net', { srcObject: {} }), false);
   assert.equal(shouldUseExternalStallRecovery('example-video.net', { currentSrc: 'https://cdn.example-video.net/clip.mp4' }), true);
+});
+
+test('Initial-Start PTS Gap Rescue: snaps frozen t=0 HAVE_METADATA videos past priming offset without touching mid-stream', async () => {
+  // Frozen at t=0.00 in readyState=1 with [0.02, 69.54] buffered -> snaps to 0.03
+  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 69.54]]), 0.03);
+  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 4.9]]), 0.03);
+  // Already decoding (readyState >= 2) or mid-stream (currentTime >= 0.05) -> no-op
+  assert.equal(findInitialStartGapTarget(0, 2, [[0.02, 69.54]]), null);
+  assert.equal(findInitialStartGapTarget(1.5, 1, [[0.02, 69.54]]), null);
+  // Buffered starts at 0.00 or too little buffered -> no-op
+  assert.equal(findInitialStartGapTarget(0, 1, [[0.0, 10.0]]), null);
+  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 0.2]]), null);
+  // dark-exclude.js must NEVER call chrome.storage.session directly from content scripts
+  const fs = await import('node:fs');
+  const darkSrc = fs.readFileSync(new URL('../content/dark-exclude.js', import.meta.url), 'utf8');
+  assert.equal(/chrome\.storage\.session\s*\??\./.test(darkSrc), false, 'dark-exclude.js must not access TRUSTED-only chrome.storage.session');
 });

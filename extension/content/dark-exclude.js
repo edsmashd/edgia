@@ -1407,17 +1407,27 @@
       'edgier_system_prefers_dark'
     ];
     chrome.storage.local.get(localKeys, (data) => {
+      void chrome.runtime?.lastError;
       const osDark = getSystemPrefersDark();
       if (window.top === window && data?.edgier_system_prefers_dark !== Boolean(osDark)) {
         persistSystemPrefersDark(osDark);
       }
-      if (chrome.storage.session?.get) {
-        chrome.storage.session.get(['edgier_dark_session_overrides'], (sess) => {
-          applyModeFromStorage(data || {}, sess || {});
-        });
-      } else {
-        applyModeFromStorage(data || {}, {});
+      // Never call chrome.storage.session directly from content scripts (it is intentionally
+      // TRUSTED_CONTEXTS-only to protect auth.token). Only request session-only overrides via
+      // service worker when per-site memory is explicitly turned off.
+      if (data?.edgier_dark_remember_per_site === false && chrome?.runtime?.sendMessage) {
+        try {
+          chrome.runtime.sendMessage({ type: 'EDGIER_DARK_GET_SESSION_OVERRIDES' }, (resp) => {
+            void chrome.runtime?.lastError;
+            const sessObj = resp && resp.sessionOverrides && typeof resp.sessionOverrides === 'object'
+              ? { edgier_dark_session_overrides: resp.sessionOverrides }
+              : {};
+            applyModeFromStorage(data || {}, sessObj);
+          });
+          return;
+        } catch {}
       }
+      applyModeFromStorage(data || {}, {});
     });
   }
 
@@ -1452,7 +1462,11 @@
     if (chrome?.runtime?.onMessage) {
       chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (msg && msg.type === 'EDGIER_DARK_REAPPLY') {
-          readAndApplyStorage();
+          if (msg.sessionOverrides && typeof msg.sessionOverrides === 'object' && lastLocalData) {
+            applyModeFromStorage(lastLocalData, { edgier_dark_session_overrides: msg.sessionOverrides });
+          } else {
+            readAndApplyStorage();
+          }
           sendResponse({ ok: true });
           return false;
         }

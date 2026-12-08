@@ -206,7 +206,7 @@ pub fn spawn_isolated_account_window(
         .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
         .arg(format!("--proxy-bypass-list={DEFAULT_BYPASS_LIST}"))
         .arg("--enable-features=PlatformHEVCDecoderSupport,ParallelDownloading")
-        .arg("--disable-features=msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages")
+        .arg("--disable-features=msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages,BackgroundVideoTrackOptimization")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--new-window");

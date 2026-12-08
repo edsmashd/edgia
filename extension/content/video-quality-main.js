@@ -103,6 +103,22 @@
     return Number((bestStart + 0.02).toFixed(3));
   }
 
+  function findInitialStartGapTarget(currentTime, readyState, ranges) {
+    const t = Number(currentTime);
+    const rs = Number(readyState);
+    if (!Number.isFinite(t) || t < 0 || t >= 0.05) return null;
+    if (!Number.isFinite(rs) || rs > 1) return null;
+    const pairs = normalizeBufferedRanges(ranges);
+    if (pairs.length === 0) return null;
+    const [start, end] = pairs[0];
+    // Frozen-at-0 initial PTS priming offset (e.g. MPEG-TS AAC priming at 0.02s while
+    // currentTime sits at 0.00s in HAVE_METADATA=1 with seconds of video already buffered).
+    if (start > t + 0.005 && start <= 1.5 && end - start >= 0.5) {
+      return Number((start + 0.01).toFixed(3));
+    }
+    return null;
+  }
+
   function findBufferedStallNudgeTarget(currentTime, ranges) {
     const t = Number(currentTime);
     if (!Number.isFinite(t) || t < 0) return null;
@@ -195,6 +211,7 @@
       parseHeightHint,
       pickBestLevelIndex,
       findBufferedGapJumpTarget,
+      findInitialStartGapTarget,
       findBufferedStallNudgeTarget,
       shouldUseExternalStallRecovery
     };
@@ -546,6 +563,44 @@
   const stallTimers = new WeakMap();
   const stallBaseline = new WeakMap();
   const lastNudgeAt = new WeakMap();
+  const initialStartTimers = new WeakMap();
+  const initialStartRescuedSrc = new WeakMap();
+
+  function clearInitialStartRescue(video) {
+    const tid = initialStartTimers.get(video);
+    if (tid) {
+      clearTimeout(tid);
+      initialStartTimers.delete(video);
+    }
+  }
+
+  function scheduleInitialStartGapRescue(video) {
+    if (!video || video.paused || video.ended) return;
+    if (isYouTubeHost()) return;
+    const curT = Number(video.currentTime) || 0;
+    if (curT >= 0.05 || video.readyState > 1) return;
+    const srcKey = String(video.currentSrc || video.src || '');
+    if (srcKey && initialStartRescuedSrc.get(video) === srcKey) return;
+    if (findInitialStartGapTarget(curT, video.readyState, video.buffered) === null) return;
+    if (initialStartTimers.has(video)) return;
+
+    // Wait 500ms so the site's own player (e.g. hls.js gap-controller) acts first;
+    // if still frozen at t < 0.05 in HAVE_METADATA=1 with >= 0.5s buffered, snap past the
+    // initial priming PTS hole once so Chromium immediately begins presenting frames.
+    const tid = setTimeout(() => {
+      initialStartTimers.delete(video);
+      if (!video.isConnected || video.paused || video.ended) return;
+      const target = findInitialStartGapTarget(video.currentTime, video.readyState, video.buffered);
+      if (target === null) return;
+      const curSrc = String(video.currentSrc || video.src || '');
+      if (curSrc) initialStartRescuedSrc.set(video, curSrc);
+      try {
+        video.currentTime = target;
+        video.play().catch(() => {});
+      } catch {}
+    }, 500);
+    initialStartTimers.set(video, tid);
+  }
 
   function clearStallRecovery(video) {
     const tid = stallTimers.get(video);
@@ -601,6 +656,19 @@
       (e) => {
         if (e.target && e.target.tagName === 'VIDEO') {
           scheduleStallRecovery(e.target);
+          scheduleInitialStartGapRescue(e.target);
+        }
+      },
+      true
+    );
+  }
+
+  for (const evtName of ['loadedmetadata', 'progress', 'play']) {
+    document.addEventListener(
+      evtName,
+      (e) => {
+        if (e.target && e.target.tagName === 'VIDEO') {
+          scheduleInitialStartGapRescue(e.target);
         }
       },
       true
@@ -613,6 +681,7 @@
       (e) => {
         if (e.target && e.target.tagName === 'VIDEO') {
           clearStallRecovery(e.target);
+          clearInitialStartRescue(e.target);
         }
       },
       true
@@ -682,7 +751,7 @@
       }
     }
 
-    // Wait >= 1200ms (covers slow HW decoder re-attach after tab switch without false-positive seeks)
+    // Wait >= 1800ms so normal tab-return decoder re-attach never triggers a redundant MPO tear-down
     setTimeout(() => {
       if (vfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
         try { video.cancelVideoFrameCallback(vfcId); } catch {}
@@ -692,14 +761,15 @@
       const endFrames = typeof video.getVideoPlaybackQuality === 'function'
         ? Number(video.getVideoPlaybackQuality()?.totalVideoFrames || 0)
         : 0;
-      const shouldKick = shouldKickBlackVideoSurface({
+      const timeDelta = endTime - startTime;
+      const shouldKick = timeDelta >= 0.5 && shouldKickBlackVideoSurface({
         paused: video.paused,
         ended: video.ended,
         readyState: video.readyState,
         videoWidth: video.videoWidth,
         framePresented,
         frameDelta: endFrames - startFrames,
-        timeDelta: endTime - startTime
+        timeDelta
       });
       if (!shouldKick) return;
 
@@ -713,7 +783,7 @@
           video.style.transform = prevTransform;
         });
       } catch {}
-    }, 1200);
+    }, 1800);
   }
 
   // --- Unified Fullscreen & Active-Video State Bus (zero DOM layout mutations) ---

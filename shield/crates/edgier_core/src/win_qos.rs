@@ -115,6 +115,8 @@ pub struct QosCpuTracker {
     last_deltas: HashMap<u32, u64>,
     last_elapsed_100ns: u64,
     audio_hold_until: Option<Instant>,
+    configured_core_pids: HashSet<u32>,
+    unthrottled_renderer_pids: HashSet<u32>,
 }
 
 impl QosCpuTracker {
@@ -583,42 +585,79 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
         // Chromium's own native foreground/audible scheduler manage Renderer priorities.
         let core_target_prio = ABOVE_NORMAL_PRIORITY_CLASS;
 
-        // Keep edgier-shield.exe itself at AboveNormal + unthrottled.
+        let live_pids: HashSet<u32> = edgia_procs.iter().map(|(pid, _)| *pid).collect();
+        let (prev_core_configured, prev_unthrottled_renderers) = {
+            let mut tracker = global_cpu_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.configured_core_pids.retain(|pid| live_pids.contains(pid));
+            tracker.unthrottled_renderer_pids.retain(|pid| live_pids.contains(pid));
+            (
+                tracker.configured_core_pids.clone(),
+                tracker.unthrottled_renderer_pids.clone(),
+            )
+        };
+        let mut next_core_configured = prev_core_configured;
+        let mut next_unthrottled_renderers = prev_unthrottled_renderers;
+
+        // Keep edgier-shield.exe itself at AboveNormal + unthrottled (only apply once).
         let self_handle = GetCurrentProcess();
+        let self_pid = std::process::id();
         if GetPriorityClass(self_handle) != core_target_prio {
             let _ = SetPriorityClass(self_handle, core_target_prio);
         }
-        disable_throttling_and_timer_cap(self_handle);
+        if !next_core_configured.contains(&self_pid) {
+            disable_throttling_and_timer_cap(self_handle);
+            next_core_configured.insert(self_pid);
+        }
 
         for (pid, role) in edgia_procs {
             stats.inspected += 1;
-            let h = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
-                0,
-                pid,
-            );
-            if h == 0 {
-                continue;
-            }
             match role {
                 EdgeProcessRole::Browser
                 | EdgeProcessRole::Gpu
                 | EdgeProcessRole::AudioService
                 | EdgeProcessRole::NetworkService
                 | EdgeProcessRole::MediaUtility => {
+                    let needs_config = !next_core_configured.contains(&pid);
+                    let h = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+                        0,
+                        pid,
+                    );
+                    if h == 0 {
+                        continue;
+                    }
                     if GetPriorityClass(h) != core_target_prio {
                         let _ = SetPriorityClass(h, core_target_prio);
+                        disable_throttling_and_timer_cap(h);
+                        next_core_configured.insert(pid);
+                    } else if needs_config {
+                        disable_throttling_and_timer_cap(h);
+                        next_core_configured.insert(pid);
                     }
-                    disable_throttling_and_timer_cap(h);
                     stats.core_boosted += 1;
+                    let _ = CloseHandle(h);
                 }
                 EdgeProcessRole::Renderer => {
+                    let was_unthrottled = next_unthrottled_renderers.contains(&pid);
+                    let h = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+                        0,
+                        pid,
+                    );
+                    if h == 0 {
+                        continue;
+                    }
                     let cur_prio = GetPriorityClass(h);
                     if meet_active {
                         if cur_prio != ABOVE_NORMAL_PRIORITY_CLASS {
                             let _ = SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);
                         }
-                        disable_throttling_and_timer_cap(h);
+                        if !was_unthrottled {
+                            disable_throttling_and_timer_cap(h);
+                            next_unthrottled_renderers.insert(pid);
+                        }
                         stats.renderers_boosted += 1;
                     } else {
                         // Match Stock Edge renderer scheduling: never starve newly focused tabs
@@ -628,16 +667,28 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
                             stats.renderers_demoted += 1;
                         }
                         if playback_active && cur_prio == NORMAL_PRIORITY_CLASS {
-                            disable_throttling_and_timer_cap(h);
+                            if !was_unthrottled {
+                                disable_throttling_and_timer_cap(h);
+                                next_unthrottled_renderers.insert(pid);
+                            }
                             stats.renderers_boosted += 1;
-                        } else {
+                        } else if was_unthrottled {
                             let _ = set_eco_qos(h, 0, 0);
+                            next_unthrottled_renderers.remove(&pid);
                         }
                     }
+                    let _ = CloseHandle(h);
                 }
                 EdgeProcessRole::Other => {}
             }
-            let _ = CloseHandle(h);
+        }
+
+        {
+            let mut tracker = global_cpu_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.configured_core_pids = next_core_configured;
+            tracker.unthrottled_renderer_pids = next_unthrottled_renderers;
         }
     }
 

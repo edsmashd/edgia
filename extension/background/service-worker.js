@@ -2122,6 +2122,14 @@ function scheduleAutoSyncPinnedTabs() {
           sendResponse({ ok: true, sliceCount });
           return;
         }
+        case 'EDGIER_DARK_GET_SESSION_OVERRIDES': {
+          const sess = await (chrome.storage.session?.get([DARK_SESSION_OVERRIDES_KEY]).catch(() => ({})) || Promise.resolve({}));
+          const sessionOverrides = sess?.[DARK_SESSION_OVERRIDES_KEY] && typeof sess[DARK_SESSION_OVERRIDES_KEY] === 'object'
+            ? sess[DARK_SESSION_OVERRIDES_KEY]
+            : {};
+          sendResponse({ ok: true, sessionOverrides });
+          return;
+        }
         case 'EDGIER_VIDEO_STATE_UPDATE': {
           const tabId = sender?.tab?.id;
           if (typeof tabId === 'number') {
@@ -2661,6 +2669,7 @@ function scheduleAutoSyncPinnedTabs() {
     const nextChoice = nextIsLight ? 'light' : 'dark';
     let hosts = state.legacyExcluded;
 
+    let latestSessionOverrides = state.sessionOverrides;
     if (state.rememberPerSite) {
       const nextOverrides = { ...state.siteOverrides, [cleanHost]: nextChoice };
       hosts = nextIsLight
@@ -2674,15 +2683,20 @@ function scheduleAutoSyncPinnedTabs() {
       if (chrome.storage.session && state.sessionOverrides[cleanHost]) {
         const nextSess = { ...state.sessionOverrides };
         delete nextSess[cleanHost];
+        latestSessionOverrides = nextSess;
         await chrome.storage.session.set({ [DARK_SESSION_OVERRIDES_KEY]: nextSess }).catch(() => {});
       }
       apiFetch('/v1/config', { method: 'PATCH', body: { dark_excluded: hosts } }).catch(() => {});
     } else if (chrome.storage.session) {
       const nextSess = { ...state.sessionOverrides, [cleanHost]: nextChoice };
+      latestSessionOverrides = nextSess;
       await chrome.storage.session.set({ [DARK_SESSION_OVERRIDES_KEY]: nextSess }).catch(() => {});
     }
     if (typeof tabId === 'number') {
-      chrome.tabs.sendMessage(tabId, { type: 'EDGIER_DARK_REAPPLY' }).catch(() => {});
+      chrome.tabs.sendMessage(tabId, {
+        type: 'EDGIER_DARK_REAPPLY',
+        sessionOverrides: latestSessionOverrides
+      }).catch(() => {});
     }
     return { ok: true, isLight: nextIsLight, hosts };
   }

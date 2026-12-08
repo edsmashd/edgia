@@ -81,13 +81,15 @@
         clearTimeout(videoStateTimer);
         videoStateTimer = null;
       }
-      if (immediate || clean === 'fullscreen') {
+      if (immediate) {
         flushVideoState(clean);
       } else {
+        // Debounce all playing/fullscreen transitions (400ms) so DWM fullscreen-exit
+        // swapchain transitions and feed scrolling never contend with IPC/QoS sweeps.
         videoStateTimer = setTimeout(() => {
           videoStateTimer = null;
           flushVideoState(clean);
-        }, 350);
+        }, 400);
       }
     };
     window.addEventListener('message', (ev) => {

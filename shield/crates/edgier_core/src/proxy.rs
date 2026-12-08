@@ -806,6 +806,9 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
         let conn = srv_builder.serve_connection_with_upgrades(io, svc);
         tokio::pin!(conn);
         let mut graceful_sent = false;
+        let mut graceful_armed = false;
+        let grace_sleep = tokio::time::sleep(Duration::from_secs(86400));
+        tokio::pin!(grace_sleep);
         loop {
             tokio::select! {
                 res = conn.as_mut() => {
@@ -814,7 +817,14 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
                     }
                     break;
                 }
-                _ = retire_notify.notified(), if !graceful_sent => {
+                _ = retire_notify.notified(), if !graceful_armed && !graceful_sent => {
+                    // Brief 25ms flush grace lets Hyper finish writing the .m3u8 response
+                    // HEADERS+DATA frames before emitting H2 GOAWAY so clients never see a
+                    // premature connection drain ahead of the playlist payload.
+                    graceful_armed = true;
+                    grace_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(25));
+                }
+                _ = &mut grace_sleep, if graceful_armed && !graceful_sent => {
                     graceful_sent = true;
                     // Clean H2 GOAWAY / H1 keep-alive close: lets every in-flight response finish
                     // with zero error while forcing the next segment/seek onto a fresh direct tunnel.
@@ -1934,15 +1944,10 @@ fn record_block_stat(state: &AppState, kind: BlockKind, host: &str, detail: &str
     state.push_event(event_kind, host, detail);
 }
 
-fn blocked_subresource_or_page(req: &Request<Incoming>, full_url: &str) -> Response<ProxyBody> {
+fn blocked_response_for_dest(dest: &str, full_url: &str) -> Response<ProxyBody> {
     let lower = full_url.to_ascii_lowercase();
-    let dest = req
-        .headers()
-        .get("sec-fetch-dest")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_pixel_or_img = dest == "image"
+    let dest_lower = dest.to_ascii_lowercase();
+    let is_pixel_or_img = dest_lower == "image"
         || lower.contains("/pixel")
         || lower.ends_with(".gif")
         || lower.ends_with(".png")
@@ -1953,6 +1958,15 @@ fn blocked_subresource_or_page(req: &Request<Incoming>, full_url: &str) -> Respo
             .header(http::header::CACHE_CONTROL, "no-store")
             .body(empty_body())
             .unwrap_or_else(|_| fallback_502())
+    } else if dest_lower == "iframe" {
+        // Return a clean empty HTML document for blocked third-party ad iframes instead of 403
+        // so ad-network retry loops never spam 403 console storms or error frames during playback.
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(http::header::CACHE_CONTROL, "no-store")
+            .body(empty_body())
+            .unwrap_or_else(|_| fallback_502())
     } else {
         simple_response(
             StatusCode::FORBIDDEN,
@@ -1960,6 +1974,15 @@ fn blocked_subresource_or_page(req: &Request<Incoming>, full_url: &str) -> Respo
             "Blocked by Edgia Shield",
         )
     }
+}
+
+fn blocked_subresource_or_page(req: &Request<Incoming>, full_url: &str) -> Response<ProxyBody> {
+    let dest = req
+        .headers()
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    blocked_response_for_dest(dest, full_url)
 }
 
 fn should_check_nrd(state: &AppState, host: &str, headers: Option<&HeaderMap>) -> bool {
@@ -2712,6 +2735,16 @@ mod tests {
             Some("https://example.com/video/123")
         ));
         assert!(is_distinct_media_host("cdn-media.storage.example.net", None));
+    }
+
+    #[test]
+    fn blocked_subresource_silences_ad_iframes_and_pixels() {
+        let img = blocked_response_for_dest("image", "https://ads.example/banner.png");
+        assert_eq!(img.status(), StatusCode::NO_CONTENT);
+        let ifr = blocked_response_for_dest("iframe", "https://ads.example/frame.html");
+        assert_eq!(ifr.status(), StatusCode::OK);
+        let doc = blocked_response_for_dest("document", "https://ads.example/landing");
+        assert_eq!(doc.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

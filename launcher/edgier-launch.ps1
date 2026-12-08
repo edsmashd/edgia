@@ -435,11 +435,9 @@ $edgeArgs += "--enable-features=$($features -join ',')"
 $disableFeatures = @(
     'msEdgeRoundedContainers',
     'msWindows11MicaTitlebar',
-    'TabHoverCardImages'
+    'TabHoverCardImages',
+    'BackgroundVideoTrackOptimization'
 )
-if ($AgentMode) {
-    $disableFeatures += 'BackgroundVideoTrackOptimization'
-}
 $edgeArgs += "--disable-features=$($disableFeatures -join ',')"
 if ($AgentMode) {
     $edgeArgs += '--remote-debugging-port=9222'
