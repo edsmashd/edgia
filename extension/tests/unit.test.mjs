@@ -30,7 +30,8 @@ import {
   isGoogleMeetCallUrl,
   isTrackerCookie,
   evaluateBackgroundInPrivateTab,
-  shouldPromptWindowIsolation
+  shouldPromptWindowIsolation,
+  shouldPrivateLockEngage
 } from '../background/service-worker.js';
 
 const require = createRequire(import.meta.url);
@@ -1822,4 +1823,130 @@ test('Video Stall Recovery: skips YouTube native MSE/DASH player and never force
   const schedIdx = src.indexOf('function scheduleStallRecovery');
   const schedSlice = src.slice(schedIdx, schedIdx + 1600);
   assert.equal(schedSlice.includes('findBufferedStallNudgeTarget'), false);
+});
+
+test('Private Session Lock is OFF by default and requires BOTH enabled=true and a configured PIN', () => {
+  assert.equal(shouldPrivateLockEngage(), false);
+  assert.equal(shouldPrivateLockEngage({ enabled: false, pinConfigured: false }), false);
+  assert.equal(shouldPrivateLockEngage({ enabled: true, pinConfigured: false }), false);
+  assert.equal(shouldPrivateLockEngage({ enabled: false, pinConfigured: true }), false);
+  assert.equal(shouldPrivateLockEngage({ enabled: true, pinConfigured: true }), true);
+});
+
+test('Fast-Start Video ABR: YouTube quality range preserves downward safety floor and hls.js leaves startLevel=-1', () => {
+  const { buildYouTubeQualityRange } = require('../content/video-quality-main.js');
+  const range = buildYouTubeQualityRange(['hd2160', 'hd1080', 'hd720', 'large', 'medium', 'small'], 1080);
+  assert.deepEqual(range, { min: 'medium', max: 'hd1080' });
+
+  const nodeFs = require('node:fs');
+  const src = nodeFs.readFileSync(require.resolve('../content/video-quality-main.js'), 'utf8');
+  assert.equal(src.includes('this.startLevel = bestIdx'), false);
+  assert.equal(src.includes('this.nextLevel = bestIdx'), false);
+  assert.equal(src.includes('this.nextAutoLevel = bestIdx'), true);
+});
+
+test('Zero-Clone YouTube Adblock: prunes /youtubei/v1/player in-place via resp.json() without cloning', async () => {
+  const nodeFs = require('node:fs');
+  const vm = require('node:vm');
+  const src = nodeFs.readFileSync(require.resolve('../content/youtube-adblock-main.js'), 'utf8');
+  let cloneCalls = 0;
+  const fakeResp = {
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) },
+    clone() { cloneCalls += 1; return fakeResp; },
+    async json() {
+      return { adPlacements: [{ id: 1 }], playerAds: [{ id: 2 }], videoDetails: { title: 'Clean' } };
+    },
+    async text() {
+      return JSON.stringify({ adPlacements: [{ id: 1 }], videoDetails: { title: 'Clean' } });
+    }
+  };
+  const sandbox = {
+    document: {
+      documentElement: { dataset: {} },
+      readyState: 'complete',
+      getElementById: () => null,
+      addEventListener: () => {}
+    },
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout: () => 0,
+    fetch: async () => fakeResp
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox);
+
+  const resp = await sandbox.fetch('https://www.youtube.com/youtubei/v1/player?key=abc');
+  const data = await resp.json();
+  assert.equal(cloneCalls, 0);
+  assert.equal(data.adPlacements, undefined);
+  assert.equal(data.playerAds, undefined);
+  assert.equal(data.videoDetails.title, 'Clean');
+});
+
+test('Nav-Guard Zero-Reflow Proof: clicking video/play controls performs ZERO getComputedStyle/getBoundingClientRect calls', () => {
+  const nodeFs = require('node:fs');
+  const vm = require('node:vm');
+  const src = nodeFs.readFileSync(require.resolve('../content/nav-guard-main.js'), 'utf8');
+  let reflowCalls = 0;
+  const listeners = new Map();
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = tag;
+    }
+    closest() { return null; }
+    getBoundingClientRect() { reflowCalls += 1; return { width: 100, height: 40 }; }
+    getAttribute() { return ''; }
+    hasAttribute() { return false; }
+  }
+  const fakeDoc = {
+    documentElement: { dataset: {} },
+    body: {},
+    activeElement: null,
+    addEventListener(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+    },
+    querySelectorAll: () => []
+  };
+  const sandbox = {
+    Element: FakeElement,
+    HTMLAnchorElement: { prototype: { click() {} } },
+    HTMLElement: { prototype: {} },
+    Location: { prototype: {} },
+    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    document: fakeDoc,
+    location: { href: 'https://www.youtube.com/watch?v=test', hostname: 'www.youtube.com', origin: 'https://www.youtube.com' },
+    navigator: {},
+    innerWidth: 1920,
+    innerHeight: 1080,
+    getComputedStyle() { reflowCalls += 1; return {}; },
+    open: () => null,
+    postMessage: () => {},
+    addEventListener: () => {},
+    URL,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    JSON,
+    setTimeout,
+    clearTimeout
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox);
+
+  const videoEl = new FakeElement('VIDEO');
+  for (const evtName of ['pointerdown', 'mousedown', 'click']) {
+    for (const fn of listeners.get(evtName) || []) {
+      fn({ isTrusted: true, type: evtName, button: 0, target: videoEl });
+    }
+  }
+  assert.equal(reflowCalls, 0, `expected 0 forced reflows on video click, got ${reflowCalls}`);
 });

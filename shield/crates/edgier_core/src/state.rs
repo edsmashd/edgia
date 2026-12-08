@@ -15,7 +15,7 @@ use crate::vault::VaultManager;
 use chrono::Utc;
 use std::collections::VecDeque;
 use std::fs;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -54,6 +54,7 @@ pub struct AppState {
     pub media_accel: Arc<MediaAccelerator>,
     pub media_dl: Arc<MediaDownloader>,
     pub meet_priority_active: AtomicBool,
+    pub video_qos_mode: AtomicU8,
     pub agent: crate::agent::AgentBridgeState,
     pub accounts: crate::accounts::AccountManager,
     pub updater: crate::updater::UpdateManager,
@@ -109,6 +110,7 @@ impl AppState {
             media_accel,
             media_dl,
             meet_priority_active: AtomicBool::new(false),
+            video_qos_mode: AtomicU8::new(0),
             agent: crate::agent::AgentBridgeState::new(),
             accounts,
             updater,
@@ -226,6 +228,15 @@ impl AppState {
             if let Some(socks_opt) = patch.socks_upstream {
                 cfg.socks_upstream = socks_opt.filter(|s| !s.trim().is_empty());
             }
+            if let Some(lock_en) = patch.pin_lock_enabled {
+                if lock_en && cfg.pin_hash_phc.is_none() {
+                    anyhow::bail!("cannot enable private lock before setting a PIN");
+                }
+                if !lock_en && cfg.pin_hash_phc.is_some() && cfg.pin_lock_enabled {
+                    anyhow::bail!("use /v1/pin/disable with current PIN to disable private lock");
+                }
+                cfg.pin_lock_enabled = lock_en;
+            }
             if let Some(idle) = patch.pin_idle_seconds {
                 if idle < 10 {
                     anyhow::bail!("pin_idle_seconds must be >= 10");
@@ -283,6 +294,21 @@ impl AppState {
             let mut guard = self.config.write().expect("config lock poisoned");
             let mut cfg = (**guard).clone();
             cfg.pin_hash_phc = Some(phc);
+            cfg.pin_lock_enabled = true;
+            *guard = Arc::new(cfg.clone());
+            cfg
+        };
+        let bytes = serde_json::to_vec_pretty(&updated)?;
+        atomic_write(&self.paths.config_path(), &bytes)?;
+        Ok(())
+    }
+
+    pub fn clear_pin_and_disable(&self) -> anyhow::Result<()> {
+        let updated = {
+            let mut guard = self.config.write().expect("config lock poisoned");
+            let mut cfg = (**guard).clone();
+            cfg.pin_hash_phc = None;
+            cfg.pin_lock_enabled = false;
             *guard = Arc::new(cfg.clone());
             cfg
         };

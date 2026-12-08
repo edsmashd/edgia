@@ -6,7 +6,7 @@ param(
     [switch]$AgentMode,
     [string]$SocksProxy = '',
     [string]$ProfileDir = (Join-Path $env:LOCALAPPDATA 'Edgier\profile'),
-    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
+    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;video.twimg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
     [int]$ProxyPort = 18420,
     [int]$ApiPort = 18421,
     [switch]$StartupBoost,
@@ -431,14 +431,16 @@ $edgeArgs = @(
     "--proxy-bypass-list=`"$BypassList`""
     "--load-extension=`"$loadExtValue`""
 )
-$features = @('PlatformHEVCDecoderSupport')
+$features = @('PlatformHEVCDecoderSupport', 'ParallelDownloading')
 $edgeArgs += "--enable-features=$($features -join ',')"
 $disableFeatures = @(
-    'BackgroundVideoTrackOptimization',
     'msEdgeRoundedContainers',
     'msWindows11MicaTitlebar',
     'TabHoverCardImages'
 )
+if ($AgentMode) {
+    $disableFeatures += 'BackgroundVideoTrackOptimization'
+}
 $edgeArgs += "--disable-features=$($disableFeatures -join ',')"
 if ($AgentMode) {
     $edgeArgs += '--remote-debugging-port=9222'

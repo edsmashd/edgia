@@ -60,4 +60,24 @@
       }
     });
   }
+
+  // Forward Active-Video / Fullscreen state from MAIN world to Service Worker -> native Win32 QoS daemon
+  if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+    let lastSentState = 'idle';
+    const reportVideoState = (nextState) => {
+      const clean = nextState === 'fullscreen' || nextState === 'playing' ? nextState : 'idle';
+      if (clean === lastSentState) return;
+      lastSentState = clean;
+      try {
+        chrome.runtime.sendMessage({ type: 'EDGIER_VIDEO_STATE_UPDATE', state: clean }, () => {
+          void chrome.runtime?.lastError;
+        });
+      } catch {}
+    };
+    window.addEventListener('message', (ev) => {
+      if (ev.source !== window || !ev.data || ev.data.type !== 'EDGIER_VIDEO_STATE') return;
+      reportVideoState(ev.data.state);
+    });
+    window.addEventListener('pagehide', () => reportVideoState('idle'), { passive: true });
+  }
 })();

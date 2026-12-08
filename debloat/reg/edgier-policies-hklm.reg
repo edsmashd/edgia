@@ -51,8 +51,17 @@ Windows Registry Editor Version 5.00
 "NewTabPageBingChatEnabled"=dword:00000000
 "NewTabPagePrerenderEnabled"=dword:00000000
 "ShowDownloadsToolbarButton"=dword:00000001
+"AudioProcessHighPriorityEnabled"=dword:00000001
+"HardwareAccelerationModeEnabled"=dword:00000001
+"NetworkPredictionOptions"=dword:00000000
+"QuicAllowed"=dword:00000001
+"BuiltInDnsClientEnabled"=dword:00000001
+"IntensiveWakeUpThrottlingEnabled"=dword:00000001
 
 [HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallAllowlist]
 "1"="ednpmdiblmigkopkilpfnmmokcdpeiin"
 "2"="pijldokhmiahkjjkamcikbjacejpeaan"
 "3"="hiifmojjgnjlohnojnlmjpecnejhdkgp"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Edge\SleepingTabsBlockedForUrls]
+"1"="meet.google.com"

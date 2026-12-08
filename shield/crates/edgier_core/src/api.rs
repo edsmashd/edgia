@@ -57,8 +57,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/rules/zap/{id}", delete(delete_zap_rule))
         .route("/v1/rules/lists/status", get(get_filter_lists_status))
         .route("/v1/rules/lists/update", post(post_filter_lists_update))
+        .route("/v1/pin/status", get(get_pin_status))
         .route("/v1/pin/set", post(post_pin_set))
         .route("/v1/pin/verify", post(post_pin_verify))
+        .route("/v1/pin/disable", post(post_pin_disable))
         .route("/v1/vault/status", get(get_vault_status))
         .route("/v1/vault/init", post(post_vault_init))
         .route("/v1/vault/unlock", post(post_vault_unlock))
@@ -79,6 +81,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/media/download", post(post_media_download))
         .route("/v1/media/downloads", get(get_media_downloads))
         .route("/v1/qos/meet", post(post_qos_meet))
+        .route("/v1/qos/video", post(post_qos_video))
         .route("/v1/nav/classify", post(post_nav_classify))
         .route("/v1/preconnect", post(post_preconnect))
         .route("/v1/system/startup", get(get_system_startup).patch(patch_system_startup))
@@ -429,21 +432,54 @@ fn form_urlencoded_to_json(body: &[u8]) -> serde_json::Value {
 #[derive(Deserialize)]
 struct PinPayload {
     pin: String,
+    #[serde(default)]
+    current_pin: Option<String>,
+}
+
+async fn get_pin_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().expect("config lock poisoned");
+    let configured = cfg.pin_hash_phc.is_some();
+    let enabled = cfg.pin_lock_enabled && configured;
+    Json(json!({
+        "ok": true,
+        "enabled": enabled,
+        "configured": configured,
+        "idle_seconds": cfg.pin_idle_seconds,
+        "lock_on_minimize": cfg.pin_lock_on_minimize
+    }))
 }
 
 async fn post_pin_set(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PinPayload>,
 ) -> Response {
-    if payload.pin.trim().is_empty() {
+    if payload.pin.trim().len() < 4 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "pin cannot be empty" })),
+            Json(json!({ "ok": false, "error": "PIN must be at least 4 characters" })),
         )
             .into_response();
     }
+    let existing = {
+        let cfg = state.config.read().expect("config lock poisoned");
+        if cfg.pin_lock_enabled {
+            cfg.pin_hash_phc.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(existing_phc) = existing {
+        let cur = payload.current_pin.as_deref().unwrap_or("");
+        if cur.is_empty() || !verify_pin(cur, &existing_phc) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Current PIN required to change PIN" })),
+            )
+                .into_response();
+        }
+    }
     match hash_pin(&payload.pin).and_then(|phc| state.set_pin_hash(phc)) {
-        Ok(()) => Json(json!({ "ok": true, "configured": true })).into_response(),
+        Ok(()) => Json(json!({ "ok": true, "configured": true, "enabled": true })).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": err.to_string() })),
@@ -462,11 +498,39 @@ async fn post_pin_verify(
         .expect("config lock poisoned")
         .pin_hash_phc
         .clone();
+    let configured = phc.is_some();
     let valid = phc
         .as_deref()
         .map(|hash| verify_pin(&payload.pin, hash))
         .unwrap_or(false);
-    Json(json!({ "ok": true, "valid": valid })).into_response()
+    Json(json!({ "ok": true, "valid": valid, "configured": configured })).into_response()
+}
+
+async fn post_pin_disable(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PinPayload>,
+) -> Response {
+    let existing = {
+        let cfg = state.config.read().expect("config lock poisoned");
+        cfg.pin_hash_phc.clone()
+    };
+    if let Some(existing_phc) = existing {
+        if payload.pin.is_empty() || !verify_pin(&payload.pin, &existing_phc) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Invalid PIN" })),
+            )
+                .into_response();
+        }
+    }
+    match state.clear_pin_and_disable() {
+        Ok(()) => Json(json!({ "ok": true, "enabled": false, "configured": false })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_vault_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -676,15 +740,7 @@ async fn post_qos_meet(
         state.notify_stats();
     }
 
-    let is_isolated_test = std::env::var("EDGIER_DATA_DIR")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
-    if !is_isolated_test {
-        let active = payload.active;
-        tokio::spawn(async move {
-            boost_edgier_browser_priority(active).await;
-        });
-    }
+    crate::win_qos::trigger_qos_sweep_async(&state);
 
     Json(json!({
         "ok": true,
@@ -694,11 +750,45 @@ async fn post_qos_meet(
 }
 
 #[derive(Deserialize)]
+struct VideoQosPayload {
+    state: String,
+}
+
+async fn post_qos_video(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<VideoQosPayload>,
+) -> Response {
+    let mode = crate::win_qos::VideoQosMode::parse_str(&payload.state);
+    let prev = state
+        .video_qos_mode
+        .swap(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    if prev != mode as u8 {
+        crate::win_qos::trigger_qos_sweep_async(&state);
+    }
+    Json(json!({
+        "ok": true,
+        "video_qos_state": mode.as_str()
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
 struct PreconnectPayload {
     urls: Vec<String>,
 }
 
-async fn post_preconnect(Json(payload): Json<PreconnectPayload>) -> Response {
+async fn post_preconnect(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PreconnectPayload>,
+) -> Response {
+    if crate::win_qos::is_high_priority_session(&state) {
+        return Json(json!({
+            "ok": true,
+            "count": 0,
+            "deferred": true
+        }))
+        .into_response();
+    }
     let count = crate::proxy::spawn_preconnect_urls(payload.urls);
     Json(json!({
         "ok": true,
@@ -706,23 +796,6 @@ async fn post_preconnect(Json(payload): Json<PreconnectPayload>) -> Response {
     }))
     .into_response()
 }
-
-#[cfg(windows)]
-async fn boost_edgier_browser_priority(active: bool) {
-    // Always keep Edgia's core browser, GPU compositor/decoder, and audio service at AboveNormal
-    // so heavy background CPU workloads (e.g. Blender/FFmpeg/Python) never starve video decode or audio.
-    let renderer_prio = if active { "AboveNormal" } else { "Normal" };
-    let script = format!(
-        "$procs = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*Edgier*profile*' }}; foreach ($p in $procs) {{ try {{ $cl = [string]$p.CommandLine; $isCore = ($cl -notmatch '--type=') -or ($cl -match '--type=gpu-process') -or ($cl -match 'audio\\.mojom\\.AudioService'); $target = if ($isCore) {{ 'AboveNormal' }} else {{ '{renderer_prio}' }}; (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue).PriorityClass = $target }} catch {{}} }}"
-    );
-    let _ = tokio::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .output()
-        .await;
-}
-
-#[cfg(not(windows))]
-async fn boost_edgier_browser_priority(_active: bool) {}
 
 fn is_system_registry_allowed(state: &AppState) -> bool {
     if cfg!(test) {

@@ -835,18 +835,17 @@
 
   function splitProtectedSegments(value) {
     const segments = [];
+    const lowerVal = value.toLowerCase();
     let i = 0;
-    let buf = '';
+    let bufStart = 0;
     const n = value.length;
 
     while (i < n) {
-      const lowerSlice = value.slice(i).toLowerCase();
-      const isUrl = lowerSlice.startsWith('url(');
-      const isVar = lowerSlice.startsWith('var(');
+      const isUrl = lowerVal.startsWith('url(', i);
+      const isVar = !isUrl && lowerVal.startsWith('var(', i);
       if (isUrl || isVar) {
-        if (buf) {
-          segments.push({ protected: false, text: buf });
-          buf = '';
+        if (i > bufStart) {
+          segments.push({ protected: false, text: value.slice(bufStart, i) });
         }
         let depth = 0;
         let j = i;
@@ -868,15 +867,14 @@
           }
           j++;
         }
-        const slice = value.slice(i, j);
-        segments.push({ protected: isUrl ? 'url' : 'var', text: slice });
+        segments.push({ protected: isUrl ? 'url' : 'var', text: value.slice(i, j) });
         i = j;
+        bufStart = j;
         continue;
       }
-      buf += value[i];
       i++;
     }
-    if (buf) segments.push({ protected: false, text: buf });
+    if (n > bufStart) segments.push({ protected: false, text: value.slice(bufStart, n) });
     return segments;
   }
 

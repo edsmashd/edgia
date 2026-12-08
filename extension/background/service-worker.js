@@ -3,7 +3,13 @@ import {
   bootstrapFromNativeHost,
   getBridgeState
 } from '../shared/bridge.js';
-import { verifyPin } from '../shared/pin-crypto.js';
+import {
+  verifyPin,
+  setPin,
+  hasPinConfigured,
+  hasOfflinePinConfigured,
+  disablePinWithVerification
+} from '../shared/pin-crypto.js';
 import {
   normalizeSiteKey,
   resolveSiteLevel,
@@ -568,12 +574,44 @@ async function handleInPrivateNewTabDecision({ targetTabId, openerTabId, sourceU
   }
 }
 
+/**
+ * Pure gate: Private Session Lock can NEVER activate unless locking is explicitly
+ * enabled AND a PIN has actually been configured. Defaults to OFF (false).
+ */
+export function shouldPrivateLockEngage({ enabled = false, pinConfigured = false } = {}) {
+  return enabled === true && pinConfigured === true;
+}
+
 let googleConfigCache = null;
 let hasRestoredForWindowSession = false;
 let pinConfigCache = {
+  enabled: false,
   idleSeconds: 120,
   lockOnMinimize: true
 };
+
+async function isPrivateLockActive() {
+  if (pinConfigCache.enabled !== true) return false;
+  const configured = await hasPinConfigured();
+  return shouldPrivateLockEngage({ enabled: pinConfigCache.enabled, pinConfigured: configured });
+}
+
+async function unlockAllPrivateWindows() {
+  lockedWindows.clear();
+  await persistPrivateWindowSets();
+  try {
+    const windows = await chrome.windows.getAll({ populate: true });
+    for (const win of windows) {
+      if (!win.incognito && !markedPrivateWindows.has(win.id)) continue;
+      for (const tab of win.tabs || []) {
+        if (!tab.id) continue;
+        chrome.tabs.sendMessage(tab.id, { type: 'EDGIER_UNLOCK_PRIVATE' }).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore transient tab/window errors
+  }
+}
 
 async function loadRuntimeCaches() {
   try {
@@ -587,12 +625,13 @@ async function loadRuntimeCaches() {
       services: {},
       customHosts: {}
     };
-    if (local.edgier_pin_config) {
-      pinConfigCache = {
-        idleSeconds: Math.max(15, Number(local.edgier_pin_config.idleSeconds) || 120),
-        lockOnMinimize: local.edgier_pin_config.lockOnMinimize !== false
-      };
-    }
+    const rawPinCfg = local.edgier_pin_config || {};
+    const offlineConfigured = await hasOfflinePinConfigured();
+    pinConfigCache = {
+      enabled: rawPinCfg.enabled === true && offlineConfigured,
+      idleSeconds: Math.max(15, Number(rawPinCfg.idleSeconds) || 120),
+      lockOnMinimize: rawPinCfg.lockOnMinimize !== false
+    };
     const sess = await chrome.storage.session.get([
       'edgier_marked_private_windows',
       'edgier_locked_windows'
@@ -602,8 +641,12 @@ async function loadRuntimeCaches() {
       if (typeof id === 'number') markedPrivateWindows.add(id);
     }
     lockedWindows.clear();
-    for (const id of sess.edgier_locked_windows || []) {
-      if (typeof id === 'number') lockedWindows.add(id);
+    if (pinConfigCache.enabled) {
+      for (const id of sess.edgier_locked_windows || []) {
+        if (typeof id === 'number') lockedWindows.add(id);
+      }
+    } else if (Array.isArray(sess.edgier_locked_windows) && sess.edgier_locked_windows.length > 0) {
+      await unlockAllPrivateWindows();
     }
     // Clear any stale local flag left over from a prior browser session (session storage resets on restart)
     if (chrome.storage?.local?.set) {
@@ -645,6 +688,7 @@ async function isWindowPrivate(winId) {
 }
 
 async function lockPrivateWindow(winId) {
+  if (!(await isPrivateLockActive())) return 0;
   if (typeof winId !== 'number' || winId < 0) return 0;
   let win;
   try {
@@ -674,6 +718,7 @@ async function lockPrivateWindow(winId) {
 }
 
 async function lockAllPrivateWindows() {
+  if (!(await isPrivateLockActive())) return 0;
   let total = 0;
   try {
     const windows = await chrome.windows.getAll({ populate: false });
@@ -894,6 +939,28 @@ async function refreshActionBadge(force = false) {
 
 let meetQosActive = false;
 let meetManualForce = null; // null = auto, true/false = manual override
+const activeVideoTabs = new Map(); // tabId -> 'playing' | 'fullscreen'
+let lastReportedVideoQosState = 'idle';
+
+function getAggregateVideoState() {
+  let hasPlaying = false;
+  for (const st of activeVideoTabs.values()) {
+    if (st === 'fullscreen') return 'fullscreen';
+    if (st === 'playing') hasPlaying = true;
+  }
+  return hasPlaying ? 'playing' : 'idle';
+}
+
+function syncVideoQosState() {
+  const agg = getAggregateVideoState();
+  if (agg === lastReportedVideoQosState) return;
+  lastReportedVideoQosState = agg;
+  apiFetch('/v1/qos/video', {
+    method: 'POST',
+    body: { state: agg },
+    timeoutMs: 1200
+  }).catch(() => {});
+}
 
 async function applyMeetQos(active, sleepOthersOnEnter = false) {
   meetQosActive = Boolean(active);
@@ -1366,6 +1433,9 @@ function scheduleAutoSyncPinnedTabs() {
       recentDetachedTabs.delete(tabId);
       eagerPreloadedPinnedTabIds.delete(tabId);
       pinnedTabLastWakeAt.delete(tabId);
+      if (activeVideoTabs.delete(tabId)) {
+        syncVideoQosState();
+      }
       if (meetQosActive) {
         setTimeout(() => syncMeetPriorityState(), 200);
       }
@@ -1540,7 +1610,10 @@ function scheduleAutoSyncPinnedTabs() {
     });
   }
 
-  setInterval(() => refreshActionBadge(), 20000);
+  setInterval(() => {
+    if (getAggregateVideoState() === 'fullscreen') return;
+    refreshActionBadge();
+  }, 20000);
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
@@ -1555,9 +1628,13 @@ function scheduleAutoSyncPinnedTabs() {
     if (changes.edgier_pin_config) {
       const val = changes.edgier_pin_config.newValue || {};
       pinConfigCache = {
+        enabled: val.enabled === true,
         idleSeconds: Math.max(15, Number(val.idleSeconds) || 120),
         lockOnMinimize: val.lockOnMinimize !== false
       };
+      if (!pinConfigCache.enabled && lockedWindows.size > 0) {
+        unlockAllPrivateWindows().catch(() => {});
+      }
       if (chrome.idle?.setDetectionInterval) {
         chrome.idle.setDetectionInterval(pinConfigCache.idleSeconds);
       }
@@ -1588,7 +1665,8 @@ function scheduleAutoSyncPinnedTabs() {
 
   if (chrome.windows?.onFocusChanged) {
     chrome.windows.onFocusChanged?.addListener(async () => {
-      if (!pinConfigCache.lockOnMinimize) return;
+      if (!pinConfigCache.enabled || !pinConfigCache.lockOnMinimize) return;
+      if (!(await isPrivateLockActive())) return;
       try {
         const windows = await chrome.windows.getAll({ populate: false });
         for (const win of windows) {
@@ -1650,6 +1728,7 @@ function scheduleAutoSyncPinnedTabs() {
 
   if (chrome.idle?.onStateChanged) {
     chrome.idle.onStateChanged.addListener(async (state) => {
+      if (!pinConfigCache.enabled) return;
       if (state === 'idle' || state === 'locked') {
         await lockAllPrivateWindows();
       }
@@ -1676,8 +1755,132 @@ function scheduleAutoSyncPinnedTabs() {
           const winId = sender?.tab?.windowId;
           const tabIncognito = Boolean(sender?.tab?.incognito);
           const winPrivate = tabIncognito || (typeof winId === 'number' && markedPrivateWindows.has(winId));
-          const isLocked = winPrivate && typeof winId === 'number' && lockedWindows.has(winId);
-          sendResponse({ isPrivate: winPrivate, isLocked });
+          const lockActive = await isPrivateLockActive();
+          if (!lockActive && typeof winId === 'number' && lockedWindows.has(winId)) {
+            lockedWindows.delete(winId);
+            await persistPrivateWindowSets();
+          }
+          const isLocked = lockActive && winPrivate && typeof winId === 'number' && lockedWindows.has(winId);
+          sendResponse({ isPrivate: winPrivate, isLocked, lockEnabled: lockActive });
+          return;
+        }
+        case 'EDGIER_GET_PRIVATE_LOCK_STATE': {
+          const pinConfigured = await hasPinConfigured();
+          const enabled = shouldPrivateLockEngage({ enabled: pinConfigCache.enabled, pinConfigured });
+          sendResponse({
+            ok: true,
+            enabled,
+            pinConfigured,
+            idleSeconds: pinConfigCache.idleSeconds,
+            lockOnMinimize: pinConfigCache.lockOnMinimize
+          });
+          return;
+        }
+        case 'EDGIER_ENABLE_PRIVATE_LOCK': {
+          const pin = String(msg.pin || '');
+          const res = await setPin(pin);
+          if (!res.ok) {
+            sendResponse({ ok: false, error: res.error || 'Failed to save PIN.' });
+            return;
+          }
+          const nextIdle = Math.max(15, Number(msg.idleSeconds) || pinConfigCache.idleSeconds || 120);
+          const nextMinimize = typeof msg.lockOnMinimize === 'boolean'
+            ? msg.lockOnMinimize
+            : pinConfigCache.lockOnMinimize;
+          pinConfigCache = {
+            enabled: true,
+            idleSeconds: nextIdle,
+            lockOnMinimize: nextMinimize
+          };
+          await chrome.storage.local.set({ edgier_pin_config: pinConfigCache });
+          if (chrome.idle?.setDetectionInterval) {
+            chrome.idle.setDetectionInterval(nextIdle);
+          }
+          await apiFetch('/v1/config', {
+            method: 'PATCH',
+            body: {
+              pin_idle_seconds: nextIdle,
+              pin_lock_on_minimize: nextMinimize
+            }
+          }).catch(() => {});
+          sendResponse({
+            ok: true,
+            enabled: true,
+            pinConfigured: true,
+            shieldSynced: Boolean(res.shieldSynced),
+            idleSeconds: nextIdle,
+            lockOnMinimize: nextMinimize
+          });
+          return;
+        }
+        case 'EDGIER_DISABLE_PRIVATE_LOCK': {
+          const pin = String(msg.pin || '');
+          const res = await disablePinWithVerification(pin);
+          if (!res.ok) {
+            sendResponse({ ok: false, error: res.error || 'Incorrect PIN.' });
+            return;
+          }
+          pinConfigCache = {
+            ...pinConfigCache,
+            enabled: false
+          };
+          await chrome.storage.local.set({ edgier_pin_config: pinConfigCache });
+          await unlockAllPrivateWindows();
+          sendResponse({
+            ok: true,
+            enabled: false,
+            pinConfigured: false,
+            shieldSynced: Boolean(res.shieldSynced)
+          });
+          return;
+        }
+        case 'EDGIER_CHANGE_PRIVATE_PIN': {
+          const currentPin = String(msg.currentPin || '');
+          const newPin = String(msg.newPin || '');
+          if (newPin.length < 4) {
+            sendResponse({ ok: false, error: 'New PIN must be at least 4 characters.' });
+            return;
+          }
+          const check = await verifyPin(currentPin);
+          if (!check.valid) {
+            sendResponse({ ok: false, error: 'Current PIN is incorrect.' });
+            return;
+          }
+          const res = await setPin(newPin, currentPin);
+          if (!res.ok) {
+            sendResponse({ ok: false, error: res.error || 'Could not update PIN.' });
+            return;
+          }
+          sendResponse({ ok: true, shieldSynced: Boolean(res.shieldSynced) });
+          return;
+        }
+        case 'EDGIER_UPDATE_PRIVATE_LOCK_SETTINGS': {
+          const nextIdle = Math.max(15, Number(msg.idleSeconds) || pinConfigCache.idleSeconds || 120);
+          const nextMinimize = typeof msg.lockOnMinimize === 'boolean'
+            ? msg.lockOnMinimize
+            : pinConfigCache.lockOnMinimize;
+          pinConfigCache = {
+            ...pinConfigCache,
+            idleSeconds: nextIdle,
+            lockOnMinimize: nextMinimize
+          };
+          await chrome.storage.local.set({ edgier_pin_config: pinConfigCache });
+          if (chrome.idle?.setDetectionInterval) {
+            chrome.idle.setDetectionInterval(nextIdle);
+          }
+          await apiFetch('/v1/config', {
+            method: 'PATCH',
+            body: {
+              pin_idle_seconds: nextIdle,
+              pin_lock_on_minimize: nextMinimize
+            }
+          }).catch(() => {});
+          sendResponse({
+            ok: true,
+            enabled: pinConfigCache.enabled,
+            idleSeconds: nextIdle,
+            lockOnMinimize: nextMinimize
+          });
           return;
         }
         case 'EDGIER_GET_WINDOW_PRIVATE_STATE': {
@@ -1736,11 +1939,21 @@ function scheduleAutoSyncPinnedTabs() {
           return;
         }
         case 'EDGIER_LOCK_PRIVATE_NOW': {
+          if (!(await isPrivateLockActive())) {
+            sendResponse({
+              ok: false,
+              lockedCount: 0,
+              disabled: true,
+              error: 'Enable InPrivate PIN Lock and set a PIN first.'
+            });
+            return;
+          }
           let lockedCount = 0;
-          if (typeof msg.windowId === 'number') {
-            const priv = await isWindowPrivate(msg.windowId);
+          const reqWinId = typeof msg.windowId === 'number' ? msg.windowId : sender?.tab?.windowId;
+          if (typeof reqWinId === 'number') {
+            const priv = await isWindowPrivate(reqWinId);
             if (priv) {
-              lockedCount = await lockPrivateWindow(msg.windowId);
+              lockedCount = await lockPrivateWindow(reqWinId);
             } else {
               lockedCount = await lockAllPrivateWindows();
             }
@@ -1881,6 +2094,19 @@ function scheduleAutoSyncPinnedTabs() {
           const tab = msg.tabId ? await chrome.tabs.get(msg.tabId) : sender?.tab;
           const sliceCount = await captureFullPageTab(tab);
           sendResponse({ ok: true, sliceCount });
+          return;
+        }
+        case 'EDGIER_VIDEO_STATE_UPDATE': {
+          const tabId = sender?.tab?.id;
+          if (typeof tabId === 'number') {
+            if (msg.state === 'fullscreen' || msg.state === 'playing') {
+              activeVideoTabs.set(tabId, msg.state);
+            } else {
+              activeVideoTabs.delete(tabId);
+            }
+            syncVideoQosState();
+          }
+          sendResponse({ ok: true, aggregate: getAggregateVideoState() });
           return;
         }
         case 'EDGIER_GET_MEET_QOS': {

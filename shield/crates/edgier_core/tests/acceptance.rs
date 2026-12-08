@@ -688,6 +688,19 @@ async fn live_http_and_https_mitm_proxy_and_control_api_round_trip() {
     assert!(stats_json["shadow_scripts_stripped"].as_u64().unwrap() >= 2);
     assert!(stats_json["quarantined_total"].as_u64().unwrap() >= 1);
 
+    let (pin_st0, pin_body0) = send_api(
+        api_addr,
+        Method::GET,
+        "/v1/pin/status",
+        Some(&state.auth_token),
+        None,
+    )
+    .await;
+    assert_eq!(pin_st0, StatusCode::OK);
+    let pin_json0: serde_json::Value = serde_json::from_slice(&pin_body0).unwrap();
+    assert_eq!(pin_json0["enabled"], false);
+    assert_eq!(pin_json0["configured"], false);
+
     let (pin_set_st, _) = send_api(
         api_addr,
         Method::POST,
@@ -697,6 +710,17 @@ async fn live_http_and_https_mitm_proxy_and_control_api_round_trip() {
     )
     .await;
     assert_eq!(pin_set_st, StatusCode::OK);
+
+    // Changing an active PIN without current_pin must be rejected (403)
+    let (pin_change_denied, _) = send_api(
+        api_addr,
+        Method::POST,
+        "/v1/pin/set",
+        Some(&state.auth_token),
+        Some(r#"{"pin":"9999"}"#.to_string()),
+    )
+    .await;
+    assert_eq!(pin_change_denied, StatusCode::FORBIDDEN);
 
     let (pin_ok_st, pin_ok_body) = send_api(
         api_addr,
@@ -724,6 +748,45 @@ async fn live_http_and_https_mitm_proxy_and_control_api_round_trip() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&pin_bad_body).unwrap()["valid"],
         false
+    );
+
+    // Disabling with wrong PIN must fail (403); right PIN disables and clears PIN cleanly (200)
+    let (pin_dis_bad, _) = send_api(
+        api_addr,
+        Method::POST,
+        "/v1/pin/disable",
+        Some(&state.auth_token),
+        Some(r#"{"pin":"0000"}"#.to_string()),
+    )
+    .await;
+    assert_eq!(pin_dis_bad, StatusCode::FORBIDDEN);
+
+    let (pin_dis_ok, pin_dis_body) = send_api(
+        api_addr,
+        Method::POST,
+        "/v1/pin/disable",
+        Some(&state.auth_token),
+        Some(r#"{"pin":"2468"}"#.to_string()),
+    )
+    .await;
+    assert_eq!(pin_dis_ok, StatusCode::OK);
+    let pin_dis_json: serde_json::Value = serde_json::from_slice(&pin_dis_body).unwrap();
+    assert_eq!(pin_dis_json["enabled"], false);
+    assert_eq!(pin_dis_json["configured"], false);
+
+    // Verify /v1/qos/video endpoint transitions cleanly
+    let (vid_qos_st, vid_qos_body) = send_api(
+        api_addr,
+        Method::POST,
+        "/v1/qos/video",
+        Some(&state.auth_token),
+        Some(r#"{"state":"fullscreen"}"#.to_string()),
+    )
+    .await;
+    assert_eq!(vid_qos_st, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&vid_qos_body).unwrap()["video_qos_state"],
+        "fullscreen"
     );
 
     // Cleanup env & background tasks.

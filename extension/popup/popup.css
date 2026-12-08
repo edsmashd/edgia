@@ -605,4 +605,37 @@ input:focus {
 .account-pill-btn:hover {
   background: rgba(76, 194, 255, 0.22);
 }
+.pin-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-subtle);
+}
+.pin-inline-hint {
+  font-size: 11px;
+  color: var(--text-sec);
+  line-height: 1.32;
+}
+.pin-inline-form input {
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  border-bottom-color: rgba(255, 255, 255, 0.3);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.pin-inline-form input:focus {
+  border-bottom-color: var(--accent);
+}
+.pin-inline-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
 .hidden { display: none !important; }

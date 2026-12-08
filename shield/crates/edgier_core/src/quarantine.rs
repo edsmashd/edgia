@@ -276,11 +276,17 @@ fn persist_rdap_cache(
     domain: &str,
     reg_ts: i64,
 ) {
-    if let Ok(mut guard) = rdap_cache.write() {
+    // Drop the global RwLock BEFORE performing synchronous disk I/O so Tokio
+    // workers reading RDAP cache entries are never blocked on filesystem flushes.
+    let serialized = {
+        let Ok(mut guard) = rdap_cache.write() else {
+            return;
+        };
         guard.insert(domain.to_string(), reg_ts);
-        if let Ok(json) = serde_json::to_vec_pretty(&*guard) {
-            let _ = atomic_write(rdap_cache_path, &json);
-        }
+        serde_json::to_vec_pretty(&*guard).ok()
+    };
+    if let Some(json) = serialized {
+        let _ = atomic_write(rdap_cache_path, &json);
     }
 }
 

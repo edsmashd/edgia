@@ -29,6 +29,8 @@ pub struct TlsCa {
     ca_cert: Certificate,
     ca_key: KeyPair,
     ca_der: CertificateDer<'static>,
+    shared_leaf_key: KeyPair,
+    shared_signing_key: Arc<dyn rustls::sign::SigningKey>,
     pub ca_spki_b64: String,
     pub ca_trusted: bool,
     leaf_cache: Cache<String, Arc<CertifiedKey>>,
@@ -112,6 +114,12 @@ impl TlsCa {
             atomic_write(&spki_path, ca_spki_b64.as_bytes())?;
         }
 
+        let shared_leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let shared_pkcs8 = PrivatePkcs8KeyDer::from(shared_leaf_key.serialize_der());
+        let shared_signing_key =
+            rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(shared_pkcs8))
+                .map_err(|e| anyhow::anyhow!("failed to build shared leaf signing key: {e:?}"))?;
+
         let ca_trusted = detect_ca_trusted(ca_der.as_ref());
         let leaf_cache = Cache::builder()
             .max_capacity(2048)
@@ -126,6 +134,8 @@ impl TlsCa {
             ca_cert,
             ca_key,
             ca_der,
+            shared_leaf_key,
+            shared_signing_key,
             ca_spki_b64,
             ca_trusted,
             leaf_cache,
@@ -139,71 +149,71 @@ impl TlsCa {
 
     pub fn get_or_create_leaf(&self, raw_host: &str) -> anyhow::Result<Arc<CertifiedKey>> {
         let host = normalize_cert_host(raw_host);
-        if let Some(cached) = self.leaf_cache.get(&host) {
-            return Ok(cached);
-        }
+        self.leaf_cache
+            .try_get_with(host.clone(), || -> anyhow::Result<Arc<CertifiedKey>> {
+                let mut params = CertificateParams::new(Vec::new())?;
+                params.is_ca = IsCa::NoCa;
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+                params.key_usages = vec![
+                    KeyUsagePurpose::DigitalSignature,
+                    KeyUsagePurpose::KeyEncipherment,
+                ];
+                params
+                    .distinguished_name
+                    .push(DnType::CommonName, host.clone());
 
-        let mut params = CertificateParams::new(Vec::new())?;
-        params.is_ca = IsCa::NoCa;
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
-        params
-            .distinguished_name
-            .push(DnType::CommonName, host.clone());
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    params.subject_alt_names.push(SanType::IpAddress(ip));
+                } else {
+                    let ia5 = Ia5String::try_from(host.clone())?;
+                    params.subject_alt_names.push(SanType::DnsName(ia5));
+                }
 
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            params.subject_alt_names.push(SanType::IpAddress(ip));
-        } else {
-            let ia5 = Ia5String::try_from(host.clone())?;
-            params.subject_alt_names.push(SanType::DnsName(ia5));
-        }
+                let now = Utc::now();
+                let before = now - ChronoDuration::days(1);
+                let after = now + ChronoDuration::days(30);
+                params.not_before = rcgen::date_time_ymd(
+                    before.year(),
+                    before.month() as u8,
+                    before.day() as u8,
+                );
+                params.not_after = rcgen::date_time_ymd(
+                    after.year(),
+                    after.month() as u8,
+                    after.day() as u8,
+                );
 
-        let now = Utc::now();
-        let before = now - ChronoDuration::days(1);
-        let after = now + ChronoDuration::days(30);
-        params.not_before = rcgen::date_time_ymd(
-            before.year(),
-            before.month() as u8,
-            before.day() as u8,
-        );
-        params.not_after = rcgen::date_time_ymd(
-            after.year(),
-            after.month() as u8,
-            after.day() as u8,
-        );
-
-        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-        let leaf_cert = params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
-
-        let certs = vec![leaf_cert.der().clone(), self.ca_der.clone()];
-        let pkcs8 = PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
-        let signing_key =
-            rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(pkcs8))
-                .map_err(|e| anyhow::anyhow!("failed to build ring signing key: {e:?}"))?;
-
-        let certified = Arc::new(CertifiedKey::new(certs, signing_key));
-        self.leaf_cache.insert(host, Arc::clone(&certified));
-        Ok(certified)
+                // Reuse pre-generated ECDSA P-256 leaf key so cold-host handshakes never stall on keygen.
+                let leaf_cert =
+                    params.signed_by(&self.shared_leaf_key, &self.ca_cert, &self.ca_key)?;
+                let certs = vec![leaf_cert.der().clone(), self.ca_der.clone()];
+                Ok(Arc::new(CertifiedKey::new(
+                    certs,
+                    Arc::clone(&self.shared_signing_key),
+                )))
+            })
+            .map_err(|e| anyhow::anyhow!("leaf cert mint error for {host}: {e}"))
     }
 
     pub fn server_config_for_host(&self, host: &str) -> anyhow::Result<Arc<rustls::ServerConfig>> {
         let norm = normalize_cert_host(host);
-        if let Some(cached) = self.server_cfg_cache.get(&norm) {
-            return Ok(cached);
-        }
-        let certified = self.get_or_create_leaf(&norm)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(certified)));
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let arc_cfg = Arc::new(cfg);
-        self.server_cfg_cache.insert(norm, Arc::clone(&arc_cfg));
-        Ok(arc_cfg)
+        self.server_cfg_cache
+            .try_get_with(norm.clone(), || -> anyhow::Result<Arc<rustls::ServerConfig>> {
+                let certified = self.get_or_create_leaf(&norm)?;
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()?
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(SingleCertResolver(certified)));
+                cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                Ok(Arc::new(cfg))
+            })
+            .map_err(|e| anyhow::anyhow!("server config error for {norm}: {e}"))
+    }
+
+    pub fn cached_server_config_for_host(&self, host: &str) -> Option<Arc<rustls::ServerConfig>> {
+        let norm = normalize_cert_host(host);
+        self.server_cfg_cache.get(&norm)
     }
 }
 

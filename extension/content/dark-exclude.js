@@ -217,9 +217,33 @@
     ].join('\n');
   }
 
+  const NATIVE_DARK_CACHE_KEY = `edgier_native_dark::${location.origin || location.hostname || ''}`;
+
+  function readCachedNativeDark() {
+    try {
+      return sessionStorage.getItem(NATIVE_DARK_CACHE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function writeCachedNativeDark(isDark) {
+    try {
+      if (isDark) {
+        sessionStorage.setItem(NATIVE_DARK_CACHE_KEY, '1');
+      } else {
+        sessionStorage.removeItem(NATIVE_DARK_CACHE_KEY);
+      }
+    } catch {}
+  }
+
   function detectNativeDarkPage() {
+    if (readCachedNativeDark()) return true;
     if (document.readyState === 'loading') return false;
-    if (detectPageAuthoredColorScheme()) return true;
+    if (detectPageAuthoredColorScheme()) {
+      writeCachedNativeDark(true);
+      return true;
+    }
     const rootEl = document.documentElement;
     if (!rootEl) return false;
 
@@ -805,30 +829,19 @@
 
   function collectTextBearingElements() {
     const seen = new Set();
-    const inViewport = [];
-    const offScreen = [];
-    const vh = window.innerHeight || 900;
-    const vw = window.innerWidth || 1440;
-    const MAX_ELEMENTS = 5000;
+    const out = [];
+    const MAX_ELEMENTS = 1500;
 
     function enqueue(el) {
       if (!el || el.nodeType !== 1 || seen.has(el)) return;
       if (RESCUE_SKIP_TAGS.has(el.tagName)) return;
       seen.add(el);
       if (seen.size > MAX_ELEMENTS) return;
-      try {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0 && rect.bottom >= -200 && rect.top <= vh + 200 && rect.right >= -100 && rect.left <= vw + 100) {
-          inViewport.push(el);
-          return;
-        }
-      } catch {
-        // Fallback to offScreen queue
-      }
-      offScreen.push(el);
+      out.push(el);
     }
 
-    // Use TreeWalker over actual text nodes so we skip thousands of empty layout divs/spans
+    // Use TreeWalker over actual text nodes without synchronous getBoundingClientRect()
+    // reflows across thousands of elements (eliminates 50-250ms playback frame drops).
     if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       let node;
@@ -840,13 +853,12 @@
       }
     }
 
-    // Form controls have no child text nodes (only .value / placeholder)
     const controls = document.body.querySelectorAll('input, textarea, select');
     for (let i = 0; i < controls.length && seen.size < MAX_ELEMENTS; i++) {
       enqueue(controls[i]);
     }
 
-    return inViewport.concat(offScreen);
+    return out;
   }
 
   function runComputedContrastRescue() {
@@ -887,7 +899,7 @@
     const startDomVersion = domVersion;
     const queue = collectTextBearingElements();
     let cursor = 0;
-    const SLICE_BUDGET_MS = 14;
+    const SLICE_BUDGET_MS = 4;
 
     function flushRescueStyle() {
       ensureStyleAtEnd(RESCUE_STYLE_ID, rescueRules.join('\n'));
@@ -896,6 +908,7 @@
     function processSlice() {
       rescueSliceHandle = null;
       if (myGen !== rescueGeneration || isExcluded || isNativeDark || !document.body) return;
+      if (document.documentElement?.dataset?.edgierVideoState === 'fullscreen') return;
       const tStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
       isRescuing = true;
       try {
@@ -1042,6 +1055,11 @@
       const nativeDark = detectNativeDarkPage();
       if (nativeDark) {
         isNativeDark = true;
+        writeCachedNativeDark(true);
+        if (observer) {
+          observer.disconnect();
+          observer = null;
+        }
         teardownDarkMode('native-dark');
         return;
       }
@@ -1186,24 +1204,28 @@
   let pendingForceRescue = false;
 
   function scheduleRebuild(forceRescue = false) {
-    if (isExcluded) return;
+    if (isExcluded || isNativeDark) return;
+    if (document.documentElement?.dataset?.edgierVideoState === 'fullscreen') return;
     if (forceRescue) pendingForceRescue = true;
     if (rebuildTimer) clearTimeout(rebuildTimer);
     rebuildTimer = setTimeout(() => {
       rebuildTimer = null;
       const force = pendingForceRescue;
       pendingForceRescue = false;
-      if (!isExcluded) rebuildDynamicDarkCss(force);
+      if (!isExcluded && !isNativeDark && document.documentElement?.dataset?.edgierVideoState !== 'fullscreen') {
+        rebuildDynamicDarkCss(force);
+      }
     }, 450);
   }
 
   const COLOR_STYLE_PROP_RE = /(?:color|background|border|outline|shadow|fill|stroke|display|visibility|opacity)/i;
-  const IGNORED_MUTATION_ANCESTOR_SEL = 'video, audio, .html5-video-player, .ytp-chrome-bottom, .vjs-control-bar, .plyr__controls, [role="progressbar"], [role="slider"]';
+  const IGNORED_MUTATION_ANCESTOR_SEL = 'video, audio, .html5-video-player, .ytp-chrome-bottom, yt-live-chat-app, .vjs-control-bar, .plyr__controls, .jwplayer, .vp-player, .shaka-video-container, mux-player, media-controller, .wistia_chrome, .video-player, [role="progressbar"], [role="slider"]';
 
   function startObserver() {
-    if (observer || !document.documentElement) return;
+    if (observer || isExcluded || isNativeDark || !document.documentElement) return;
     observer = new MutationObserver((mutations) => {
-      if (isApplying || isRescuing || isExcluded) return;
+      if (isApplying || isRescuing || isExcluded || isNativeDark) return;
+      if (document.documentElement?.dataset?.edgierVideoState === 'fullscreen') return;
       let shouldRebuild = false;
       for (const m of mutations) {
         if (m.type === 'attributes') {

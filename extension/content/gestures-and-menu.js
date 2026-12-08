@@ -553,6 +553,8 @@
 
   window.addEventListener('mousedown', (e) => {
     if (!gesturesEnabled || e.button !== 2 || e.shiftKey) return;
+    // Never create a gesture canvas over fullscreen video (preserves DirectComposition MPO)
+    if (document.fullscreenElement || document.documentElement?.dataset?.edgierVideoState === 'fullscreen') return;
     tracking = true;
     drawActive = false;
     points = [{ x: e.clientX, y: e.clientY }];
@@ -584,10 +586,19 @@
   // --- Edgier Minimal Fluent Context Menu ---
   let menuHost = null;
 
+  let scrollDismissAttached = false;
+  function onMenuScrollDismiss() {
+    closeContextMenu();
+  }
+
   function closeContextMenu() {
     if (menuHost) {
       menuHost.remove();
       menuHost = null;
+    }
+    if (scrollDismissAttached) {
+      window.removeEventListener('scroll', onMenuScrollDismiss, { capture: true });
+      scrollDismissAttached = false;
     }
   }
 
@@ -1110,6 +1121,10 @@
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - rect.height - 8));
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
+    if (!scrollDismissAttached) {
+      window.addEventListener('scroll', onMenuScrollDismiss, { passive: true, capture: true });
+      scrollDismissAttached = true;
+    }
   }
 
   document.addEventListener('contextmenu', (e) => {
@@ -1139,6 +1154,5 @@
     }
   }, true);
 
-  window.addEventListener('scroll', () => closeContextMenu(), { passive: true, capture: true });
   window.addEventListener('resize', () => closeContextMenu(), { passive: true });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

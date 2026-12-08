@@ -537,31 +537,43 @@
     const now = Date.now();
     lastTrustedGestureAt = now;
     const targetEl = ev.target instanceof Element ? ev.target : null;
-    const info = inspectInteractiveElement(targetEl);
     const isMiddle = ev.button === 1;
     const userRequestedNewTab = Boolean(isMiddle || ev.ctrlKey || ev.metaKey || ev.shiftKey);
+    // Zero-reflow capture: store lightweight pointer metadata only; run getComputedStyle /
+    // getBoundingClientRect lazily ONLY if a popup/new-tab navigation actually triggers!
     lastIntent = {
       ts: now,
       button: typeof ev.button === 'number' ? ev.button : 0,
       userRequestedNewTab,
-      isInsideInteractiveControl: info.isInsideInteractiveControl,
-      isTransparentOverlay: info.isTransparentOverlay,
-      clickedHref: info.clickedHref,
+      targetEl,
+      inspected: null,
+      isInsideInteractiveControl: false,
+      isTransparentOverlay: false,
+      clickedHref: '',
       clickedTag: targetEl ? targetEl.tagName : '',
       isTrusted: true,
     };
 
-    // Race-free pre-stamping at pointerdown (~100-200ms BEFORE click/auxclick opens the tab)
+    // Race-free pre-stamping at pointerdown ONLY when directly clicking a real <a href>
+    // that requests a new tab (middle/Ctrl/Shift or target="_blank") — zero work on <video>/buttons!
     if (
       (ev.type === 'pointerdown' || ev.type === 'mousedown') &&
-      info.isInsideInteractiveControl &&
-      !info.isTransparentOverlay &&
-      info.clickedHref
+      targetEl &&
+      typeof targetEl.closest === 'function'
     ) {
-      const anchor = targetEl?.closest ? targetEl.closest('a[href]') : null;
-      const tAttr = (anchor?.getAttribute('target') || '').trim().toLowerCase();
-      if (userRequestedNewTab || isNewTabTarget(tAttr)) {
-        emitPermitAsync(info.clickedHref, 4000);
+      const anchor = targetEl.closest('a[href]');
+      if (anchor) {
+        const tAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+        if (userRequestedNewTab || isNewTabTarget(tAttr)) {
+          const info = inspectInteractiveElement(targetEl);
+          lastIntent.inspected = info;
+          lastIntent.isInsideInteractiveControl = info.isInsideInteractiveControl;
+          lastIntent.isTransparentOverlay = info.isTransparentOverlay;
+          lastIntent.clickedHref = info.clickedHref;
+          if (info.isInsideInteractiveControl && !info.isTransparentOverlay && info.clickedHref) {
+            emitPermitAsync(info.clickedHref, 4000);
+          }
+        }
       }
     }
   }
@@ -570,7 +582,7 @@
     doc.addEventListener(
       evtName,
       recordPointerIntent,
-      abortCtrl ? { capture: true, signal: abortCtrl.signal } : true
+      abortCtrl ? { capture: true, passive: true, signal: abortCtrl.signal } : { capture: true, passive: true }
     );
   }
 
@@ -582,23 +594,31 @@
       lastTrustedGestureAt = now;
       if (ev.key === 'Enter' || ev.key === ' ') {
         const active = doc.activeElement instanceof Element ? doc.activeElement : null;
-        const info = inspectInteractiveElement(active);
         lastIntent = {
           ts: now,
           button: 0,
           userRequestedNewTab: Boolean(ev.ctrlKey || ev.metaKey || ev.shiftKey),
-          isInsideInteractiveControl: info.isInsideInteractiveControl,
-          isTransparentOverlay: info.isTransparentOverlay,
-          clickedHref: info.clickedHref,
+          targetEl: active,
+          inspected: null,
+          isInsideInteractiveControl: false,
+          isTransparentOverlay: false,
+          clickedHref: '',
           clickedTag: active ? active.tagName : '',
           isTrusted: true,
         };
-        if (info.isInsideInteractiveControl && !info.isTransparentOverlay && info.clickedHref) {
-          emitPermitAsync(info.clickedHref, 4000);
+        if (active && active.tagName === 'A' && active.hasAttribute('href')) {
+          const info = inspectInteractiveElement(active);
+          lastIntent.inspected = info;
+          lastIntent.isInsideInteractiveControl = info.isInsideInteractiveControl;
+          lastIntent.isTransparentOverlay = info.isTransparentOverlay;
+          lastIntent.clickedHref = info.clickedHref;
+          if (info.isInsideInteractiveControl && !info.isTransparentOverlay && info.clickedHref) {
+            emitPermitAsync(info.clickedHref, 4000);
+          }
         }
       }
     },
-    abortCtrl ? { capture: true, signal: abortCtrl.signal } : true
+    abortCtrl ? { capture: true, passive: true, signal: abortCtrl.signal } : { capture: true, passive: true }
   );
 
   // Pre-stamp context menu ("Right-click -> Open link in new tab") cleanly for 12s
@@ -607,12 +627,14 @@
     (ev) => {
       if (!ev.isTrusted) return;
       const targetEl = ev.target instanceof Element ? ev.target : null;
+      const anchor = targetEl?.closest ? targetEl.closest('a[href]') : null;
+      if (!anchor) return;
       const info = inspectInteractiveElement(targetEl);
       if (info.isInsideInteractiveControl && !info.isTransparentOverlay && info.clickedHref) {
         emitPermitAsync(info.clickedHref, 12000);
       }
     },
-    abortCtrl ? { capture: true, signal: abortCtrl.signal } : true
+    abortCtrl ? { capture: true, passive: true, signal: abortCtrl.signal } : { capture: true, passive: true }
   );
 
   function hasRecentUserActivation() {
@@ -621,6 +643,13 @@
 
   function getRecentIntent() {
     if (Date.now() - lastIntent.ts <= 1200) {
+      if (!lastIntent.inspected && lastIntent.targetEl) {
+        const info = inspectInteractiveElement(lastIntent.targetEl);
+        lastIntent.inspected = info;
+        lastIntent.isInsideInteractiveControl = info.isInsideInteractiveControl;
+        lastIntent.isTransparentOverlay = info.isTransparentOverlay;
+        lastIntent.clickedHref = info.clickedHref;
+      }
       return lastIntent;
     }
     return {

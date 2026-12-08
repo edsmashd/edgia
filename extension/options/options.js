@@ -5,7 +5,6 @@ import {
   setApiBase,
   setSessionToken
 } from '../shared/bridge.js';
-import { setPin } from '../shared/pin-crypto.js';
 import {
   normalizeSiteKey,
   SITE_LEVEL_META
@@ -687,6 +686,21 @@ async function loadVault() {
   }
 }
 
+async function loadPrivateLockState() {
+  const st = await chrome.runtime.sendMessage({ type: 'EDGIER_GET_PRIVATE_LOCK_STATE' }).catch(() => null);
+  const enabled = Boolean(st?.enabled && st?.pinConfigured);
+  const statusEl = $('pin-lock-status');
+  if (statusEl) {
+    statusEl.textContent = enabled ? 'Status: Enabled (PIN required to disable)' : 'Status: Off (disabled by default)';
+  }
+  if ($('pin-enable-panel')) $('pin-enable-panel').hidden = enabled;
+  if ($('pin-manage-panel')) $('pin-manage-panel').hidden = !enabled;
+  if (st) {
+    if ($('pin-idle')) $('pin-idle').value = Math.max(15, Number(st.idleSeconds) || 120);
+    if ($('pin-minimize')) $('pin-minimize').checked = st.lockOnMinimize !== false;
+  }
+}
+
 async function loadShieldConfigAndHealth() {
   const health = await apiFetch('/health', { skipAuth: true });
   $('status-line').textContent = health.ok && health.data
@@ -702,8 +716,9 @@ async function loadShieldConfigAndHealth() {
     'edgier_bypass_mitm'
   ]);
   const pinCfg = local.edgier_pin_config || {};
-  $('pin-idle').value = Math.max(15, Number(pinCfg.idleSeconds) || 120);
-  $('pin-minimize').checked = pinCfg.lockOnMinimize !== false;
+  if ($('pin-idle')) $('pin-idle').value = Math.max(15, Number(pinCfg.idleSeconds) || 120);
+  if ($('pin-minimize')) $('pin-minimize').checked = pinCfg.lockOnMinimize !== false;
+  await loadPrivateLockState();
   if ($('cfg-dark-mode-pref')) {
     const rawPref = String(local.edgier_dark_mode_pref || 'dark').toLowerCase();
     $('cfg-dark-mode-pref').value = ['system', 'dark', 'light'].includes(rawPref) ? rawPref : 'dark';
@@ -902,30 +917,87 @@ $('v-export-csv').addEventListener('click', async () => {
   triggerDownload('edgia-vault.csv', content, 'text/csv');
 });
 
-$('save-pin').addEventListener('click', async () => {
-  const pin = $('pin-input').value;
-  const idleSeconds = Math.max(15, Number($('pin-idle').value) || 120);
-  const lockOnMinimize = $('pin-minimize').checked;
-
-  await chrome.storage.local.set({
-    edgier_pin_config: { idleSeconds, lockOnMinimize }
-  });
-  await apiFetch('/v1/config', {
-    method: 'PATCH',
-    body: {
-      pin_idle_seconds: idleSeconds,
-      pin_lock_on_minimize: lockOnMinimize
-    }
-  });
-
-  if (pin) {
-    const res = await setPin(pin);
-    $('pin-input').value = '';
-    if (!res.ok) return showMsg('pin-msg', res.error, true);
-    showMsg('pin-msg', res.shieldSynced ? 'PIN & idle settings saved (shield + offline).' : 'PIN saved (offline PBKDF2; shield offline).');
-  } else {
-    showMsg('pin-msg', 'Idle & lock settings saved.');
+$('enable-pin-lock')?.addEventListener('click', async () => {
+  const pin = $('pin-input')?.value || '';
+  const confirm = $('pin-confirm')?.value || '';
+  if (pin.length < 4) {
+    return showMsg('pin-msg', 'PIN must be at least 4 characters.', true);
   }
+  if (pin !== confirm) {
+    return showMsg('pin-msg', 'PINs do not match.', true);
+  }
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_ENABLE_PRIVATE_LOCK',
+    pin,
+    idleSeconds: Math.max(15, Number($('pin-idle')?.value) || 120),
+    lockOnMinimize: $('pin-minimize') ? Boolean($('pin-minimize').checked) : true
+  }).catch(() => null);
+  if (!res?.ok) {
+    return showMsg('pin-msg', res?.error || 'Could not enable Private Lock.', true);
+  }
+  if ($('pin-input')) $('pin-input').value = '';
+  if ($('pin-confirm')) $('pin-confirm').value = '';
+  await loadPrivateLockState();
+  showMsg('pin-msg', res.shieldSynced ? 'Private Session Lock enabled (PIN saved to Shield + offline).' : 'Private Session Lock enabled (offline PBKDF2).');
+});
+
+$('save-pin-settings')?.addEventListener('click', async () => {
+  const idleSeconds = Math.max(15, Number($('pin-idle')?.value) || 120);
+  const lockOnMinimize = $('pin-minimize') ? Boolean($('pin-minimize').checked) : true;
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_UPDATE_PRIVATE_LOCK_SETTINGS',
+    idleSeconds,
+    lockOnMinimize
+  }).catch(() => null);
+  if (res?.ok) {
+    showMsg('pin-msg', 'Idle & minimize lock settings saved.');
+  } else {
+    showMsg('pin-msg', res?.error || 'Could not save lock settings.', true);
+  }
+});
+
+$('disable-pin-lock')?.addEventListener('click', async () => {
+  const pin = $('pin-disable-input')?.value || '';
+  if (!pin) {
+    return showMsg('pin-msg', 'Enter your current PIN to disable Private Lock.', true);
+  }
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_DISABLE_PRIVATE_LOCK',
+    pin
+  }).catch(() => null);
+  if ($('pin-disable-input')) $('pin-disable-input').value = '';
+  if (!res?.ok) {
+    return showMsg('pin-msg', res?.error || 'Incorrect PIN. Private Lock remains enabled.', true);
+  }
+  await loadPrivateLockState();
+  showMsg('pin-msg', 'Private Session Lock disabled and all private tabs unlocked.');
+});
+
+$('change-pin-btn')?.addEventListener('click', async () => {
+  const currentPin = $('pin-change-current')?.value || '';
+  const newPin = $('pin-change-new')?.value || '';
+  const confirm = $('pin-change-confirm')?.value || '';
+  if (!currentPin) {
+    return showMsg('pin-msg', 'Enter your current PIN.', true);
+  }
+  if (newPin.length < 4) {
+    return showMsg('pin-msg', 'New PIN must be at least 4 characters.', true);
+  }
+  if (newPin !== confirm) {
+    return showMsg('pin-msg', 'New PINs do not match.', true);
+  }
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_CHANGE_PRIVATE_PIN',
+    currentPin,
+    newPin
+  }).catch(() => null);
+  if ($('pin-change-current')) $('pin-change-current').value = '';
+  if ($('pin-change-new')) $('pin-change-new').value = '';
+  if ($('pin-change-confirm')) $('pin-change-confirm').value = '';
+  if (!res?.ok) {
+    return showMsg('pin-msg', res?.error || 'Could not update PIN.', true);
+  }
+  showMsg('pin-msg', 'Private-Session PIN updated.');
 });
 
 $('save-llm').addEventListener('click', async () => {

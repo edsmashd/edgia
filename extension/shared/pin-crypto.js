@@ -62,6 +62,14 @@ export async function storeOfflinePinVerifier(pin) {
   return verifier;
 }
 
+export async function clearOfflinePinVerifier() {
+  try {
+    await chrome.storage.local.remove([PIN_STORAGE_KEY]);
+  } catch {
+    // Ignore storage removal errors in test contexts
+  }
+}
+
 export async function hasOfflinePinConfigured() {
   try {
     const res = await chrome.storage.local.get([PIN_STORAGE_KEY]);
@@ -70,6 +78,19 @@ export async function hasOfflinePinConfigured() {
   } catch {
     return false;
   }
+}
+
+export async function hasPinConfigured() {
+  if (await hasOfflinePinConfigured()) return true;
+  try {
+    const res = await apiFetch('/v1/pin/status', { timeoutMs: 1200 });
+    if (res.ok && res.data && typeof res.data.configured === 'boolean') {
+      return res.data.configured;
+    }
+  } catch {
+    // Shield offline
+  }
+  return false;
 }
 
 export async function verifyPinOffline(pin) {
@@ -90,16 +111,23 @@ export async function verifyPinOffline(pin) {
   };
 }
 
-export async function setPin(pin) {
+export async function setPin(pin, currentPin = null) {
   const clean = String(pin || '');
   if (clean.length < 4) {
     return { ok: false, error: 'PIN must be at least 4 characters' };
   }
-  await storeOfflinePinVerifier(clean);
+  const body = { pin: clean };
+  if (typeof currentPin === 'string' && currentPin.length > 0) {
+    body.current_pin = currentPin;
+  }
   const shieldRes = await apiFetch('/v1/pin/set', {
     method: 'POST',
-    body: { pin: clean }
+    body
   });
+  if (shieldRes && shieldRes.status === 403) {
+    return { ok: false, error: shieldRes.error || 'Current PIN is incorrect.' };
+  }
+  await storeOfflinePinVerifier(clean);
   return {
     ok: true,
     shieldSynced: Boolean(shieldRes.ok && shieldRes.data?.configured),
@@ -110,14 +138,47 @@ export async function setPin(pin) {
 export async function verifyPin(pin) {
   const clean = String(pin || '');
   if (!clean) {
-    return { valid: false, source: 'empty' };
+    return { valid: false, configured: await hasPinConfigured(), source: 'empty' };
   }
   const res = await apiFetch('/v1/pin/verify', {
     method: 'POST',
     body: { pin: clean }
   });
   if (res.ok && res.data && typeof res.data.valid === 'boolean') {
-    return { valid: res.data.valid, source: 'shield' };
+    if (res.data.configured === false && (await hasOfflinePinConfigured())) {
+      return verifyPinOffline(clean);
+    }
+    return {
+      valid: res.data.valid,
+      configured: res.data.configured !== false,
+      source: 'shield'
+    };
   }
   return verifyPinOffline(clean);
+}
+
+export async function disablePinWithVerification(pin) {
+  const clean = String(pin || '');
+  const configured = await hasPinConfigured();
+  if (configured) {
+    if (!clean) {
+      return { ok: false, error: 'Enter your current PIN to disable locking.' };
+    }
+    const check = await verifyPin(clean);
+    if (!check.valid) {
+      return { ok: false, error: 'Incorrect PIN. Locking remains enabled.' };
+    }
+  }
+  const shieldRes = await apiFetch('/v1/pin/disable', {
+    method: 'POST',
+    body: { pin: clean }
+  });
+  if (shieldRes && shieldRes.status === 403) {
+    return { ok: false, error: shieldRes.error || 'Incorrect PIN.' };
+  }
+  await clearOfflinePinVerifier();
+  return {
+    ok: true,
+    shieldSynced: Boolean(shieldRes.ok)
+  };
 }

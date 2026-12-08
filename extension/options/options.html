@@ -349,26 +349,72 @@
     </section>
 
     <!-- 3. Private-Session PIN & Idle -->
-    <section class="card">
+    <section class="card" id="private-lock-card">
       <h2>Private-Session PIN &amp; Lock</h2>
-      <div class="subgrid">
-        <label class="field">
-          <span>New Private-Session PIN (min 4 chars)</span>
-          <input id="pin-input" type="password" placeholder="Enter PIN" autocomplete="off">
-        </label>
-        <label class="field">
-          <span>Idle Lock Timeout (seconds, &ge; 15)</span>
-          <input id="pin-idle" type="number" min="15" value="120">
-        </label>
+      <div class="row-between">
+        <span id="pin-lock-status" class="pill">Status: Off (disabled by default)</span>
       </div>
-      <label class="check">
-        <input id="pin-minimize" type="checkbox" checked>
-        <span>Lock Private/Incognito windows on minimize</span>
-      </label>
-      <div class="actions">
-        <button id="save-pin" class="btn primary">Save PIN &amp; Idle Settings</button>
-        <span id="pin-msg" class="msg"></span>
+      <p style="margin:0;color:var(--text-sec);font-size:12.5px;">
+        Off by default. Turn on by creating a PIN; disabling or changing the PIN requires entering your current PIN.
+      </p>
+
+      <div id="pin-enable-panel">
+        <div class="subgrid">
+          <label class="field">
+            <span>Create Private-Session PIN (min 4 chars)</span>
+            <input id="pin-input" type="password" placeholder="Enter new PIN" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Confirm PIN</span>
+            <input id="pin-confirm" type="password" placeholder="Re-enter PIN" autocomplete="off">
+          </label>
+        </div>
+        <div class="actions">
+          <button id="enable-pin-lock" type="button" class="btn primary">Enable Private Lock &amp; Save PIN</button>
+        </div>
       </div>
+
+      <div id="pin-manage-panel" hidden>
+        <div class="subgrid">
+          <label class="field">
+            <span>Idle Lock Timeout (seconds, &ge; 15)</span>
+            <input id="pin-idle" type="number" min="15" value="120">
+          </label>
+          <label class="check" style="align-self:end;padding-bottom:6px;">
+            <input id="pin-minimize" type="checkbox" checked>
+            <span>Lock Private/InPrivate windows on minimize</span>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="save-pin-settings" type="button" class="btn">Save Idle &amp; Minimize Settings</button>
+        </div>
+
+        <h3>Disable Private Lock (requires current PIN)</h3>
+        <div class="inline">
+          <input id="pin-disable-input" type="password" placeholder="Enter current PIN" autocomplete="off">
+          <button id="disable-pin-lock" type="button" class="btn danger">Disable Private Lock</button>
+        </div>
+
+        <h3>Change PIN (requires current PIN)</h3>
+        <div class="subgrid">
+          <label class="field">
+            <span>Current PIN</span>
+            <input id="pin-change-current" type="password" placeholder="Current PIN" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>New PIN (min 4 chars)</span>
+            <input id="pin-change-new" type="password" placeholder="New PIN" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Confirm New PIN</span>
+            <input id="pin-change-confirm" type="password" placeholder="Confirm new PIN" autocomplete="off">
+          </label>
+        </div>
+        <div class="actions">
+          <button id="change-pin-btn" type="button" class="btn">Update PIN</button>
+        </div>
+      </div>
+      <span id="pin-msg" class="msg"></span>
     </section>
 
     <!-- 4. AI Zap & Learn -->

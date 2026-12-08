@@ -353,30 +353,64 @@ async function refreshDarkToggle() {
   await syncHeaderDarkIcon(host, eff.isLight);
 }
 
+let privateLockEnabled = false;
+
+function hidePrivateLockForms() {
+  $('private-lock-enable-form')?.classList.add('hidden');
+  $('private-lock-disable-form')?.classList.add('hidden');
+  if ($('private-lock-new-pin')) $('private-lock-new-pin').value = '';
+  if ($('private-lock-confirm-pin')) $('private-lock-confirm-pin').value = '';
+  if ($('private-lock-disable-pin')) $('private-lock-disable-pin').value = '';
+}
+
 async function refreshPrivateState() {
-  if (!activeTab) return;
-  const res = await chrome.runtime.sendMessage({
-    type: 'EDGIER_GET_WINDOW_PRIVATE_STATE',
-    windowId: activeTab.windowId
-  });
+  const [winRes, lockRes] = await Promise.all([
+    activeTab
+      ? chrome.runtime.sendMessage({
+          type: 'EDGIER_GET_WINDOW_PRIVATE_STATE',
+          windowId: activeTab.windowId
+        }).catch(() => null)
+      : Promise.resolve(null),
+    chrome.runtime.sendMessage({ type: 'EDGIER_GET_PRIVATE_LOCK_STATE' }).catch(() => null)
+  ]);
+
+  privateLockEnabled = Boolean(lockRes?.enabled && lockRes?.pinConfigured);
+  setSwitch($('private-lock-toggle'), privateLockEnabled);
+  const sub = $('private-lock-sub');
+  if (sub) {
+    sub.textContent = privateLockEnabled
+      ? `Active · locks after ${lockRes?.idleSeconds || 120}s idle${lockRes?.lockOnMinimize !== false ? ' & minimize' : ''}`
+      : 'Off by default — turn on to create a PIN';
+  }
+  const lockBtn = $('lock-private');
+  if (lockBtn) {
+    lockBtn.disabled = !privateLockEnabled;
+    lockBtn.title = privateLockEnabled
+      ? 'Lock all Private/InPrivate tabs now'
+      : 'Turn on InPrivate PIN Lock and create a PIN first';
+  }
+
   const markBtn = $('mark-private');
   const info = $('private-info');
-  if (!res) return;
-  if (res.isIncognito) {
+  if (!winRes) {
+    if (info) info.textContent = privateLockEnabled ? 'PIN Lock On' : 'Off';
+    return;
+  }
+  if (winRes.isIncognito) {
     markBtn.textContent = 'InPrivate Window';
     markBtn.disabled = true;
     markBtn.classList.remove('active');
-    info.textContent = 'Auto-tracked InPrivate';
-  } else if (res.isMarked) {
+    info.textContent = privateLockEnabled ? 'InPrivate · PIN Lock On' : 'InPrivate · Lock Off';
+  } else if (winRes.isMarked) {
     markBtn.textContent = 'Unmark Private';
     markBtn.disabled = false;
     markBtn.classList.add('active');
-    info.textContent = 'Window marked Private';
+    info.textContent = privateLockEnabled ? 'Marked Private · Lock On' : 'Marked Private · Lock Off';
   } else {
     markBtn.textContent = 'Mark Window Private';
     markBtn.disabled = false;
     markBtn.classList.remove('active');
-    info.textContent = 'Normal window';
+    info.textContent = privateLockEnabled ? 'Normal · PIN Lock On' : 'Off';
   }
 }
 
@@ -535,6 +569,81 @@ $('dark-reset-site-btn')?.addEventListener('click', async () => {
   setMessage(`Reset ${host} to global dark mode setting.`);
 });
 
+$('private-lock-toggle')?.addEventListener('click', () => {
+  if (privateLockEnabled) {
+    const form = $('private-lock-disable-form');
+    const wasHidden = form?.classList.contains('hidden');
+    hidePrivateLockForms();
+    if (wasHidden && form) {
+      form.classList.remove('hidden');
+      $('private-lock-disable-pin')?.focus();
+    }
+  } else {
+    const form = $('private-lock-enable-form');
+    const wasHidden = form?.classList.contains('hidden');
+    hidePrivateLockForms();
+    if (wasHidden && form) {
+      form.classList.remove('hidden');
+      $('private-lock-new-pin')?.focus();
+    }
+  }
+});
+
+$('private-lock-enable-cancel')?.addEventListener('click', () => {
+  hidePrivateLockForms();
+});
+
+$('private-lock-disable-cancel')?.addEventListener('click', () => {
+  hidePrivateLockForms();
+});
+
+$('private-lock-enable-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const pin = $('private-lock-new-pin')?.value || '';
+  const confirm = $('private-lock-confirm-pin')?.value || '';
+  if (pin.length < 4) {
+    setMessage('PIN must be at least 4 characters.');
+    return;
+  }
+  if (pin !== confirm) {
+    setMessage('PINs do not match.');
+    $('private-lock-confirm-pin')?.focus();
+    return;
+  }
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_ENABLE_PRIVATE_LOCK',
+    pin
+  }).catch(() => null);
+  if (res?.ok) {
+    hidePrivateLockForms();
+    await refreshPrivateState();
+    setMessage('InPrivate PIN Lock enabled.');
+  } else {
+    setMessage(res?.error || 'Could not enable PIN Lock.');
+  }
+});
+
+$('private-lock-disable-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const pin = $('private-lock-disable-pin')?.value || '';
+  if (!pin) return;
+  const res = await chrome.runtime.sendMessage({
+    type: 'EDGIER_DISABLE_PRIVATE_LOCK',
+    pin
+  }).catch(() => null);
+  if (res?.ok) {
+    hidePrivateLockForms();
+    await refreshPrivateState();
+    setMessage('InPrivate PIN Lock disabled and private tabs unlocked.');
+  } else {
+    setMessage(res?.error || 'Incorrect PIN.');
+    if ($('private-lock-disable-pin')) {
+      $('private-lock-disable-pin').value = '';
+      $('private-lock-disable-pin').focus();
+    }
+  }
+});
+
 $('mark-private').addEventListener('click', async () => {
   if (!activeTab) return;
   await chrome.runtime.sendMessage({
@@ -545,10 +654,18 @@ $('mark-private').addEventListener('click', async () => {
 });
 
 $('lock-private').addEventListener('click', async () => {
+  if (!privateLockEnabled) {
+    setMessage('Turn on InPrivate PIN Lock and set a PIN first.');
+    return;
+  }
   const res = await chrome.runtime.sendMessage({
     type: 'EDGIER_LOCK_PRIVATE_NOW',
     windowId: activeTab?.windowId
   });
+  if (res?.disabled) {
+    setMessage(res.error || 'Enable InPrivate PIN Lock first.');
+    return;
+  }
   setMessage(res?.lockedCount > 0 ? `Locked ${res.lockedCount} private tab(s).` : 'No Private/InPrivate tabs to lock.');
 });
 

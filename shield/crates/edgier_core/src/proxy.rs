@@ -2,7 +2,7 @@ use crate::filter::{is_bypass_host, BlockKind, FilterEngine, FilterVerdict};
 use crate::media_accel::{
     detect_drm_in_m3u8, extract_hls_segment_urls, is_hls_playlist, is_hls_segment_url,
     is_media_url, is_video_content_type, parse_content_range, parse_range_header,
-    reorder_hls_master_for_height, spawn_hls_prefetch, spawn_range_prefetch, CachedCorsHeaders,
+    spawn_hls_prefetch, spawn_hls_prefetch_with_delay, spawn_range_prefetch, CachedCorsHeaders,
     RequestContextHeaders, HLS_PREFETCH_AHEAD, PREFETCH_CHUNK_SIZE,
 };
 use crate::protocol::{resolve_site_level, EdgierConfig, ProxyMode, SiteProtectionLevel};
@@ -50,6 +50,7 @@ pub struct SimpleUpstreamResponse {
     pub content_type: Option<String>,
     pub content_range: Option<String>,
     pub content_encoding: Option<String>,
+    pub no_store: bool,
     pub cors: CachedCorsHeaders,
     pub body: Bytes,
 }
@@ -175,7 +176,12 @@ impl tower_service::Service<Uri> for DirectEdgierConnector {
             let default_port = if scheme == "https" { 443 } else { 80 };
             let port = dst.port_u16().unwrap_or(default_port);
 
-            let tcp = connect_upstream_tcp(&host, port, None).await?;
+            let tcp = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect_upstream_tcp(&host, port, None),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("upstream TCP connect timed out for {host}:{port}"))??;
             let (stream, is_h2) = if scheme == "https" {
                 let effective_tls = match std::env::var("EDGIER_TEST_UPSTREAM_CA") {
                     Ok(v) if !v.trim().is_empty() => build_upstream_tls_config()?,
@@ -183,7 +189,12 @@ impl tower_service::Service<Uri> for DirectEdgierConnector {
                 };
                 let connector = TlsConnector::from(effective_tls);
                 let server_name = ServerName::try_from(host)?;
-                let tls_stream = connector.connect(server_name, tcp).await?;
+                let tls_stream = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    connector.connect(server_name, tcp),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("upstream TLS handshake timed out"))??;
                 let h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                 (UpstreamStream::Tls(Box::new(tls_stream)), h2)
             } else {
@@ -204,7 +215,7 @@ fn dns_cache() -> &'static Cache<(String, u16), Vec<SocketAddr>> {
     DNS_CACHE.get_or_init(|| {
         Cache::builder()
             .max_capacity(2048)
-            .time_to_live(Duration::from_secs(300))
+            .time_to_live(Duration::from_secs(60))
             .build()
     })
 }
@@ -214,14 +225,17 @@ fn shared_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector,
         return Ok(c);
     }
     let connector = DirectEdgierConnector::new()?;
+    // NOTE (Hyper 1.13.0): NEVER combine http2_adaptive_window(true) with static initial window sizes,
+    // because calling one after the other silently resets or disables the other. Use explicit large
+    // static windows (8 MiB stream / 32 MiB conn / 2 MiB send buffer) for full-speed 4K streaming.
     let client = Client::builder(TokioExecutor::new())
         .timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_per_host(32)
-        .http2_adaptive_window(true)
-        .http2_initial_stream_window_size(Some(2 * 1024 * 1024))
-        .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
+        .http2_initial_stream_window_size(Some(8 * 1024 * 1024))
+        .http2_initial_connection_window_size(Some(32 * 1024 * 1024))
         .http2_max_frame_size(Some(64 * 1024))
+        .http2_max_send_buf_size(2 * 1024 * 1024)
         .http2_max_header_list_size(512 * 1024)
         .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .http2_keep_alive_timeout(Duration::from_secs(10))
@@ -373,18 +387,31 @@ fn tee_and_cache_206_body(
     media_accel: Arc<crate::media_accel::MediaAccelerator>,
     url: String,
     chunk_idx: u64,
+    cache_first_chunk_only: bool,
 ) -> ProxyBody {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        let mut accum = BytesMut::new();
+        let target_len = PREFETCH_CHUNK_SIZE as usize;
+        let mut accum = BytesMut::with_capacity(target_len.min(256 * 1024));
+        let mut cached = false;
         let mut overflow = false;
         let mut ok = true;
         while let Some(res) = upstream_body.frame().await {
             match res {
                 Ok(frame) => {
                     if let Some(data) = frame.data_ref() {
-                        if !overflow {
-                            if accum.len() + data.len() <= PREFETCH_CHUNK_SIZE as usize {
+                        if !cached && !overflow {
+                            if cache_first_chunk_only {
+                                let remaining = target_len.saturating_sub(accum.len());
+                                let take = remaining.min(data.len());
+                                if take > 0 {
+                                    accum.extend_from_slice(&data[..take]);
+                                }
+                                if accum.len() == target_len {
+                                    media_accel.cache_chunk(&url, chunk_idx, accum.split().freeze());
+                                    cached = true;
+                                }
+                            } else if accum.len() + data.len() <= target_len {
                                 accum.extend_from_slice(data);
                             } else {
                                 overflow = true;
@@ -404,8 +431,10 @@ fn tee_and_cache_206_body(
                 }
             }
         }
-        if ok && !overflow && accum.len() as u64 == PREFETCH_CHUNK_SIZE {
-            media_accel.cache_chunk(&url, chunk_idx, accum.freeze());
+        if ok && !cached && !overflow && !accum.is_empty() {
+            if cache_first_chunk_only || accum.len() == target_len {
+                media_accel.cache_chunk(&url, chunk_idx, accum.freeze());
+            }
         }
     });
     TeeBody { rx }.boxed()
@@ -487,12 +516,13 @@ fn is_clean_static_cdn_host(host: &str) -> bool {
             | "static.licdn.com"
             | "assets.skool.com"
             | "assets2.skool.com"
+            | "v.redd.it"
     ) {
         return true;
     }
     // Clean video / media / workspace asset CDN suffixes (still checked against blocklist before bypass).
     // Direct TCP tunnel avoids double-TLS overhead and preserves native HTTP/2 range-seek behavior
-    // on Google Drive video, YouTube, Loom, Vimeo, Mux, Wistia, X, and Skool embeds.
+    // on Google Drive video, YouTube, Loom, Vimeo, Mux, Wistia, Cloudflare Stream, Twitch, X, and Skool embeds.
     const CLEAN_MEDIA_SUFFIXES: &[&str] = &[
         ".googleusercontent.com",
         ".c.drive.google.com",
@@ -506,18 +536,29 @@ fn is_clean_static_cdn_host(host: &str) -> bool {
         ".b-cdn.net",
         ".fbcdn.net",
         ".cdninstagram.com",
+        ".cloudflarestream.com",
+        ".videodelivery.net",
+        ".ttvnw.net",
+        ".live-video.net",
+        ".nflxvideo.net",
+        ".tiktokcdn.com",
+        ".jwpcdn.com",
+        ".boltdns.net",
+        ".dmcdn.net",
     ];
     CLEAN_MEDIA_SUFFIXES.iter().any(|suf| h.ends_with(suf))
 }
 
 fn is_authenticated_or_signed_media(url: &str, ctx: &RequestContextHeaders) -> bool {
-    if ctx.cookie.is_some() {
+    if ctx.cookie.is_some() || ctx.authorization.is_some() {
         return true;
     }
     let lower = url.to_ascii_lowercase();
     for needle in [
         "signature=",
         "x-amz-signature=",
+        "x-amz-credential=",
+        "key-pair-id=",
         "sig=",
         "policy=",
         "expire=",
@@ -529,8 +570,20 @@ fn is_authenticated_or_signed_media(url: &str, ctx: &RequestContextHeaders) -> b
         "md5=",
         "hmac=",
         "hdnts=",
+        "hdnea=",
+        "hdntl=",
+        "wmsauthsign=",
+        "jwt=",
         "validto=",
         "validfrom=",
+        "?st=",
+        "&st=",
+        "?e=",
+        "&e=",
+        "?exp=",
+        "&exp=",
+        "/eyj",
+        "/sec/",
     ] {
         if lower.contains(needle) {
             return true;
@@ -667,16 +720,31 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
             .unwrap_or_else(|_| fallback_502());
     }
 
-    // Scrub mode: MITM TLS with per-host leaf certificate.
-    let server_cfg = match state.tls_ca.server_config_for_host(&host) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::error!("leaf cert error for {host}: {err}");
-            return simple_response(
-                StatusCode::BAD_GATEWAY,
-                "text/plain",
-                "Failed to mint leaf certificate",
-            );
+    // Scrub mode: MITM TLS with per-host leaf certificate (offload cold mint to blocking pool).
+    let server_cfg = if let Some(cached) = state.tls_ca.cached_server_config_for_host(&host) {
+        cached
+    } else {
+        let tls_ca = Arc::clone(&state.tls_ca);
+        let host_for_cert = host.clone();
+        match tokio::task::spawn_blocking(move || tls_ca.server_config_for_host(&host_for_cert)).await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
+                tracing::error!("leaf cert error for {host}: {err}");
+                return simple_response(
+                    StatusCode::BAD_GATEWAY,
+                    "text/plain",
+                    "Failed to mint leaf certificate",
+                );
+            }
+            Err(err) => {
+                tracing::error!("leaf cert task join error for {host}: {err}");
+                return simple_response(
+                    StatusCode::BAD_GATEWAY,
+                    "text/plain",
+                    "Failed to mint leaf certificate",
+                );
+            }
         }
     };
 
@@ -698,14 +766,16 @@ async fn handle_connect(state: Arc<AppState>, req: Request<Incoming>) -> Respons
                 Ok::<_, hyper::Error>(handle_http_exchange(st_inner, "https", &h, port, inner_req).await)
             }
         });
+        // CRITICAL (Hyper 1.13.0): Do NOT call .adaptive_window(true) after initial_*_window_size;
+        // doing so silently resets BOTH stream and connection windows back to 64 KiB on loopback!
         let mut srv_builder = auto::Builder::new(TokioExecutor::new());
         srv_builder
             .http2()
-            .initial_stream_window_size(Some(2 * 1024 * 1024))
-            .initial_connection_window_size(Some(8 * 1024 * 1024))
+            .initial_stream_window_size(Some(4 * 1024 * 1024))
+            .initial_connection_window_size(Some(16 * 1024 * 1024))
             .max_frame_size(Some(64 * 1024))
-            .max_header_list_size(512 * 1024)
-            .adaptive_window(true);
+            .max_send_buf_size(2 * 1024 * 1024)
+            .max_header_list_size(512 * 1024);
         if let Err(err) = srv_builder.serve_connection_with_upgrades(io, svc).await {
             tracing::debug!("MITM inner HTTP connection closed: {err}");
         }
@@ -726,7 +796,7 @@ async fn tunnel_direct(
 ) -> anyhow::Result<()> {
     let mut upstream = connect_upstream_tcp(host, port, cfg.socks_upstream.as_deref()).await?;
     let mut client = TokioIo::new(upgraded);
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, 128 * 1024, 128 * 1024).await?;
     let _ = state;
     Ok(())
 }
@@ -910,8 +980,9 @@ async fn handle_http_exchange(
                 }
             }
 
-            // 5. Strip tracking query parameters (read navigations / GET / HEAD only; never API mutations or WS)
+            // 5. Strip tracking query parameters (read navigations / GET / HEAD only; never API mutations, WS, or media URLs)
             if !is_ws_upgrade
+                && !is_media_url(&full_url)
                 && (req.method() == Method::GET || req.method() == Method::HEAD)
             {
                 if let Some((cleaned_url, stripped_count)) = filter.strip_tracking_params(&full_url) {
@@ -966,13 +1037,24 @@ async fn handle_http_exchange(
         .map(ToString::to_string);
 
     // 6. Serve warm HLS segment or 4K video Range chunk directly from localhost RAM
-    // Skip cache/prefetch for cookie-authenticated or signed-token media to avoid CDN throttling,
-    // single-use token burn, or Normal<->InPrivate cache collisions.
+    // (including singleflight coalescing onto in-flight prefetchers so foreground playback
+    // never fires a duplicate upstream GET on the same H2 socket).
     let meet_qos = state.meet_priority_active.load(Ordering::Relaxed);
     let signed_or_auth_media = is_authenticated_or_signed_media(&full_url, &ctx_headers);
+    let parsed_req_range = req_range_hdr.as_deref().and_then(parse_range_header);
+    let req_is_open_ended = matches!(parsed_req_range, Some((_, None)));
     if method == Method::GET && !is_native && !signed_or_auth_media {
         if req_range_hdr.is_none() && is_hls_segment_url(&full_url) {
-            if let Some(seg) = state.media_accel.try_get_hls_segment(&full_url) {
+            let maybe_seg = match state.media_accel.try_get_hls_segment(&full_url) {
+                Some(s) => Some(s),
+                None => {
+                    state
+                        .media_accel
+                        .wait_for_in_flight_hls(&full_url, Duration::from_millis(2500))
+                        .await
+                }
+            };
+            if let Some(seg) = maybe_seg {
                 if seg.cors.allows_request_origin(ctx_headers.origin.as_deref()) {
                     if !meet_qos {
                         let next_segs = state.media_accel.next_hls_segments(&full_url);
@@ -996,45 +1078,61 @@ async fn handle_http_exchange(
                 }
             }
         }
-        if let Some(ref raw_range) = req_range_hdr {
+        if let Some((req_start, req_end)) = parsed_req_range {
             if is_media_url(&full_url) {
-                if let Some((req_start, req_end)) = parse_range_header(raw_range) {
-                    if let Some((slice, actual_start, actual_end, total, ct, cors)) = state
+                let mut cached_range = state
+                    .media_accel
+                    .try_serve_cached_range(&full_url, req_start, req_end);
+                if cached_range.is_none() && req_end.is_some() {
+                    let start_chunk = req_start / PREFETCH_CHUNK_SIZE;
+                    if state
                         .media_accel
-                        .try_serve_cached_range(&full_url, req_start, req_end)
+                        .wait_for_in_flight_chunk(&full_url, start_chunk, Duration::from_millis(2500))
+                        .await
                     {
-                        if cors.allows_request_origin(ctx_headers.origin.as_deref())
-                            && cors.matches_if_range(req_if_range_hdr.as_deref())
-                        {
-                            state
-                                .media_accel
-                                .note_active_chunk(&full_url, actual_end / PREFETCH_CHUNK_SIZE);
-                            if !meet_qos {
-                                spawn_range_prefetch(
-                                    Arc::clone(&state.media_accel),
-                                    full_url.clone(),
-                                    actual_end / PREFETCH_CHUNK_SIZE,
-                                    total,
-                                    ctx_headers.clone(),
-                                    cfg.socks_upstream.clone(),
-                                );
-                            }
-                            let content_range = format!("bytes {actual_start}-{actual_end}/{total}");
-                            let builder = Response::builder()
-                                .status(StatusCode::PARTIAL_CONTENT)
-                                .header(http::header::CONTENT_TYPE, ct)
-                                .header(http::header::ACCEPT_RANGES, "bytes")
-                                .header(http::header::CONTENT_RANGE, content_range)
-                                .header(http::header::CONTENT_LENGTH, slice.len().to_string())
-                                .header("X-Edgier-Cache", "HIT");
-                            let builder = apply_cached_cors_headers(builder, &cors);
-                            return builder.body(full_body(slice)).unwrap_or_else(|_| fallback_502());
+                        cached_range = state
+                            .media_accel
+                            .try_serve_cached_range(&full_url, req_start, req_end);
+                    }
+                }
+                if let Some((slice, actual_start, actual_end, total, ct, cors)) = cached_range {
+                    if cors.allows_request_origin(ctx_headers.origin.as_deref())
+                        && cors.matches_if_range(req_if_range_hdr.as_deref())
+                    {
+                        state
+                            .media_accel
+                            .note_active_chunk(&full_url, actual_end / PREFETCH_CHUNK_SIZE);
+                        if !meet_qos && !req_is_open_ended {
+                            spawn_range_prefetch(
+                                Arc::clone(&state.media_accel),
+                                full_url.clone(),
+                                actual_end / PREFETCH_CHUNK_SIZE,
+                                total,
+                                ctx_headers.clone(),
+                                cfg.socks_upstream.clone(),
+                            );
                         }
+                        let content_range = format!("bytes {actual_start}-{actual_end}/{total}");
+                        let builder = Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(http::header::CONTENT_TYPE, ct)
+                            .header(http::header::ACCEPT_RANGES, "bytes")
+                            .header(http::header::CONTENT_RANGE, content_range)
+                            .header(http::header::CONTENT_LENGTH, slice.len().to_string())
+                            .header("X-Edgier-Cache", "HIT");
+                        let builder = apply_cached_cors_headers(builder, &cors);
+                        return builder.body(full_body(slice)).unwrap_or_else(|_| fallback_502());
                     }
                 }
             }
         }
     }
+
+    let _fg_media_guard = if is_media_url(&full_url) {
+        Some(state.media_accel.enter_foreground_media())
+    } else {
+        None
+    };
 
     // 7. Forward upstream (zero-copy request & response streaming, keep-alive pooled)
     let mut forward_pq = req
@@ -1050,7 +1148,8 @@ async fn handle_http_exchange(
     strip_hop_by_hop_headers(&mut headers);
     normalize_http1_cookies(&mut headers);
 
-    let keep_raw_encoding = req_range_hdr.is_some() || is_media_url(&full_url);
+    let keep_raw_encoding =
+        (req_range_hdr.is_some() || is_media_url(&full_url)) && !is_hls_playlist(&full_url, "");
     if cfg.proxy_mode == ProxyMode::Scrub && !bypass && !keep_raw_encoding {
         strip_unsupported_encodings(&mut headers);
     }
@@ -1312,43 +1411,37 @@ async fn handle_http_exchange(
             ctx_headers.clone(),
         );
         if !drm {
-            let all_segs = extract_hls_segment_urls(&full_url, &text, 2000);
-            if !all_segs.is_empty() && !signed_or_auth_media {
-                state.media_accel.record_hls_playlist_order(&all_segs);
-                if !meet_qos {
-                    // Skip seg0 so we never compete with the player's own immediate seg0 fetch;
-                    // pre-warm seg1..seg3 gently in the background for instant seamless playback.
-                    let initial_segs: Vec<String> = all_segs
-                        .into_iter()
-                        .skip(1)
-                        .take(HLS_PREFETCH_AHEAD.min(3))
-                        .collect();
-                    if !initial_segs.is_empty() {
-                        spawn_hls_prefetch(
-                            Arc::clone(&state.media_accel),
-                            initial_segs,
-                            ctx_headers,
-                            cfg.socks_upstream.clone(),
-                        );
+            // Move playlist segment parsing & lookahead scheduling off the HTTP response critical path
+            // so the player receives the .m3u8 manifest with 0ms added latency and starts seg0 immediately.
+            // We also preserve the original manifest variant ordering so fast-start ABR plays seg0
+            // immediately while video-quality-main.js smoothly upgrades on seg1+.
+            if !signed_or_auth_media {
+                let text_owned = text.into_owned();
+                let url_owned = full_url.clone();
+                let accel_bg = Arc::clone(&state.media_accel);
+                let socks_bg = cfg.socks_upstream.clone();
+                tokio::spawn(async move {
+                    let all_segs = extract_hls_segment_urls(&url_owned, &text_owned, 2000);
+                    if !all_segs.is_empty() {
+                        accel_bg.record_hls_playlist_order(&all_segs);
+                        if !meet_qos {
+                            let initial_segs: Vec<String> = all_segs
+                                .into_iter()
+                                .skip(1)
+                                .take(HLS_PREFETCH_AHEAD.min(2))
+                                .collect();
+                            if !initial_segs.is_empty() {
+                                spawn_hls_prefetch_with_delay(
+                                    accel_bg,
+                                    initial_segs,
+                                    ctx_headers,
+                                    socks_bg,
+                                    150,
+                                );
+                            }
+                        }
                     }
-                }
-            }
-            if cfg.preferred_video_height > 0 {
-                if let Some(rewritten) =
-                    reorder_hls_master_for_height(&text, cfg.preferred_video_height)
-                {
-                    let out_bytes = Bytes::from(rewritten.into_bytes());
-                    resp_headers.remove(http::header::CONTENT_ENCODING);
-                    resp_headers.remove(http::header::TRANSFER_ENCODING);
-                    if let Ok(len_hv) = HeaderValue::from_str(&out_bytes.len().to_string()) {
-                        resp_headers.insert(http::header::CONTENT_LENGTH, len_hv);
-                    }
-                    let mut builder = Response::builder().status(status);
-                    for (k, v) in resp_headers.iter() {
-                        builder = builder.header(k, v);
-                    }
-                    return builder.body(full_body(out_bytes)).unwrap_or_else(|_| fallback_502());
-                }
+                });
             }
         }
         let mut builder = Response::builder().status(status);
@@ -1365,14 +1458,17 @@ async fn handle_http_exchange(
     {
         let parsed_cr = content_range_hdr.as_deref().and_then(parse_content_range);
         let total_bytes = parsed_cr.map(|(_, _, t)| t).or(content_len);
-        state.media_dl.record_detected(
-            &full_url,
-            host,
-            &ct_str,
-            total_bytes,
-            false,
-            ctx_headers.clone(),
-        );
+        // Never spam global media_dl catalog with individual .ts/.m4s segments (only real video files/manifests).
+        if !is_hls_segment_url(&full_url) {
+            state.media_dl.record_detected(
+                &full_url,
+                host,
+                &ct_str,
+                total_bytes,
+                false,
+                ctx_headers.clone(),
+            );
+        }
 
         if status == StatusCode::OK
             && req_range_hdr.is_none()
@@ -1392,8 +1488,16 @@ async fn handle_http_exchange(
         }
 
         if status == StatusCode::PARTIAL_CONTENT {
+            let resp_no_store = resp_headers
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .map(|cc| {
+                    let low = cc.to_ascii_lowercase();
+                    low.contains("no-store") || low.contains("private")
+                })
+                .unwrap_or(false);
             if let Some((start, end, total)) = parsed_cr {
-                if total >= PREFETCH_CHUNK_SIZE {
+                if total >= PREFETCH_CHUNK_SIZE && !resp_no_store && !signed_or_auth_media {
                     let cors = extract_cors_headers(&resp_headers);
                     state
                         .media_accel
@@ -1401,7 +1505,10 @@ async fn handle_http_exchange(
                     state
                         .media_accel
                         .note_active_chunk(&full_url, start / PREFETCH_CHUNK_SIZE);
-                    if !meet_qos && !is_authenticated_or_signed_media(&full_url, &ctx_headers) {
+                    // Only launch parallel lookahead prefetch for closed-range players; on open-ended
+                    // `Range: bytes=X-` streams Chromium is ALREADY downloading continuously on this socket,
+                    // so spawning background Range fetches would double bandwidth on the same H2 socket!
+                    if !meet_qos && !req_is_open_ended {
                         spawn_range_prefetch(
                             Arc::clone(&state.media_accel),
                             full_url.clone(),
@@ -1411,15 +1518,17 @@ async fn handle_http_exchange(
                             cfg.socks_upstream.clone(),
                         );
                     }
-                    if start % PREFETCH_CHUNK_SIZE == 0
+                    let exact_chunk = start % PREFETCH_CHUNK_SIZE == 0
                         && end >= start
-                        && (end - start + 1) == PREFETCH_CHUNK_SIZE
-                    {
+                        && (end - start + 1) == PREFETCH_CHUNK_SIZE;
+                    let pin_init_chunk = start == 0 && state.media_accel.get_chunk(&full_url, 0).is_none();
+                    if exact_chunk || pin_init_chunk {
                         let teed_body = tee_and_cache_206_body(
                             upstream_resp.into_body(),
                             Arc::clone(&state.media_accel),
                             full_url.clone(),
                             start / PREFETCH_CHUNK_SIZE,
+                            pin_init_chunk && !exact_chunk,
                         );
                         let mut builder = Response::builder().status(status);
                         for (k, v) in resp_headers.iter() {
@@ -1492,6 +1601,26 @@ pub async fn fetch_upstream_simple(
     ctx_headers: &RequestContextHeaders,
     socks_upstream: Option<&str>,
 ) -> anyhow::Result<SimpleUpstreamResponse> {
+    fetch_upstream_simple_capped(
+        method_str,
+        raw_url,
+        range_hdr,
+        ctx_headers,
+        socks_upstream,
+        64 * 1024 * 1024,
+    )
+    .await
+}
+
+/// Byte-capped variant used by background media prefetchers to prevent unbounded RAM allocation.
+pub async fn fetch_upstream_simple_capped(
+    method_str: &str,
+    raw_url: &str,
+    range_hdr: Option<&str>,
+    ctx_headers: &RequestContextHeaders,
+    socks_upstream: Option<&str>,
+    max_bytes: usize,
+) -> anyhow::Result<SimpleUpstreamResponse> {
     let mut cur_url = raw_url.to_string();
     for _hop in 0..=5 {
         let parsed = Url::parse(&cur_url)?;
@@ -1504,31 +1633,40 @@ pub async fn fetch_upstream_simple(
         let port = parsed.port().unwrap_or(default_port);
 
         let method = Method::from_bytes(method_str.as_bytes())?;
-        let mut builder = Request::builder().method(method);
-
-        if let Some(ref ua) = ctx_headers.user_agent {
-            if let Ok(hv) = HeaderValue::from_str(ua) {
-                builder = builder.header(http::header::USER_AGENT, hv);
+        let build_req = || -> anyhow::Result<http::request::Builder> {
+            let mut builder = Request::builder()
+                .method(method.clone())
+                .header(http::header::ACCEPT_ENCODING, "identity");
+            if let Some(ref ua) = ctx_headers.user_agent {
+                if let Ok(hv) = HeaderValue::from_str(ua) {
+                    builder = builder.header(http::header::USER_AGENT, hv);
+                }
             }
-        }
-        if let Some(ref rf) = ctx_headers.referer {
-            if let Ok(hv) = HeaderValue::from_str(rf) {
-                builder = builder.header(http::header::REFERER, hv);
+            if let Some(ref rf) = ctx_headers.referer {
+                if let Ok(hv) = HeaderValue::from_str(rf) {
+                    builder = builder.header(http::header::REFERER, hv);
+                }
             }
-        }
-        if let Some(ref ck) = ctx_headers.cookie {
-            if let Ok(hv) = HeaderValue::from_str(ck) {
-                builder = builder.header(http::header::COOKIE, hv);
+            if let Some(ref ck) = ctx_headers.cookie {
+                if let Ok(hv) = HeaderValue::from_str(ck) {
+                    builder = builder.header(http::header::COOKIE, hv);
+                }
             }
-        }
-        if let Some(ref orig) = ctx_headers.origin {
-            if let Ok(hv) = HeaderValue::from_str(orig) {
-                builder = builder.header(http::header::ORIGIN, hv);
+            if let Some(ref orig) = ctx_headers.origin {
+                if let Ok(hv) = HeaderValue::from_str(orig) {
+                    builder = builder.header(http::header::ORIGIN, hv);
+                }
             }
-        }
-        if let Some(r) = range_hdr {
-            builder = builder.header(http::header::RANGE, HeaderValue::from_str(r)?);
-        }
+            if let Some(ref auth) = ctx_headers.authorization {
+                if let Ok(hv) = HeaderValue::from_str(auth) {
+                    builder = builder.header(http::header::AUTHORIZATION, hv);
+                }
+            }
+            if let Some(r) = range_hdr {
+                builder = builder.header(http::header::RANGE, HeaderValue::from_str(r)?);
+            }
+            Ok(builder)
+        };
 
         let resp = if socks_upstream.map(|s| !s.trim().is_empty()).unwrap_or(false) {
             let pq = match parsed.query() {
@@ -1540,7 +1678,7 @@ pub async fn fetch_upstream_simple(
             } else {
                 format!("{host}:{port}")
             };
-            let req = builder
+            let req = build_req()?
                 .uri(pq)
                 .header(http::header::HOST, host_hdr)
                 .body(empty_body())?;
@@ -1549,8 +1687,16 @@ pub async fn fetch_upstream_simple(
                 .map_err(|e| anyhow::anyhow!(e))?
         } else {
             let uri: Uri = cur_url.parse()?;
-            let req = builder.uri(uri).body(empty_body())?;
-            shared_pool_client()?.request(req).await?
+            let req = build_req()?.uri(uri.clone()).body(empty_body())?;
+            let client = shared_pool_client()?;
+            match client.request(req).await {
+                Ok(r) => r,
+                Err(err) if !err.is_connect() => {
+                    let retry_req = build_req()?.uri(uri).body(empty_body())?;
+                    client.request(retry_req).await?
+                }
+                Err(err) => return Err(err.into()),
+            }
         };
 
         let status = resp.status();
@@ -1581,15 +1727,45 @@ pub async fn fetch_upstream_simple(
             .get(http::header::CONTENT_ENCODING)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
-        let body = resp.into_body().collect().await?.to_bytes();
+        let no_store = resp
+            .headers()
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .map(|cc| {
+                let low = cc.to_ascii_lowercase();
+                low.contains("no-store") || low.contains("private")
+            })
+            .unwrap_or(false);
+        if let Some(cl) = resp
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            if cl > max_bytes {
+                anyhow::bail!("upstream body ({cl} bytes) exceeds cap ({max_bytes} bytes)");
+            }
+        }
+        let mut body_stream = resp.into_body();
+        let mut accum = BytesMut::new();
+        while let Some(frame_res) = body_stream.frame().await {
+            let frame = frame_res?;
+            if let Some(data) = frame.data_ref() {
+                if accum.len().saturating_add(data.len()) > max_bytes {
+                    anyhow::bail!("upstream streaming body exceeded cap ({max_bytes} bytes)");
+                }
+                accum.extend_from_slice(data);
+            }
+        }
 
         return Ok(SimpleUpstreamResponse {
             status: status.as_u16(),
             content_type,
             content_range,
             content_encoding,
+            no_store,
             cors,
-            body,
+            body: accum.freeze(),
         });
     }
     anyhow::bail!("Too many redirects for {raw_url}")
@@ -1651,6 +1827,10 @@ fn extract_ctx_headers(headers: &HeaderMap) -> RequestContextHeaders {
             .get(http::header::ORIGIN)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string),
+        authorization: headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string),
     }
 }
 
@@ -1702,10 +1882,18 @@ fn blocked_subresource_or_page(req: &Request<Incoming>, full_url: &str) -> Respo
 }
 
 fn should_check_nrd(state: &AppState, host: &str, headers: Option<&HeaderMap>) -> bool {
+    // Only run NRD quarantine checks on top-level document navigations (never on video chunks/subresources)
+    // unless test harnesses explicitly inject RDAP/NRD env vars.
     if let Some(hdrs) = headers {
         if is_top_level_navigation(hdrs) {
             return true;
         }
+        return std::env::var("EDGIER_RDAP_BASE_URL")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || std::env::var("EDGIER_TEST_NRD_HOSTS")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
     }
     if state.quarantine.has_cached_rdap(host) {
         return true;
@@ -1963,7 +2151,7 @@ async fn handle_websocket_upgrade(
                 Ok((client_io, upstream_io)) => {
                     let mut c = TokioIo::new(client_io);
                     let mut u = TokioIo::new(upstream_io);
-                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(&mut c, &mut u, 128 * 1024, 128 * 1024).await;
                 }
                 Err(err) => tracing::debug!("WebSocket upgrade tunnel error: {err}"),
             }

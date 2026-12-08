@@ -209,6 +209,8 @@
           isPrivateWindow = Boolean(res.isPrivate) || inIncognito;
           if (isPrivateWindow && res.isLocked) {
             showCurtain();
+          } else {
+            removeCurtain();
           }
         }
       });
@@ -243,13 +245,15 @@
     });
   }
 
-  // Ctrl+Shift+L locks ONLY in Private / Incognito windows
+  // Ctrl+Shift+L requests lock via Service Worker (only locks if Private PIN Lock is enabled + configured)
   window.addEventListener('keydown', (e) => {
     if (!isPrivateWindow) return;
     if (e.ctrlKey && e.shiftKey && !e.altKey && String(e.key).toLowerCase() === 'l') {
       e.preventDefault();
       e.stopPropagation();
-      showCurtain();
+      chrome.runtime.sendMessage({ type: 'EDGIER_LOCK_PRIVATE_NOW' }, () => {
+        void chrome.runtime?.lastError;
+      });
     }
   }, true);
 })();

@@ -1,10 +1,11 @@
 use bytes::{Bytes, BytesMut};
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
+use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use url::Url;
 
 pub const PREFETCH_CHUNK_SIZE: u64 = 4 * 1024 * 1024; // 4 MiB aligned chunks
@@ -110,36 +111,61 @@ pub struct RequestContextHeaders {
     pub referer: Option<String>,
     pub cookie: Option<String>,
     pub origin: Option<String>,
+    pub authorization: Option<String>,
+}
+
+pub struct ForegroundMediaGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for ForegroundMediaGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
 }
 
 pub struct MediaAccelerator {
     pub chunks: Cache<(String, u64), Bytes>,
+    pub pinned_chunk_0: Cache<String, Bytes>,
     pub meta: Cache<String, MediaMeta>,
     pub hls_segments: Cache<String, CachedHlsSegment>,
     pub hls_next_segments: Cache<String, Vec<String>>,
     pub latest_chunk_per_url: DashMap<String, u64>,
     pub adaptive_state: DashMap<String, AdaptiveStreamState>,
-    pub in_flight_chunks: DashSet<(String, u64)>,
-    pub in_flight_hls: DashSet<String>,
+    pub in_flight_chunks: DashMap<(String, u64), Arc<Notify>>,
+    pub in_flight_hls: DashMap<String, Arc<Notify>>,
     pub range_prefetch_sem: Arc<Semaphore>,
     pub hls_prefetch_sem: Arc<Semaphore>,
+    pub active_foreground_media: Arc<AtomicU64>,
     pub adaptive_ramp_events: AtomicU64,
     pub adaptive_backoff_events: AtomicU64,
     pub seek_cancel_events: AtomicU64,
+    pub singleflight_hits: AtomicU64,
 }
 
 impl MediaAccelerator {
     pub fn new() -> Self {
         Self {
             chunks: Cache::builder()
+                .eviction_policy(EvictionPolicy::lru())
                 .max_capacity(MAX_CACHED_CHUNKS)
                 .time_to_live(Duration::from_secs(180))
+                .build(),
+            pinned_chunk_0: Cache::builder()
+                .eviction_policy(EvictionPolicy::lru())
+                .max_capacity(32)
+                .time_to_live(Duration::from_secs(300))
                 .build(),
             meta: Cache::builder()
                 .max_capacity(256)
                 .time_to_live(Duration::from_secs(300))
                 .build(),
             hls_segments: Cache::builder()
+                .eviction_policy(EvictionPolicy::lru())
                 .max_capacity(MAX_HLS_SEGMENTS)
                 .time_to_live(Duration::from_secs(180))
                 .build(),
@@ -149,23 +175,90 @@ impl MediaAccelerator {
                 .build(),
             latest_chunk_per_url: DashMap::new(),
             adaptive_state: DashMap::new(),
-            in_flight_chunks: DashSet::new(),
-            in_flight_hls: DashSet::new(),
+            in_flight_chunks: DashMap::new(),
+            in_flight_hls: DashMap::new(),
             range_prefetch_sem: Arc::new(Semaphore::new(MAX_ADAPTIVE_STREAMS as usize)),
-            hls_prefetch_sem: Arc::new(Semaphore::new(MAX_ADAPTIVE_STREAMS as usize)),
+            // Limit concurrent HLS prefetch streams to 2 so rolling lookahead warms 6 segments
+            // smoothly without ever starving foreground playback on a single H2 socket.
+            hls_prefetch_sem: Arc::new(Semaphore::new(2)),
+            active_foreground_media: Arc::new(AtomicU64::new(0)),
             adaptive_ramp_events: AtomicU64::new(0),
             adaptive_backoff_events: AtomicU64::new(0),
             seek_cancel_events: AtomicU64::new(0),
+            singleflight_hits: AtomicU64::new(0),
         }
     }
 
+    pub fn enter_foreground_media(&self) -> ForegroundMediaGuard {
+        self.active_foreground_media.fetch_add(1, Ordering::Relaxed);
+        ForegroundMediaGuard {
+            counter: Arc::clone(&self.active_foreground_media),
+        }
+    }
+
+    pub fn foreground_media_busy(&self) -> bool {
+        self.active_foreground_media.load(Ordering::Relaxed) > 0
+    }
+
+    /// Singleflight waiter: if a prefetcher is already downloading this HLS segment,
+    /// wait briefly for it to land in RAM instead of firing a duplicate upstream GET.
+    pub async fn wait_for_in_flight_hls(&self, url: &str, max_wait: Duration) -> Option<CachedHlsSegment> {
+        if let Some(seg) = self.hls_segments.get(url) {
+            return Some(seg);
+        }
+        let notify = self.in_flight_hls.get(url).map(|n| Arc::clone(&*n))?;
+        let _ = tokio::time::timeout(max_wait, notify.notified()).await;
+        let hit = self.hls_segments.get(url);
+        if hit.is_some() {
+            self.singleflight_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    /// Singleflight waiter for 4 MiB Range chunks: attaches foreground playback to an
+    /// active prefetch download so both requests share a single upstream stream.
+    pub async fn wait_for_in_flight_chunk(&self, url: &str, chunk_idx: u64, max_wait: Duration) -> bool {
+        if self.get_chunk(url, chunk_idx).is_some() {
+            return true;
+        }
+        let notify = match self.in_flight_chunks.get(&(url.to_string(), chunk_idx)) {
+            Some(n) => Arc::clone(&*n),
+            None => return false,
+        };
+        let _ = tokio::time::timeout(max_wait, notify.notified()).await;
+        let hit = self.get_chunk(url, chunk_idx).is_some();
+        if hit {
+            self.singleflight_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    pub fn get_chunk(&self, url: &str, chunk_idx: u64) -> Option<Bytes> {
+        if chunk_idx == 0 {
+            if let Some(pinned) = self.pinned_chunk_0.get(url) {
+                return Some(pinned);
+            }
+        }
+        self.chunks.get(&(url.to_string(), chunk_idx))
+    }
+
     pub fn note_active_chunk(&self, url: &str, chunk_idx: u64) {
+        if self.latest_chunk_per_url.len() > 256 {
+            self.latest_chunk_per_url.clear();
+        }
+        if self.adaptive_state.len() > 256 {
+            self.adaptive_state.clear();
+        }
         let prev = self.latest_chunk_per_url.insert(url.to_string(), chunk_idx);
         if let Some(prev_idx) = prev {
             if chunk_idx.abs_diff(prev_idx) > 2 {
                 let mut entry = self.adaptive_state.entry(url.to_string()).or_default();
                 entry.seek_generation = entry.seek_generation.saturating_add(1);
                 self.seek_cancel_events.fetch_add(1, Ordering::Relaxed);
+            } else if chunk_idx >= 3 {
+                // Evict already-played chunks (never chunk 0, which is pinned separately)
+                // so forward lookahead never competes with stale history for RAM slots.
+                self.chunks.invalidate(&(url.to_string(), chunk_idx - 2));
             }
         }
     }
@@ -290,7 +383,7 @@ impl MediaAccelerator {
             let end_chunk = desired_end / PREFETCH_CHUNK_SIZE;
 
             if start_chunk == end_chunk {
-                let chunk_bytes = self.chunks.get(&(url.to_string(), start_chunk))?;
+                let chunk_bytes = self.get_chunk(url, start_chunk)?;
                 let chunk_base = start_chunk * PREFETCH_CHUNK_SIZE;
                 let offset_in_chunk = (req_start - chunk_base) as usize;
                 let end_in_chunk = (desired_end - chunk_base) as usize;
@@ -310,7 +403,7 @@ impl MediaAccelerator {
 
             let mut out = BytesMut::with_capacity(total_wanted as usize);
             for idx in start_chunk..=end_chunk {
-                let chunk_bytes = self.chunks.get(&(url.to_string(), idx))?;
+                let chunk_bytes = self.get_chunk(url, idx)?;
                 let chunk_base = idx * PREFETCH_CHUNK_SIZE;
                 if chunk_bytes.is_empty() {
                     return None;
@@ -349,7 +442,7 @@ impl MediaAccelerator {
         // or a contiguous 2-chunk (8 MiB) burst; otherwise let the browser stream continuously
         // from upstream without artificial 4 MiB reconnect stalls.
         let start_chunk = req_start / PREFETCH_CHUNK_SIZE;
-        let first_chunk = self.chunks.get(&(url.to_string(), start_chunk))?;
+        let first_chunk = self.get_chunk(url, start_chunk)?;
         let chunk_base = start_chunk * PREFETCH_CHUNK_SIZE;
         let offset_in_chunk = (req_start - chunk_base) as usize;
         if offset_in_chunk >= first_chunk.len() {
@@ -371,7 +464,7 @@ impl MediaAccelerator {
         }
 
         if first_chunk.len() as u64 == PREFETCH_CHUNK_SIZE {
-            if let Some(second_chunk) = self.chunks.get(&(url.to_string(), start_chunk + 1)) {
+            if let Some(second_chunk) = self.get_chunk(url, start_chunk + 1) {
                 let second_base = (start_chunk + 1) * PREFETCH_CHUNK_SIZE;
                 let second_end_abs =
                     (second_base + second_chunk.len() as u64 - 1).min(meta.total_bytes - 1);
@@ -434,6 +527,9 @@ impl MediaAccelerator {
 
     pub fn cache_chunk(&self, url: &str, chunk_idx: u64, data: Bytes) {
         if !data.is_empty() && data.len() as u64 <= PREFETCH_CHUNK_SIZE {
+            if chunk_idx == 0 {
+                self.pinned_chunk_0.insert(url.to_string(), data.clone());
+            }
             self.chunks.insert((url.to_string(), chunk_idx), data);
         }
     }
@@ -529,6 +625,11 @@ pub fn detect_drm_in_m3u8(body: &str) -> bool {
 }
 
 pub fn extract_hls_segment_urls(base_url: &str, m3u8_text: &str, limit: usize) -> Vec<String> {
+    // Byte-range HLS playlists reuse one large .mp4/.ts URI with per-segment byte offsets;
+    // prefetching those URIs without a Range header would download the entire multi-GB file.
+    if m3u8_text.contains("#EXT-X-BYTERANGE") {
+        return Vec::new();
+    }
     let Ok(base) = Url::parse(base_url) else {
         return Vec::new();
     };
@@ -601,7 +702,11 @@ pub fn reorder_hls_master_for_height(m3u8_text: &str, target_height: u32) -> Opt
                 bandwidth,
                 lines: block_lines,
             });
-        } else if variants.is_empty() {
+        } else if variants.is_empty()
+            || trimmed.starts_with("#EXT-X-MEDIA:")
+            || trimmed.starts_with("#EXT-X-INDEPENDENT-SEGMENTS")
+            || trimmed.starts_with("#EXT-X-START:")
+        {
             prefix.push(lines[i].to_string());
             i += 1;
         } else {
@@ -715,7 +820,11 @@ pub fn spawn_range_prefetch(
             break;
         }
         let key = (url.clone(), idx);
-        if accel.chunks.get(&key).is_some() || !accel.in_flight_chunks.insert(key.clone()) {
+        if accel.get_chunk(&url, idx).is_some() || accel.in_flight_chunks.contains_key(&key) {
+            continue;
+        }
+        let notify = Arc::new(Notify::new());
+        if accel.in_flight_chunks.insert(key.clone(), Arc::clone(&notify)).is_some() {
             continue;
         }
         let accel_c = Arc::clone(&accel);
@@ -723,6 +832,10 @@ pub fn spawn_range_prefetch(
         let hdrs_c = headers.clone();
         let socks_c = socks_upstream.clone();
         tokio::spawn(async move {
+            // Brief yield if a foreground playback request is actively starting on this host.
+            if accel_c.foreground_media_busy() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
             if let Ok(_permit) = accel_c.range_prefetch_sem.acquire().await {
                 let seeked = accel_c.current_seek_generation(&url_c) != spawn_gen;
                 let stale = seeked
@@ -739,12 +852,13 @@ pub fn spawn_range_prefetch(
                     let t0 = Instant::now();
                     let fetched = tokio::time::timeout(
                         Duration::from_secs(20),
-                        crate::proxy::fetch_upstream_simple(
+                        crate::proxy::fetch_upstream_simple_capped(
                             "GET",
                             &url_c,
                             Some(&range_val),
                             &hdrs_c,
                             socks_c.as_deref(),
+                            (PREFETCH_CHUNK_SIZE as usize) + 64 * 1024,
                         ),
                     )
                     .await;
@@ -755,7 +869,7 @@ pub fn spawn_range_prefetch(
                                 .as_deref()
                                 .map(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity"))
                                 .unwrap_or(false);
-                            if !is_encoded {
+                            if !is_encoded && !resp.no_store {
                                 if let Some((cs, ce, ct_total)) =
                                     resp.content_range.as_deref().and_then(parse_content_range)
                                 {
@@ -812,6 +926,7 @@ pub fn spawn_range_prefetch(
                 }
             }
             accel_c.in_flight_chunks.remove(&(url_c, idx));
+            notify.notify_waiters();
         });
     }
 }
@@ -821,6 +936,16 @@ pub fn spawn_hls_prefetch(
     segment_urls: Vec<String>,
     headers: RequestContextHeaders,
     socks_upstream: Option<String>,
+) {
+    spawn_hls_prefetch_with_delay(accel, segment_urls, headers, socks_upstream, 0);
+}
+
+pub fn spawn_hls_prefetch_with_delay(
+    accel: Arc<MediaAccelerator>,
+    segment_urls: Vec<String>,
+    headers: RequestContextHeaders,
+    socks_upstream: Option<String>,
+    initial_delay_ms: u64,
 ) {
     let host_key = segment_urls
         .first()
@@ -834,8 +959,12 @@ pub fn spawn_hls_prefetch(
     };
     for seg_url in segment_urls.into_iter().take(limit) {
         if accel.hls_segments.get(&seg_url).is_some()
-            || !accel.in_flight_hls.insert(seg_url.clone())
+            || accel.in_flight_hls.contains_key(&seg_url)
         {
+            continue;
+        }
+        let notify = Arc::new(Notify::new());
+        if accel.in_flight_hls.insert(seg_url.clone(), Arc::clone(&notify)).is_some() {
             continue;
         }
         let accel_c = Arc::clone(&accel);
@@ -843,16 +972,23 @@ pub fn spawn_hls_prefetch(
         let socks_c = socks_upstream.clone();
         let hk = host_key.clone();
         tokio::spawn(async move {
+            if initial_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(initial_delay_ms)).await;
+            }
+            if accel_c.foreground_media_busy() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
             if let Ok(_permit) = accel_c.hls_prefetch_sem.acquire().await {
                 let t0 = Instant::now();
                 let fetched = tokio::time::timeout(
                     Duration::from_secs(20),
-                    crate::proxy::fetch_upstream_simple(
+                    crate::proxy::fetch_upstream_simple_capped(
                         "GET",
                         &seg_url,
                         None,
                         &hdrs_c,
                         socks_c.as_deref(),
+                        MAX_HLS_SEGMENT_BYTES,
                     ),
                 )
                 .await;
@@ -863,7 +999,7 @@ pub fn spawn_hls_prefetch(
                             .as_deref()
                             .map(|e| !e.trim().is_empty() && !e.trim().eq_ignore_ascii_case("identity"))
                             .unwrap_or(false);
-                        if !is_encoded {
+                        if !is_encoded && !resp.no_store {
                             let byte_len = resp.body.len() as u64;
                             let ct = resp
                                 .content_type
@@ -889,6 +1025,7 @@ pub fn spawn_hls_prefetch(
                 }
             }
             accel_c.in_flight_hls.remove(&seg_url);
+            notify.notify_waiters();
         });
     }
 }
@@ -981,5 +1118,67 @@ mod tests {
         assert!(cors.matches_if_range(None));
         assert!(cors.matches_if_range(Some("\"v1\"")));
         assert!(!cors.matches_if_range(Some("\"v2\"")));
+    }
+
+    #[test]
+    fn extract_hls_skips_byterange_playlists_to_prevent_unbounded_download() {
+        let byterange_m3u8 = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-VERSION:4\n",
+            "#EXT-X-TARGETDURATION:6\n",
+            "#EXTINF:6.0,\n",
+            "#EXT-X-BYTERANGE:500000@0\n",
+            "full-movie.mp4\n",
+            "#EXT-X-ENDLIST\n"
+        );
+        let segs = super::extract_hls_segment_urls(
+            "https://cdn.example.com/playlist.m3u8",
+            byterange_m3u8,
+            50,
+        );
+        assert!(segs.is_empty(), "BYTERANGE playlists must never trigger unbounded full-file GETs");
+    }
+
+    #[tokio::test]
+    async fn singleflight_coalesces_foreground_onto_inflight_hls_prefetch() {
+        let accel = std::sync::Arc::new(MediaAccelerator::new());
+        let seg_url = "https://cdn.example.com/seg1.ts".to_string();
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        accel.in_flight_hls.insert(seg_url.clone(), std::sync::Arc::clone(&notify));
+
+        let accel_bg = std::sync::Arc::clone(&accel);
+        let seg_bg = seg_url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            accel_bg.cache_hls_segment(
+                &seg_bg,
+                super::CachedHlsSegment {
+                    content_type: "video/mp2t".to_string(),
+                    cors: super::CachedCorsHeaders::default(),
+                    data: bytes::Bytes::from_static(b"TS_FRAME_DATA"),
+                },
+            );
+            accel_bg.in_flight_hls.remove(&seg_bg);
+            notify.notify_waiters();
+        });
+
+        let hit = accel
+            .wait_for_in_flight_hls(&seg_url, Duration::from_secs(1))
+            .await
+            .expect("foreground should coalesce onto in-flight prefetcher");
+        assert_eq!(&hit.data[..], b"TS_FRAME_DATA");
+        assert_eq!(accel.singleflight_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pinned_chunk_zero_survives_cache_churn() {
+        let accel = MediaAccelerator::new();
+        let url = "https://cdn.example.com/instant.mp4";
+        accel.cache_chunk(url, 0, bytes::Bytes::from_static(b"MOOV_INIT_HEADER"));
+        assert!(accel.pinned_chunk_0.get(url).is_some());
+        assert_eq!(
+            accel.get_chunk(url, 0).as_deref(),
+            Some(&b"MOOV_INIT_HEADER"[..])
+        );
     }
 }

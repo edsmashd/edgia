@@ -129,6 +129,8 @@ pub struct EdgierConfig {
     pub socks_upstream: Option<String>,
     #[serde(default)]
     pub pin_hash_phc: Option<String>,
+    #[serde(default)]
+    pub pin_lock_enabled: bool,
     pub pin_idle_seconds: u64,
     pub pin_lock_on_minimize: bool,
     pub vault_idle_seconds: u64,
@@ -152,6 +154,7 @@ impl Default for EdgierConfig {
             site_profiles: HashMap::new(),
             socks_upstream: None,
             pin_hash_phc: None,
+            pin_lock_enabled: false,
             pin_idle_seconds: 300,
             pin_lock_on_minimize: true,
             vault_idle_seconds: 900,
@@ -180,6 +183,7 @@ pub struct ConfigPatch {
     pub site_profiles: Option<HashMap<String, SiteProtectionLevel>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub socks_upstream: Option<Option<String>>,
+    pub pin_lock_enabled: Option<bool>,
     pub pin_idle_seconds: Option<u64>,
     pub pin_lock_on_minimize: Option<bool>,
     pub vault_idle_seconds: Option<u64>,

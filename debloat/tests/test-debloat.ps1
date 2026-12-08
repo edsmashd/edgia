@@ -66,7 +66,7 @@ Assert-True (Test-Path -LiteralPath $policiesPath) "Missing $policiesPath"
 $doc = Get-Content -LiteralPath $policiesPath -Raw -Encoding UTF8 | ConvertFrom-Json
 Assert-True ($doc.schema_version -eq 1) 'schema_version must be 1'
 Assert-True ($doc.registry_subkey -eq 'SOFTWARE\Policies\Microsoft\Edge') 'registry_subkey mismatch'
-Assert-True ($doc.policies.Count -eq 51) "Expected 51 policies, found $($doc.policies.Count)"
+Assert-True ($doc.policies.Count -eq 58) "Expected 58 policies, found $($doc.policies.Count)"
 
 $expectedPolicies = [ordered]@{
     HubsSidebarEnabled                          = @{ type = 'DWord'; value = 0 }
@@ -120,6 +120,13 @@ $expectedPolicies = [ordered]@{
     NewTabPageBingChatEnabled                   = @{ type = 'DWord'; value = 0 }
     NewTabPagePrerenderEnabled                  = @{ type = 'DWord'; value = 0 }
     ShowDownloadsToolbarButton                  = @{ type = 'DWord'; value = 1 }
+    AudioProcessHighPriorityEnabled             = @{ type = 'DWord'; value = 1 }
+    HardwareAccelerationModeEnabled             = @{ type = 'DWord'; value = 1 }
+    NetworkPredictionOptions                    = @{ type = 'DWord'; value = 0 }
+    QuicAllowed                                 = @{ type = 'DWord'; value = 1 }
+    BuiltInDnsClientEnabled                     = @{ type = 'DWord'; value = 1 }
+    IntensiveWakeUpThrottlingEnabled            = @{ type = 'DWord'; value = 1 }
+    SleepingTabsBlockedForUrls                  = @{ type = 'StringList'; value = @('meet.google.com') }
 }
 
 $obsoleteKeys = @(

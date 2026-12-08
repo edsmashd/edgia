@@ -214,6 +214,7 @@ export function validateSettingsBackupPayload(raw) {
 
   if (s.pin_config && typeof s.pin_config === 'object') {
     localPatch.edgier_pin_config = {
+      enabled: false,
       idleSeconds: Math.max(15, Number(s.pin_config.idleSeconds) || 120),
       lockOnMinimize: s.pin_config.lockOnMinimize !== false
     };

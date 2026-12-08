@@ -16,5 +16,6 @@ pub mod state;
 pub mod tls_ca;
 pub mod updater;
 pub mod vault;
+pub mod win_qos;
 pub mod win_taskbar;
 pub mod win_tray;

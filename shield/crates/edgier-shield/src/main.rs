@@ -52,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     edgier_core::win_taskbar::spawn_taskbar_identity_watcher();
+    let qos_handle = edgier_core::win_qos::spawn_qos_daemon(Arc::clone(&state));
 
     let mut warm_urls = Arc::clone(&*state.config.read().expect("config lock poisoned"))
         .startup_pinned_urls
@@ -90,6 +91,7 @@ async fn main() -> anyhow::Result<()> {
 
     reaper_handle.abort();
     updater_handle.abort();
+    qos_handle.abort();
     state.vault.lock();
     Ok(())
 }

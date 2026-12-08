@@ -758,6 +758,9 @@ pub fn spawn_update_scheduler(state: Arc<AppState>) -> tokio::task::JoinHandle<(
         let mut tick = tokio::time::interval(Duration::from_secs(15 * 60));
         loop {
             tick.tick().await;
+            if crate::win_qos::is_high_priority_session(&state) {
+                continue;
+            }
             let cfg = state.updater.config_snapshot();
             let st = state.updater.state_snapshot();
             let now_local = Local::now();

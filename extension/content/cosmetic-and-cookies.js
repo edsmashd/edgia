@@ -508,18 +508,32 @@
     return false;
   }
 
+  const COLLAPSE_STYLE_ID = 'edgier-collapse-style';
+
+  function ensureCollapseStyle() {
+    if (document.getElementById(COLLAPSE_STYLE_ID) || !document.documentElement) return;
+    const s = document.createElement('style');
+    s.id = COLLAPSE_STYLE_ID;
+    s.textContent = '[data-edgier-collapsed="1"] { display: none !important; height: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; }';
+    (document.head || document.documentElement).appendChild(s);
+  }
+
   function collapseElementBox(el) {
     if (!el || el.dataset?.edgierCollapsed === '1') return;
+    ensureCollapseStyle();
+    // Use data attribute + stylesheet rule instead of inline style="" mutations so dark-exclude.js
+    // never fires a style MutationObserver rebuild during page/video rendering.
     el.dataset.edgierCollapsed = '1';
-    el.style.setProperty('display', 'none', 'important');
-    el.style.setProperty('height', '0', 'important');
-    el.style.setProperty('min-height', '0', 'important');
-    el.style.setProperty('margin', '0', 'important');
-    el.style.setProperty('padding', '0', 'important');
+  }
+
+  function isVideoPlaybackActive() {
+    const st = document.documentElement?.dataset?.edgierVideoState;
+    return st === 'playing' || st === 'fullscreen';
   }
 
   function collapseEmptyAdSlots() {
     if (currentSiteLevel === 'native' || isRealtimeAppHost(window.location.hostname) || !document.body) return;
+    if (isVideoPlaybackActive()) return;
 
     // 1. Walk up to 3 ancestor wrappers around explicit ad slots & ad iframes
     const adNodes = document.querySelectorAll(AD_SLOT_QUERY);
@@ -572,7 +586,7 @@
   function ensureCollapseObserver() {
     if (collapseObserver || !document.body || isRealtimeAppHost(window.location.hostname)) return;
     collapseObserver = new MutationObserver((mutations) => {
-      if (currentSiteLevel === 'native' || isRealtimeAppHost(window.location.hostname)) return;
+      if (currentSiteLevel === 'native' || isRealtimeAppHost(window.location.hostname) || isVideoPlaybackActive()) return;
       let addedElem = false;
       for (let i = 0; i < mutations.length; i++) {
         if (mutations[i].addedNodes && mutations[i].addedNodes.length > 0) {

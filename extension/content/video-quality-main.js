@@ -165,10 +165,23 @@
     return true;
   }
 
+  function buildYouTubeQualityRange(availableLevels, targetHeight) {
+    const chosen = pickBestYouTubeQuality(availableLevels, targetHeight);
+    if (!chosen) return null;
+    const valid = (availableLevels || []).filter((lvl) => lvl && lvl !== 'auto' && YT_LEVEL_HEIGHT[lvl]);
+    // Keep a downward ABR safety floor (e.g. medium/360p or lowest available) so YouTube
+    // prefers `chosen` via setPlaybackQuality() yet can gracefully dip instead of buffering.
+    const floor = valid.includes('medium')
+      ? 'medium'
+      : (valid[valid.length - 1] || chosen);
+    return { min: floor, max: chosen };
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       pickBestQualityHeight,
       pickBestYouTubeQuality,
+      buildYouTubeQualityRange,
       parseHeightHint,
       pickBestLevelIndex,
       findBufferedGapJumpTarget,
@@ -189,36 +202,64 @@
   }
 
   let lastAppliedYtKey = '';
+  let manualYtOverrideVideoId = '';
   let ytRetryTimerA = null;
   let ytRetryTimerB = null;
   const appliedVideoSrcs = new WeakMap();
   const appliedHlsSrcs = new WeakMap();
+  const trackedVideos = new Set();
+
+  function trackVideoElement(video) {
+    if (video && video.tagName === 'VIDEO') {
+      trackedVideos.add(video);
+    }
+  }
 
   function isYouTubeHost() {
     return /(^|\.)(youtube|youtube-nocookie)\.com$/i.test(location.hostname);
   }
 
-  function applyYouTubeQuality() {
+  // Respect manual user quality selections in YouTube's gear menu
+  if (isYouTubeHost()) {
+    document.addEventListener('click', (e) => {
+      if (!e.isTrusted) return;
+      const item = e.target instanceof Element ? e.target.closest('.ytp-quality-menu .ytp-menuitem') : null;
+      if (item) {
+        manualYtOverrideVideoId = new URLSearchParams(location.search).get('v') || location.pathname;
+      }
+    }, { capture: true, passive: true });
+  }
+
+  function applyYouTubeQuality(forceAfterFirstFrame = false) {
     const target = getPreferredHeight();
     if (target <= 0) return true;
     if (!isYouTubeHost()) return true;
 
+    const videoId = new URLSearchParams(location.search).get('v') || location.pathname;
+    if (manualYtOverrideVideoId && manualYtOverrideVideoId === videoId) return true;
+
     const player = document.getElementById('movie_player');
     if (!player || typeof player.getAvailableQualityLevels !== 'function') return false;
 
-    const videoId = new URLSearchParams(location.search).get('v') || location.pathname;
+    const mainVideo = player.querySelector('video.html5-main-video') || player.querySelector('video');
+    // Fast-Start First: NEVER lock quality before frame 1 has started decoding/playing,
+    // so playback begins instantaneously and upgrades seamlessly once frame 1 is on screen.
+    if (!forceAfterFirstFrame && mainVideo && (mainVideo.readyState < 2 || (mainVideo.currentTime || 0) < 0.05)) {
+      return false;
+    }
+
     const key = `${videoId}:${target}`;
     if (lastAppliedYtKey === key) return true;
 
     try {
       const levels = player.getAvailableQualityLevels();
-      const chosen = pickBestYouTubeQuality(levels, target);
-      if (!chosen) return false;
+      const range = buildYouTubeQualityRange(levels, target);
+      if (!range) return false;
       if (typeof player.setPlaybackQualityRange === 'function') {
-        player.setPlaybackQualityRange(chosen, chosen);
+        player.setPlaybackQualityRange(range.min, range.max);
       }
       if (typeof player.setPlaybackQuality === 'function') {
-        player.setPlaybackQuality(chosen);
+        player.setPlaybackQuality(range.max);
       }
       lastAppliedYtKey = key;
       return true;
@@ -229,20 +270,18 @@
 
   function scheduleYouTubeRetry(delayMs = 0) {
     if (!isYouTubeHost()) return;
+    const run = () => {
+      if (!applyYouTubeQuality(false)) {
+        if (ytRetryTimerA) clearTimeout(ytRetryTimerA);
+        if (ytRetryTimerB) clearTimeout(ytRetryTimerB);
+        ytRetryTimerA = setTimeout(() => applyYouTubeQuality(false), 600);
+        ytRetryTimerB = setTimeout(() => applyYouTubeQuality(true), 1800);
+      }
+    };
     if (delayMs > 0) {
-      setTimeout(() => {
-        if (!applyYouTubeQuality()) {
-          if (ytRetryTimerA) clearTimeout(ytRetryTimerA);
-          if (ytRetryTimerB) clearTimeout(ytRetryTimerB);
-          ytRetryTimerA = setTimeout(applyYouTubeQuality, 500);
-          ytRetryTimerB = setTimeout(applyYouTubeQuality, 1500);
-        }
-      }, delayMs);
-    } else if (!applyYouTubeQuality()) {
-      if (ytRetryTimerA) clearTimeout(ytRetryTimerA);
-      if (ytRetryTimerB) clearTimeout(ytRetryTimerB);
-      ytRetryTimerA = setTimeout(applyYouTubeQuality, 500);
-      ytRetryTimerB = setTimeout(applyYouTubeQuality, 1500);
+      setTimeout(run, delayMs);
+    } else {
+      run();
     }
   }
 
@@ -307,7 +346,7 @@
       } catch {}
     }
 
-    // 3. Video.js with videojs-contrib-quality-levels
+    // 3. Video.js with videojs-contrib-quality-levels (cap ceiling without killing downward ABR)
     const vjsPlayer = findVideoJsPlayer(video);
     if (vjsPlayer && typeof vjsPlayer.qualityLevels === 'function') {
       hasPlayerApi = true;
@@ -320,8 +359,11 @@
           }
           const bestIdx = pickBestLevelIndex(list, target);
           if (bestIdx >= 0) {
+            const bestH = Number(list[bestIdx]?.height) || target;
             for (let i = 0; i < ql.length; i += 1) {
-              ql[i].enabled = i === bestIdx;
+              const h = Number(ql[i]?.height) || 0;
+              // Keep all levels <= bestH enabled so VHS ABR can dip smoothly instead of buffering
+              ql[i].enabled = h === 0 || h <= bestH || i === bestIdx;
             }
             appliedVideoSrcs.set(video, srcKey);
             return;
@@ -330,27 +372,30 @@
       } catch {}
     }
 
-    // 4. Multi-<source> elements with resolution attributes/hints
-    const sources = Array.from(video.querySelectorAll('source'));
-    if (sources.length > 1) {
-      const scored = sources
-        .map((s) => ({
-          el: s,
-          h: Number(s.getAttribute('size') || s.getAttribute('data-res') || '')
-            || parseHeightHint(s.getAttribute('label') || s.getAttribute('title') || s.getAttribute('src'))
-        }))
-        .filter((x) => x.h);
-      if (scored.length > 1) {
-        const bestH = pickBestQualityHeight(scored.map((x) => x.h), target);
-        const win = scored.find((x) => x.h === bestH);
-        if (win && win.el.src && video.currentSrc !== win.el.src) {
-          const wasPaused = video.paused;
-          const t = video.currentTime || 0;
-          video.src = win.el.src;
-          if (t > 0.5) video.currentTime = t;
-          if (!wasPaused) video.play().catch(() => {});
-          appliedVideoSrcs.set(video, `${win.el.src}:${target}`);
-          return;
+    // 4. Multi-<source> elements: ONLY pick before active stream load (readyState === 0)
+    // and respect browser codec support via canPlayType().
+    if (video.readyState === 0) {
+      const sources = Array.from(video.querySelectorAll('source'));
+      if (sources.length > 1) {
+        const scored = sources
+          .filter((s) => {
+            const t = s.getAttribute('type');
+            return !t || typeof video.canPlayType !== 'function' || video.canPlayType(t) !== '';
+          })
+          .map((s) => ({
+            el: s,
+            h: Number(s.getAttribute('size') || s.getAttribute('data-res') || '')
+              || parseHeightHint(s.getAttribute('label') || s.getAttribute('title') || s.getAttribute('src'))
+          }))
+          .filter((x) => x.h);
+        if (scored.length > 1) {
+          const bestH = pickBestQualityHeight(scored.map((x) => x.h), target);
+          const win = scored.find((x) => x.h === bestH);
+          if (win && win.el.src && video.currentSrc !== win.el.src) {
+            video.src = win.el.src;
+            appliedVideoSrcs.set(video, `${win.el.src}:${target}`);
+            return;
+          }
         }
       }
     }
@@ -366,7 +411,8 @@
     if (typeof origLoadSource !== 'function') return;
     HlsCtor.__edgierHooked = true;
 
-    const eventName = (HlsCtor.Events && HlsCtor.Events.MANIFEST_PARSED) || 'hlsManifestParsed';
+    const parsedEvent = (HlsCtor.Events && HlsCtor.Events.MANIFEST_PARSED) || 'hlsManifestParsed';
+    const bufferedEvent = (HlsCtor.Events && HlsCtor.Events.FRAG_BUFFERED) || 'hlsFragBuffered';
     HlsCtor.prototype.loadSource = function edgierLoadSource(src, ...rest) {
       try {
         const target = getPreferredHeight();
@@ -374,19 +420,29 @@
         if (target > 0 && appliedHlsSrcs.get(this) !== key && typeof this.on === 'function') {
           const onParsed = () => {
             if (typeof this.off === 'function') {
-              this.off(eventName, onParsed);
+              this.off(parsedEvent, onParsed);
             }
             const curTarget = getPreferredHeight();
             if (curTarget <= 0) return;
             const bestIdx = pickBestLevelIndex(this.levels, curTarget);
             if (bestIdx >= 0) {
-              // Start at target quality without setting currentLevel (which flushes already-loaded buffer & locks ABR off)
-              this.startLevel = bestIdx;
-              this.nextLevel = bestIdx;
+              // Fast-Start First: leave startLevel = -1 so segment 0 decodes immediately at
+              // fast-start bitrate; once seg 0 buffers, hint nextAutoLevel (keeps ABR enabled!).
+              const onFirstFrag = () => {
+                if (typeof this.off === 'function') {
+                  this.off(bufferedEvent, onFirstFrag);
+                }
+                try {
+                  if (this.autoLevelEnabled !== false) {
+                    this.nextAutoLevel = bestIdx;
+                  }
+                } catch {}
+              };
+              this.on(bufferedEvent, onFirstFrag);
               appliedHlsSrcs.set(this, `${src || ''}:${curTarget}`);
             }
           };
-          this.on(eventName, onParsed);
+          this.on(parsedEvent, onParsed);
         }
       } catch {}
       return origLoadSource.call(this, src, ...rest);
@@ -418,16 +474,21 @@
 
   document.addEventListener('yt-navigate-finish', () => {
     lastAppliedYtKey = '';
-    scheduleYouTubeRetry(350);
+    manualYtOverrideVideoId = '';
+    scheduleYouTubeRetry(450);
   });
   document.addEventListener('yt-player-updated', () => {
-    scheduleYouTubeRetry(250);
+    scheduleYouTubeRetry(350);
   });
-  for (const mediaEvt of ['loadedmetadata', 'canplay', 'play']) {
+  for (const mediaEvt of ['loadedmetadata', 'canplay', 'play', 'playing']) {
     document.addEventListener(mediaEvt, (e) => {
       if (e.target && e.target.tagName === 'VIDEO') {
-        scheduleYouTubeRetry(0);
-        applyHtml5Quality(e.target);
+        trackVideoElement(e.target);
+        if (mediaEvt === 'playing') {
+          scheduleYouTubeRetry(50);
+        } else {
+          applyHtml5Quality(e.target);
+        }
       }
     }, true);
   }
@@ -529,16 +590,16 @@
 
   function collectDocumentVideos() {
     const found = new Set();
-    const walk = (root) => {
-      if (!root || typeof root.querySelectorAll !== 'function') return;
-      for (const v of root.querySelectorAll('video')) {
+    for (const v of document.getElementsByTagName('video')) {
+      found.add(v);
+    }
+    for (const v of trackedVideos) {
+      if (v && v.isConnected) {
         found.add(v);
+      } else {
+        trackedVideos.delete(v);
       }
-      for (const el of root.querySelectorAll('*')) {
-        if (el.shadowRoot) walk(el.shadowRoot);
-      }
-    };
-    walk(document);
+    }
     return Array.from(found);
   }
 
@@ -548,7 +609,11 @@
   function checkAndRecoverBlackVideoSurface(video) {
     if (!video || video.paused || video.ended || video.readyState < 2 || video.videoWidth <= 0) return;
     const now = Date.now();
-    if (now - (lastSurfaceKickAt.get(video) || 0) < 3000) return;
+    if (now - (lastSurfaceKickAt.get(video) || 0) < 5000) return;
+    const rect = video.getBoundingClientRect?.();
+    if (rect && (rect.width < 16 || rect.height < 16 || rect.bottom <= 0 || rect.top >= (window.innerHeight || 900))) {
+      return;
+    }
 
     const startTime = Number(video.currentTime) || 0;
     const startFrames = typeof video.getVideoPlaybackQuality === 'function'
@@ -567,6 +632,7 @@
       }
     }
 
+    // Wait >= 1200ms (covers slow HW decoder re-attach after tab switch without false-positive seeks)
     setTimeout(() => {
       if (vfcId !== null && typeof video.cancelVideoFrameCallback === 'function') {
         try { video.cancelVideoFrameCallback(vfcId); } catch {}
@@ -589,11 +655,12 @@
 
       lastSurfaceKickAt.set(video, Date.now());
       try {
-        // Force DirectComposition layer re-attach + keyframe decode flush without audible skip
+        // Gentle compositor re-attach without synchronous offsetWidth reflow
         const prevTransform = video.style.transform;
         video.style.transform = prevTransform ? `${prevTransform} translateZ(0)` : 'translateZ(0)';
-        void video.offsetWidth;
-        video.style.transform = prevTransform;
+        requestAnimationFrame(() => {
+          video.style.transform = prevTransform;
+        });
         const cur = Number(video.currentTime) || 0;
         if (cur > 0.05) {
           video.currentTime = Math.max(0, cur - 0.001);
@@ -602,8 +669,139 @@
         }
         video.play().catch(() => {});
       } catch {}
-    }, 360);
+    }, 1200);
   }
+
+  // --- Unified Fullscreen & Active-Video Compute Mode Bus ---
+  const FS_SHED_STYLE_ID = 'edgier-video-fs-shed';
+  let currentVideoState = 'idle';
+
+  function clearFullscreenShed() {
+    const styleEl = document.getElementById(FS_SHED_STYLE_ID);
+    if (styleEl) styleEl.remove();
+    const marked = document.querySelectorAll('[data-edgier-fs-ancestor="1"]');
+    for (let i = 0; i < marked.length; i += 1) {
+      marked[i].removeAttribute('data-edgier-fs-ancestor');
+    }
+  }
+
+  function applyFullscreenShed(fsEl) {
+    clearFullscreenShed();
+    if (!fsEl || !document.head) return;
+    let cur = fsEl;
+    while (cur && cur !== document.documentElement) {
+      cur.setAttribute('data-edgier-fs-ancestor', '1');
+      cur = cur.parentElement;
+    }
+    const styleEl = document.createElement('style');
+    styleEl.id = FS_SHED_STYLE_ID;
+    // Pause layout/paint/animations on all offscreen DOM siblings outside the fullscreen video tree
+    // while keeping DirectComposition MPO untouched on the active video surface.
+    styleEl.textContent = [
+      'body > :not([data-edgier-fs-ancestor="1"]) {',
+      '  content-visibility: hidden !important;',
+      '  animation-play-state: paused !important;',
+      '  transition: none !important;',
+      '}',
+      '[data-edgier-fs-ancestor="1"] > :not([data-edgier-fs-ancestor="1"]):not(video) {',
+      '  animation-play-state: paused !important;',
+      '}'
+    ].join('\n');
+    document.head.appendChild(styleEl);
+  }
+
+  function computeVideoState() {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
+    if (fsEl && (fsEl.tagName === 'VIDEO' || fsEl.querySelector?.('video'))) {
+      return { state: 'fullscreen', fsEl };
+    }
+    for (const v of collectDocumentVideos()) {
+      if (v && !v.paused && !v.ended && v.readyState >= 2) {
+        return { state: 'playing', fsEl: null };
+      }
+    }
+    return { state: 'idle', fsEl: null };
+  }
+
+  function syncVideoComputeState() {
+    const { state, fsEl } = computeVideoState();
+    if (state === 'fullscreen' && fsEl) {
+      applyFullscreenShed(fsEl);
+    } else {
+      clearFullscreenShed();
+    }
+    if (state === currentVideoState) return;
+    currentVideoState = state;
+    if (document.documentElement) {
+      document.documentElement.dataset.edgierVideoState = state;
+    }
+    try {
+      document.dispatchEvent(new CustomEvent('edgier:video-state', { detail: { state } }));
+    } catch {}
+    try {
+      window.postMessage({ type: 'EDGIER_VIDEO_STATE', state }, '*');
+    } catch {}
+  }
+
+  for (const ev of ['playing', 'pause', 'ended']) {
+    document.addEventListener(ev, (e) => {
+      if (e.target && e.target.tagName === 'VIDEO') {
+        trackVideoElement(e.target);
+        syncVideoComputeState();
+      }
+    }, true);
+  }
+  document.addEventListener('fullscreenchange', syncVideoComputeState, true);
+  document.addEventListener('webkitfullscreenchange', syncVideoComputeState, true);
+
+  // --- Pre-Play TTFF Accelerator (120ms Hover Preload + Watch-Link Preconnect) ---
+  const preconnectedOrigins = new Set();
+  let hoverPreloadTimer = null;
+
+  function maybePreconnectOrigin(originUrl) {
+    if (!originUrl || preconnectedOrigins.size >= 8 || !document.head) return;
+    if (preconnectedOrigins.has(originUrl)) return;
+    preconnectedOrigins.add(originUrl);
+    const link = document.createElement('link');
+    link.rel = 'preconnect';
+    link.href = originUrl;
+    link.crossOrigin = 'anonymous';
+    document.head.appendChild(link);
+  }
+
+  document.addEventListener('pointerover', (e) => {
+    if (!e.isTrusted || navigator.connection?.saveData) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+
+    const video = target.tagName === 'VIDEO' ? target : target.closest?.('video');
+    if (video && video.paused && video.readyState < 2 && (video.preload === 'none' || video.preload === 'metadata' || !video.preload)) {
+      clearTimeout(hoverPreloadTimer);
+      hoverPreloadTimer = setTimeout(() => {
+        if (video.isConnected && video.paused && video.readyState < 2) {
+          video.preload = 'auto';
+        }
+      }, 120);
+      return;
+    }
+
+    const link = target.closest?.('a[href]');
+    if (link && link.href && /^https?:/i.test(link.href)) {
+      const href = link.href;
+      if (/\/watch\?v=|youtu\.be\/|vimeo\.com\/\d+|loom\.com\/share\/|twitch\.tv\//i.test(href)) {
+        clearTimeout(hoverPreloadTimer);
+        hoverPreloadTimer = setTimeout(() => {
+          try {
+            const u = new URL(href);
+            maybePreconnectOrigin(u.origin);
+            if (/youtube\.com$|youtu\.be$/i.test(u.hostname)) {
+              maybePreconnectOrigin('https://i.ytimg.com');
+            }
+          } catch {}
+        }, 120);
+      }
+    }
+  }, { capture: true, passive: true });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {

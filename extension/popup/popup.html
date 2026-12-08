@@ -302,11 +302,35 @@
     <section class="group">
       <div class="group-hdr row-between">
         <span>Private Session Lock</span>
-        <span id="private-info" class="sub-tag">Normal window</span>
+        <span id="private-info" class="sub-tag">Off</span>
       </div>
+      <div class="setting-row">
+        <div class="setting-copy">
+          <span class="setting-name">InPrivate PIN Lock</span>
+          <span id="private-lock-sub" class="setting-sub">Off by default — turn on to create a PIN</span>
+        </div>
+        <button id="private-lock-toggle" class="switch" role="switch" aria-checked="false" aria-label="Toggle InPrivate PIN Lock"></button>
+      </div>
+      <form id="private-lock-enable-form" class="pin-inline-form hidden">
+        <div class="pin-inline-hint">Create a PIN (min 4 chars) to enable Private Session Lock.</div>
+        <input id="private-lock-new-pin" type="password" minlength="4" placeholder="Create PIN (min 4 chars)" autocomplete="off" required>
+        <input id="private-lock-confirm-pin" type="password" minlength="4" placeholder="Confirm PIN" autocomplete="off" required>
+        <div class="pin-inline-actions">
+          <button type="submit" class="btn accent">Enable Lock</button>
+          <button id="private-lock-enable-cancel" type="button" class="btn">Cancel</button>
+        </div>
+      </form>
+      <form id="private-lock-disable-form" class="pin-inline-form hidden">
+        <div class="pin-inline-hint">Enter your current PIN to turn off Private Session Lock.</div>
+        <input id="private-lock-disable-pin" type="password" placeholder="Current PIN" autocomplete="off" required>
+        <div class="pin-inline-actions">
+          <button type="submit" class="btn accent">Disable Lock</button>
+          <button id="private-lock-disable-cancel" type="button" class="btn">Cancel</button>
+        </div>
+      </form>
       <div class="btn-pair">
         <button id="mark-private" class="btn">Mark Window Private</button>
-        <button id="lock-private" class="btn">Lock Private Now</button>
+        <button id="lock-private" class="btn" disabled>Lock Private Now</button>
       </div>
     </section>
 

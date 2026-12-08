@@ -363,6 +363,57 @@
       "value": 1,
       "category": "ui_ux",
       "description": "Always show the Downloads button on the Edge toolbar next to the profile icon by default."
+    },
+    {
+      "name": "AudioProcessHighPriorityEnabled",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Run Edge's AudioService at elevated Windows priority so audio playback never glitches under CPU load."
+    },
+    {
+      "name": "HardwareAccelerationModeEnabled",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Guarantee GPU hardware video decode and compositing remain enabled."
+    },
+    {
+      "name": "NetworkPredictionOptions",
+      "type": "DWord",
+      "value": 0,
+      "category": "performance",
+      "description": "Enable aggressive DNS prefetch and preconnect on all networks (0) for instant video startup."
+    },
+    {
+      "name": "QuicAllowed",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Keep HTTP/3 (QUIC) and 0-RTT seeks enabled for bypassed video CDNs."
+    },
+    {
+      "name": "BuiltInDnsClientEnabled",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Enable Chromium's non-blocking asynchronous DNS client."
+    },
+    {
+      "name": "IntensiveWakeUpThrottlingEnabled",
+      "type": "DWord",
+      "value": 1,
+      "category": "performance",
+      "description": "Throttle background tab JS timers aggressively to dedicate CPU to foreground video playback."
+    },
+    {
+      "name": "SleepingTabsBlockedForUrls",
+      "type": "StringList",
+      "value": [
+        "meet.google.com"
+      ],
+      "category": "performance",
+      "description": "Never put Google Meet tabs to sleep."
     }
   ]
 }

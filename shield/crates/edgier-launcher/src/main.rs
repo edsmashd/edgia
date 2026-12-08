@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
-const DEFAULT_ENABLE_FEATURES: &str = "PlatformHEVCDecoderSupport";
-const DEFAULT_DISABLE_FEATURES: &str = "BackgroundVideoTrackOptimization,msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages";
+const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;video.twimg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
+const DEFAULT_ENABLE_FEATURES: &str = "PlatformHEVCDecoderSupport,ParallelDownloading";
+const DEFAULT_DISABLE_FEATURES: &str = "msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages";
 const BLANK_WINDOW_URL: &str = "chrome-extension://ednpmdiblmigkopkilpfnmmokcdpeiin/newtab/newtab.html?blank=1";
 
 #[derive(Debug, PartialEq, Eq)]

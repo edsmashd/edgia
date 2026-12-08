@@ -196,7 +196,7 @@ pub fn spawn_isolated_account_window(
     url: Option<&str>,
     bounds: Option<&WindowBounds>,
 ) -> anyhow::Result<()> {
-    const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
+    const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;video.twimg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
     let edge_exe = resolve_edge_executable()
         .ok_or_else(|| anyhow::anyhow!("Microsoft Edge (msedge.exe) executable not found"))?;
     let proxy_port = crate::paths::proxy_port_from_env();
@@ -206,8 +206,8 @@ pub fn spawn_isolated_account_window(
         .arg("--enable-gpu-rasterization")
         .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
         .arg(format!("--proxy-bypass-list={DEFAULT_BYPASS_LIST}"))
-        .arg("--enable-features=PlatformHEVCDecoderSupport")
-        .arg("--disable-features=BackgroundVideoTrackOptimization,msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages")
+        .arg("--enable-features=PlatformHEVCDecoderSupport,ParallelDownloading")
+        .arg("--disable-features=msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--new-window");
