@@ -209,7 +209,12 @@ impl tower_service::Service<Uri> for DirectEdgierConnector {
 }
 
 static SHARED_POOL_CLIENT: OnceLock<Client<DirectEdgierConnector, ProxyBody>> = OnceLock::new();
+/// Independent TCP connection pool used strictly for tail-latency hedged media GETs
+/// so a Wi-Fi packet loss / TCP RTO on the primary socket can never head-of-line-block the hedge.
+static HEDGE_POOL_CLIENT: OnceLock<Client<DirectEdgierConnector, ProxyBody>> = OnceLock::new();
 static DNS_CACHE: OnceLock<Cache<(String, u16), Vec<SocketAddr>>> = OnceLock::new();
+
+const MEDIA_HEDGE_DELAY_MS: u64 = 900;
 
 fn dns_cache() -> &'static Cache<(String, u16), Vec<SocketAddr>> {
     DNS_CACHE.get_or_init(|| {
@@ -220,18 +225,15 @@ fn dns_cache() -> &'static Cache<(String, u16), Vec<SocketAddr>> {
     })
 }
 
-fn shared_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector, ProxyBody>> {
-    if let Some(c) = SHARED_POOL_CLIENT.get() {
-        return Ok(c);
-    }
+fn build_tuned_pool_client(max_idle_per_host: usize) -> anyhow::Result<Client<DirectEdgierConnector, ProxyBody>> {
     let connector = DirectEdgierConnector::new()?;
     // NOTE (Hyper 1.13.0): NEVER combine http2_adaptive_window(true) with static initial window sizes,
     // because calling one after the other silently resets or disables the other. Use explicit large
     // static windows (8 MiB stream / 32 MiB conn / 2 MiB send buffer) for full-speed 4K streaming.
-    let client = Client::builder(TokioExecutor::new())
+    Ok(Client::builder(TokioExecutor::new())
         .timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(32)
+        .pool_max_idle_per_host(max_idle_per_host)
         .http2_initial_stream_window_size(Some(8 * 1024 * 1024))
         .http2_initial_connection_window_size(Some(32 * 1024 * 1024))
         .http2_max_frame_size(Some(64 * 1024))
@@ -240,9 +242,83 @@ fn shared_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector,
         .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
-        .build(connector);
+        .build(connector))
+}
+
+fn shared_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector, ProxyBody>> {
+    if let Some(c) = SHARED_POOL_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = build_tuned_pool_client(32)?;
     let _ = SHARED_POOL_CLIENT.set(client);
     Ok(SHARED_POOL_CLIENT.get().expect("client initialized"))
+}
+
+fn hedge_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector, ProxyBody>> {
+    if let Some(c) = HEDGE_POOL_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = build_tuned_pool_client(8)?;
+    let _ = HEDGE_POOL_CLIENT.set(client);
+    Ok(HEDGE_POOL_CLIENT.get().expect("hedge client initialized"))
+}
+
+/// Executes an idempotent media GET with tail-latency hedging across an independent TCP socket.
+/// On healthy Wi-Fi (< hedge_delay TTFB): 0ms overhead, 0 extra requests.
+/// On 5x Wi-Fi jitter / packet-loss TCP RTO blackout (> hedge_delay TTFB): races a fresh socket
+/// from HEDGE_POOL_CLIENT and returns whichever delivers headers first.
+async fn send_hedged_media_request<F>(
+    primary_client: &Client<DirectEdgierConnector, ProxyBody>,
+    hedge_client: &Client<DirectEdgierConnector, ProxyBody>,
+    primary_req: Request<ProxyBody>,
+    build_hedge_req: F,
+    hedge_delay: Duration,
+) -> Result<Response<Incoming>, hyper_util::client::legacy::Error>
+where
+    F: Fn() -> Option<Request<ProxyBody>>,
+{
+    let primary_fut = primary_client.request(primary_req);
+    tokio::pin!(primary_fut);
+
+    let hedge_timer = tokio::time::sleep(hedge_delay);
+    tokio::pin!(hedge_timer);
+
+    tokio::select! {
+        res = &mut primary_fut => {
+            match res {
+                Ok(resp) => Ok(resp),
+                Err(err) if !err.is_connect() => {
+                    if let Some(retry_req) = build_hedge_req() {
+                        hedge_client.request(retry_req).await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        _ = &mut hedge_timer => {
+            let Some(hedge_req) = build_hedge_req() else {
+                return primary_fut.await;
+            };
+            let hedge_fut = hedge_client.request(hedge_req);
+            tokio::pin!(hedge_fut);
+            tokio::select! {
+                p_res = &mut primary_fut => {
+                    match p_res {
+                        Ok(resp) => Ok(resp),
+                        Err(_) => hedge_fut.await,
+                    }
+                }
+                h_res = &mut hedge_fut => {
+                    match h_res {
+                        Ok(resp) => Ok(resp),
+                        Err(_) => primary_fut.await,
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn spawn_preconnect_urls(urls: Vec<String>) -> usize {
@@ -1249,23 +1325,49 @@ async fn handle_http_exchange(
             return simple_response(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", "Pool init failed");
         };
         let is_idempotent_empty = method == Method::GET || method == Method::HEAD;
-        match client.request(out_req).await {
-            Ok(resp) => Ok(resp),
-            Err(err) if is_idempotent_empty && !err.is_connect() => {
-                tracing::debug!("retrying idempotent upstream request after {err:?} for {full_url}");
-                if let Some(retry_req) = build_pool_req(empty_body()) {
-                    client.request(retry_req).await.map_err(|e| {
-                        tracing::warn!("upstream request failed on retry for {full_url}: {e:?}");
-                        format!("Upstream request failed: {e}")
-                    })
-                } else {
+        let should_hedge_media = method == Method::GET
+            && (is_media_url(&full_url)
+                || is_hls_playlist(&full_url, "")
+                || req_range_hdr.is_some());
+        if should_hedge_media {
+            if let Ok(hedge_client) = hedge_pool_client() {
+                send_hedged_media_request(
+                    client,
+                    hedge_client,
+                    out_req,
+                    || build_pool_req(empty_body()),
+                    Duration::from_millis(MEDIA_HEDGE_DELAY_MS),
+                )
+                .await
+                .map_err(|e| {
+                    tracing::warn!("hedged media upstream request failed for {full_url}: {e:?}");
+                    format!("Upstream request failed: {e}")
+                })
+            } else {
+                client.request(out_req).await.map_err(|e| {
+                    tracing::warn!("upstream request failed for {full_url}: {e:?}");
+                    format!("Upstream request failed: {e}")
+                })
+            }
+        } else {
+            match client.request(out_req).await {
+                Ok(resp) => Ok(resp),
+                Err(err) if is_idempotent_empty && !err.is_connect() => {
+                    tracing::debug!("retrying idempotent upstream request after {err:?} for {full_url}");
+                    if let Some(retry_req) = build_pool_req(empty_body()) {
+                        client.request(retry_req).await.map_err(|e| {
+                            tracing::warn!("upstream request failed on retry for {full_url}: {e:?}");
+                            format!("Upstream request failed: {e}")
+                        })
+                    } else {
+                        tracing::warn!("upstream request failed for {full_url}: {err:?}");
+                        Err(format!("Upstream request failed: {err}"))
+                    }
+                }
+                Err(err) => {
                     tracing::warn!("upstream request failed for {full_url}: {err:?}");
                     Err(format!("Upstream request failed: {err}"))
                 }
-            }
-            Err(err) => {
-                tracing::warn!("upstream request failed for {full_url}: {err:?}");
-                Err(format!("Upstream request failed: {err}"))
             }
         }
     };
@@ -1780,13 +1882,28 @@ pub async fn fetch_upstream_simple_capped(
             let uri: Uri = cur_url.parse()?;
             let req = build_req()?.uri(uri.clone()).body(empty_body())?;
             let client = shared_pool_client()?;
-            match client.request(req).await {
-                Ok(r) => r,
-                Err(err) if !err.is_connect() => {
-                    let retry_req = build_req()?.uri(uri).body(empty_body())?;
-                    client.request(retry_req).await?
+            if method == Method::GET {
+                if let Ok(hedge_client) = hedge_pool_client() {
+                    send_hedged_media_request(
+                        client,
+                        hedge_client,
+                        req,
+                        || build_req().ok().and_then(|b| b.uri(uri.clone()).body(empty_body()).ok()),
+                        Duration::from_millis(MEDIA_HEDGE_DELAY_MS),
+                    )
+                    .await?
+                } else {
+                    client.request(req).await?
                 }
-                Err(err) => return Err(err.into()),
+            } else {
+                match client.request(req).await {
+                    Ok(r) => r,
+                    Err(err) if !err.is_connect() => {
+                        let retry_req = build_req()?.uri(uri).body(empty_body())?;
+                        client.request(retry_req).await?
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
         };
 
@@ -2745,6 +2862,61 @@ mod tests {
         assert_eq!(ifr.status(), StatusCode::OK);
         let doc = blocked_response_for_dest("document", "https://ads.example/landing");
         assert_eq!(doc.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn hedged_media_request_defeats_hung_primary_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                    if n == 1 {
+                        // First socket simulates a 2.5s Wi-Fi packet-drop / TCP RTO blackout
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
+                    }
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nFAST";
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp).await;
+                });
+            }
+        });
+
+        let primary_client = build_tuned_pool_client(4).expect("primary client");
+        let hedge_client = build_tuned_pool_client(4).expect("hedge client");
+        let uri: Uri = format!("http://{addr}/seg_0.ts").parse().expect("uri");
+        let mk_req = || {
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri.clone())
+                .body(empty_body())
+                .ok()
+        };
+        let t0 = std::time::Instant::now();
+        let resp = send_hedged_media_request(
+            &primary_client,
+            &hedge_client,
+            mk_req().expect("req"),
+            mk_req,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect("hedged request should succeed");
+        let elapsed = t0.elapsed();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "hedge should beat 2500ms hung primary socket, elapsed={elapsed:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 
     #[tokio::test]

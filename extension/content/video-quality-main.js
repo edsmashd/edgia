@@ -103,6 +103,33 @@
     return Number((bestStart + 0.02).toFixed(3));
   }
 
+  function applyJitterResilientHlsConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return false;
+    let changed = false;
+    // Deepen forward buffer & speed up retry recovery so 5x Wi-Fi jitter bursts never empty MSE
+    if (typeof cfg.maxBufferLength === 'number' && cfg.maxBufferLength > 0 && cfg.maxBufferLength < 45) {
+      cfg.maxBufferLength = 45;
+      changed = true;
+    }
+    if (typeof cfg.maxMaxBufferLength === 'number' && cfg.maxMaxBufferLength > 0 && cfg.maxMaxBufferLength < 90) {
+      cfg.maxMaxBufferLength = 90;
+      changed = true;
+    }
+    if (typeof cfg.fragLoadingMaxRetry === 'number' && cfg.fragLoadingMaxRetry >= 0 && cfg.fragLoadingMaxRetry < 6) {
+      cfg.fragLoadingMaxRetry = 6;
+      changed = true;
+    }
+    if (typeof cfg.fragLoadingRetryDelay === 'number' && cfg.fragLoadingRetryDelay > 500) {
+      cfg.fragLoadingRetryDelay = 500;
+      changed = true;
+    }
+    if (typeof cfg.nudgeMaxRetry === 'number' && cfg.nudgeMaxRetry >= 0 && cfg.nudgeMaxRetry < 8) {
+      cfg.nudgeMaxRetry = 8;
+      changed = true;
+    }
+    return changed;
+  }
+
   function findInitialStartGapTarget(currentTime, readyState, ranges) {
     const t = Number(currentTime);
     const rs = Number(readyState);
@@ -212,6 +239,7 @@
       pickBestLevelIndex,
       findBufferedGapJumpTarget,
       findInitialStartGapTarget,
+      applyJitterResilientHlsConfig,
       findBufferedStallNudgeTarget,
       shouldUseExternalStallRecovery
     };
@@ -486,6 +514,7 @@
     const bufferedEvent = (HlsCtor.Events && HlsCtor.Events.FRAG_BUFFERED) || 'hlsFragBuffered';
     HlsCtor.prototype.loadSource = function edgierLoadSource(src, ...rest) {
       try {
+        applyJitterResilientHlsConfig(this.config);
         const target = getPreferredHeight();
         const key = `${src || ''}:${target}`;
         if (target > 0 && appliedHlsSrcs.get(this) !== key && typeof this.on === 'function') {
@@ -581,24 +610,47 @@
     if (curT >= 0.05 || video.readyState > 1) return;
     const srcKey = String(video.currentSrc || video.src || '');
     if (srcKey && initialStartRescuedSrc.get(video) === srcKey) return;
-    if (findInitialStartGapTarget(curT, video.readyState, video.buffered) === null) return;
     if (initialStartTimers.has(video)) return;
 
-    // Wait 500ms so the site's own player (e.g. hls.js gap-controller) acts first;
-    // if still frozen at t < 0.05 in HAVE_METADATA=1 with >= 0.5s buffered, snap past the
-    // initial priming PTS hole once so Chromium immediately begins presenting frames.
-    const tid = setTimeout(() => {
+    // Bounded watcher (max 16 ticks x 450ms = 7.2s) ONLY while actively stuck at t < 0.05
+    // in readyState <= 1. Needed because MSE SourceBuffer.appendBuffer() does NOT fire
+    // <video> progress events when appending [0.02, 65s] after play()/loadedmetadata!
+    // Cancels immediately on playing/canplay/pause/ended/seeking -> 0% overhead once playing.
+    let ticks = 0;
+    let gapSeenOnce = false;
+    const step = () => {
       initialStartTimers.delete(video);
       if (!video.isConnected || video.paused || video.ended) return;
-      const target = findInitialStartGapTarget(video.currentTime, video.readyState, video.buffered);
-      if (target === null) return;
+      const t = Number(video.currentTime) || 0;
+      if (t >= 0.05 || video.readyState > 1) return;
       const curSrc = String(video.currentSrc || video.src || '');
-      if (curSrc) initialStartRescuedSrc.set(video, curSrc);
-      try {
-        video.currentTime = target;
-        video.play().catch(() => {});
-      } catch {}
-    }, 500);
+      if (curSrc && initialStartRescuedSrc.get(video) === curSrc) return;
+
+      const target = findInitialStartGapTarget(t, video.readyState, video.buffered);
+      if (target !== null) {
+        if (!gapSeenOnce) {
+          // Give the site's own player (e.g. hls.js gap-controller) 450ms first crack
+          gapSeenOnce = true;
+          const tid = setTimeout(step, 450);
+          initialStartTimers.set(video, tid);
+          return;
+        }
+        if (curSrc) initialStartRescuedSrc.set(video, curSrc);
+        try {
+          video.currentTime = target;
+          video.play().catch(() => {});
+        } catch {}
+        return;
+      }
+
+      ticks += 1;
+      if (ticks < 16) {
+        const tid = setTimeout(step, 450);
+        initialStartTimers.set(video, tid);
+      }
+    };
+
+    const tid = setTimeout(step, 450);
     initialStartTimers.set(video, tid);
   }
 
@@ -675,12 +727,14 @@
     );
   }
 
-  for (const evtName of ['playing', 'pause', 'seeking', 'ended']) {
+  for (const evtName of ['playing', 'canplay', 'pause', 'seeking', 'ended']) {
     document.addEventListener(
       evtName,
       (e) => {
         if (e.target && e.target.tagName === 'VIDEO') {
-          clearStallRecovery(e.target);
+          if (evtName !== 'canplay') {
+            clearStallRecovery(e.target);
+          }
           clearInitialStartRescue(e.target);
         }
       },

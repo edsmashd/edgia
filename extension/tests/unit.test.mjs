@@ -49,6 +49,7 @@ const {
   pickBestLevelIndex,
   findBufferedGapJumpTarget,
   findInitialStartGapTarget,
+  applyJitterResilientHlsConfig,
   findBufferedStallNudgeTarget,
   shouldUseExternalStallRecovery
 } = require('../content/video-quality-main.js');
@@ -1984,4 +1985,31 @@ test('Initial-Start PTS Gap Rescue: snaps frozen t=0 HAVE_METADATA videos past p
   const fs = await import('node:fs');
   const darkSrc = fs.readFileSync(new URL('../content/dark-exclude.js', import.meta.url), 'utf8');
   assert.equal(/chrome\.storage\.session\s*\??\./.test(darkSrc), false, 'dark-exclude.js must not access TRUSTED-only chrome.storage.session');
+});
+
+test('5x Wi-Fi Jitter HLS Cushion: deepens default buffer and speeds retry without shrinking larger site configs', () => {
+  const defaultCfg = {
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
+    fragLoadingMaxRetry: 4,
+    fragLoadingRetryDelay: 1000,
+    nudgeMaxRetry: 3
+  };
+  assert.equal(applyJitterResilientHlsConfig(defaultCfg), true);
+  assert.equal(defaultCfg.maxBufferLength, 45);
+  assert.equal(defaultCfg.maxMaxBufferLength, 90);
+  assert.equal(defaultCfg.fragLoadingMaxRetry, 6);
+  assert.equal(defaultCfg.fragLoadingRetryDelay, 500);
+  assert.equal(defaultCfg.nudgeMaxRetry, 8);
+
+  const alreadyDeep = {
+    maxBufferLength: 60,
+    maxMaxBufferLength: 120,
+    fragLoadingMaxRetry: 10,
+    fragLoadingRetryDelay: 300,
+    nudgeMaxRetry: 12
+  };
+  assert.equal(applyJitterResilientHlsConfig(alreadyDeep), false);
+  assert.equal(alreadyDeep.maxBufferLength, 60);
+  assert.equal(alreadyDeep.fragLoadingRetryDelay, 300);
 });
