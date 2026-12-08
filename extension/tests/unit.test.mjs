@@ -50,6 +50,9 @@ const {
   findBufferedGapJumpTarget,
   findInitialStartGapTarget,
   applyJitterResilientHlsConfig,
+  shouldPromoteDedicatedIframePreload,
+  shouldPreservePreloadedSource,
+  shouldSkipRedundantInitialLoad,
   findBufferedStallNudgeTarget,
   shouldUseExternalStallRecovery
 } = require('../content/video-quality-main.js');
@@ -2020,4 +2023,100 @@ test('Instant Window Close Hygiene: video-quality-bridge never fires synchronous
   const fs = await import('node:fs');
   const bridgeSrc = fs.readFileSync(new URL('../content/video-quality-bridge.js', import.meta.url), 'utf8');
   assert.equal(/pagehide[\s\S]{0,120}reportVideoState/.test(bridgeSrc), false, 'pagehide must not fire synchronous video state IPC');
+});
+
+test('Dedicated Embedded Video Iframe Preload: upgrades preload=metadata only inside single-video subframes', () => {
+  assert.equal(shouldPromoteDedicatedIframePreload({ isSubframe: true, videoCount: 1, preload: 'metadata', readyState: 0, saveData: false }), true);
+  assert.equal(shouldPromoteDedicatedIframePreload({ isSubframe: true, videoCount: 1, preload: 'none', readyState: 1, saveData: false }), true);
+  // Never runs on top-level feed pages, multi-video grids, saveData, or already-buffered videos
+  assert.equal(shouldPromoteDedicatedIframePreload({ isSubframe: false, videoCount: 1, preload: 'metadata', readyState: 0, saveData: false }), false);
+  assert.equal(shouldPromoteDedicatedIframePreload({ isSubframe: true, videoCount: 2, preload: 'metadata', readyState: 0, saveData: false }), false);
+  assert.equal(shouldPromoteDedicatedIframePreload({ isSubframe: true, videoCount: 1, preload: 'metadata', readyState: 0, saveData: true }), false);
+  assert.equal(shouldPromoteDedicatedIframePreload({ isSubframe: true, videoCount: 1, preload: 'auto', readyState: 0, saveData: false }), false);
+  assert.equal(shouldPromoteDedicatedIframePreload({ isSubframe: true, videoCount: 1, preload: 'metadata', readyState: 3, saveData: false }), false);
+});
+
+test('Preloaded Multi-Source Startup Guard: preserves active promoted stream against ad-fallback src reset & load()', () => {
+  const siblings = new Set(['https://cdn.example/360.mp4', 'https://cdn.example/720.mp4', 'https://cdn.example/1080.mp4']);
+  // Preserves active preloading 1080p stream when ad-fallback resets src to 360p sibling
+  assert.equal(shouldPreservePreloadedSource({
+    isPromoted: true,
+    hasPlayed: false,
+    hasError: false,
+    currentTime: 0,
+    readyState: 0,
+    networkState: 2,
+    currentSrc: 'https://cdn.example/1080.mp4',
+    nextSrc: 'https://cdn.example/360.mp4',
+    siblingUrls: siblings
+  }), true);
+  // Preserves already-buffered stream against same-URL re-assignment
+  assert.equal(shouldPreservePreloadedSource({
+    isPromoted: true,
+    hasPlayed: false,
+    hasError: false,
+    currentTime: 0,
+    readyState: 4,
+    networkState: 1,
+    currentSrc: 'https://cdn.example/1080.mp4',
+    nextSrc: 'https://cdn.example/1080.mp4',
+    siblingUrls: siblings
+  }), true);
+  // Allows unrelated URLs (e.g. next playlist item), post-play quality changes, and error recovery
+  assert.equal(shouldPreservePreloadedSource({
+    isPromoted: true,
+    hasPlayed: false,
+    hasError: false,
+    currentTime: 0,
+    readyState: 4,
+    networkState: 1,
+    currentSrc: 'https://cdn.example/1080.mp4',
+    nextSrc: 'https://cdn.example/other-video.mp4',
+    siblingUrls: siblings
+  }), false);
+  assert.equal(shouldPreservePreloadedSource({
+    isPromoted: true,
+    hasPlayed: true,
+    hasError: false,
+    currentTime: 0,
+    readyState: 4,
+    networkState: 1,
+    currentSrc: 'https://cdn.example/1080.mp4',
+    nextSrc: 'https://cdn.example/360.mp4',
+    siblingUrls: siblings
+  }), false);
+  assert.equal(shouldPreservePreloadedSource({
+    isPromoted: true,
+    hasPlayed: false,
+    hasError: true,
+    currentTime: 0,
+    readyState: 0,
+    networkState: 2,
+    currentSrc: 'https://cdn.example/1080.mp4',
+    nextSrc: 'https://cdn.example/360.mp4',
+    siblingUrls: siblings
+  }), false);
+  // Redundant load() right after src preservation is skipped while active/buffered, allowed after play/error
+  assert.equal(shouldSkipRedundantInitialLoad({
+    isPromoted: true,
+    hasPlayed: false,
+    hasError: false,
+    currentTime: 0,
+    readyState: 1,
+    networkState: 2,
+    currentSrc: 'https://cdn.example/1080.mp4',
+    bestSrc: 'https://cdn.example/1080.mp4',
+    preservedRecently: true
+  }), true);
+  assert.equal(shouldSkipRedundantInitialLoad({
+    isPromoted: true,
+    hasPlayed: true,
+    hasError: false,
+    currentTime: 2.5,
+    readyState: 4,
+    networkState: 1,
+    currentSrc: 'https://cdn.example/1080.mp4',
+    bestSrc: 'https://cdn.example/1080.mp4',
+    preservedRecently: false
+  }), false);
 });

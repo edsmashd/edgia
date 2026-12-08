@@ -103,6 +103,61 @@
     return Number((bestStart + 0.02).toFixed(3));
   }
 
+  function shouldPromoteDedicatedIframePreload({ isSubframe, videoCount, preload, readyState, saveData }) {
+    if (!isSubframe || saveData) return false;
+    if ((Number(videoCount) || 0) !== 1) return false;
+    if ((Number(readyState) || 0) >= 3) return false;
+    const p = String(preload || '').trim().toLowerCase();
+    return p === '' || p === 'none' || p === 'metadata';
+  }
+
+  function shouldPreservePreloadedSource({
+    isPromoted,
+    hasPlayed,
+    hasError,
+    currentTime,
+    readyState,
+    networkState,
+    currentSrc,
+    nextSrc,
+    siblingUrls
+  }) {
+    if (!isPromoted || hasPlayed || hasError) return false;
+    const t = Number(currentTime);
+    if (!Number.isFinite(t) || t >= 0.25) return false;
+    const rs = Number(readyState) || 0;
+    const ns = Number(networkState) || 0;
+    // Only preserve when the promoted stream is actively loading (NETWORK_LOADING=2) or already has metadata/buffer.
+    if (rs < 1 && ns !== 2) return false;
+    const cur = String(currentSrc || '').trim();
+    const nxt = String(nextSrc || '').trim();
+    if (!cur || !nxt) return false;
+    if (nxt === cur) return true;
+    if (siblingUrls instanceof Set) return siblingUrls.has(nxt);
+    if (Array.isArray(siblingUrls)) return siblingUrls.includes(nxt);
+    return false;
+  }
+
+  function shouldSkipRedundantInitialLoad({
+    isPromoted,
+    hasPlayed,
+    hasError,
+    currentTime,
+    readyState,
+    networkState,
+    currentSrc,
+    bestSrc,
+    preservedRecently
+  }) {
+    if (!isPromoted || hasPlayed || hasError) return false;
+    const t = Number(currentTime);
+    if (!Number.isFinite(t) || t >= 0.25) return false;
+    const rs = Number(readyState) || 0;
+    const ns = Number(networkState) || 0;
+    if (rs < 1 && ns !== 2) return false;
+    return Boolean(preservedRecently) || (Boolean(bestSrc) && String(currentSrc || '').trim() === String(bestSrc).trim());
+  }
+
   function applyJitterResilientHlsConfig(cfg) {
     if (!cfg || typeof cfg !== 'object') return false;
     let changed = false;
@@ -247,6 +302,9 @@
       findBufferedGapJumpTarget,
       findInitialStartGapTarget,
       applyJitterResilientHlsConfig,
+      shouldPromoteDedicatedIframePreload,
+      shouldPreservePreloadedSource,
+      shouldSkipRedundantInitialLoad,
       findBufferedStallNudgeTarget,
       shouldUseExternalStallRecovery
     };
@@ -269,7 +327,82 @@
   let ytRetryTimerB = null;
   const appliedVideoSrcs = new WeakMap();
   const appliedHlsSrcs = new WeakMap();
+  const promotedMultiSourceMap = new WeakMap();
+  const playedVideos = new WeakSet();
   const trackedVideos = new Set();
+
+  // Preserve preloaded multi-<source> streams when an ad-fallback player resets video.src to a
+  // lower-resolution sibling and calls load() on Play click (avoids aborting the in-flight moov
+  // download and triggering duplicate concurrent connections on rate-limited media CDNs).
+  try {
+    const srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    const origLoad = HTMLMediaElement.prototype.load;
+    if (srcDesc && typeof srcDesc.set === 'function' && srcDesc.configurable) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        configurable: true,
+        enumerable: srcDesc.enumerable,
+        get() {
+          return srcDesc.get.call(this);
+        },
+        set(val) {
+          const entry = promotedMultiSourceMap.get(this);
+          if (entry && typeof val === 'string' && val) {
+            let resolved = val;
+            try { resolved = new URL(val, location.href).href; } catch {}
+            const activeSrc = this.currentSrc || srcDesc.get.call(this) || '';
+            if (shouldPreservePreloadedSource({
+              isPromoted: true,
+              hasPlayed: playedVideos.has(this),
+              hasError: Boolean(this.error),
+              currentTime: this.currentTime,
+              readyState: this.readyState,
+              networkState: this.networkState,
+              currentSrc: activeSrc,
+              nextSrc: resolved,
+              siblingUrls: entry.siblingUrls
+            })) {
+              entry.lastPreservedAt = Date.now();
+              return;
+            }
+          }
+          return srcDesc.set.call(this, val);
+        }
+      });
+    }
+    if (typeof origLoad === 'function') {
+      HTMLMediaElement.prototype.load = function edgierLoad() {
+        const entry = promotedMultiSourceMap.get(this);
+        if (entry) {
+          const activeSrc = this.currentSrc || this.src || '';
+          const preservedRecently = (Date.now() - (entry.lastPreservedAt || 0)) <= 500;
+          if (shouldSkipRedundantInitialLoad({
+            isPromoted: true,
+            hasPlayed: playedVideos.has(this),
+            hasError: Boolean(this.error),
+            currentTime: this.currentTime,
+            readyState: this.readyState,
+            networkState: this.networkState,
+            currentSrc: activeSrc,
+            bestSrc: entry.bestSrc,
+            preservedRecently
+          })) {
+            // If metadata/buffer is already ready, wake players waiting on loadedmetadata/canplay after load().
+            if (this.readyState >= 1) {
+              const target = this;
+              queueMicrotask(() => {
+                try {
+                  if (target.readyState >= 1) target.dispatchEvent(new Event('loadedmetadata'));
+                  if (target.readyState >= 3) target.dispatchEvent(new Event('canplay'));
+                } catch {}
+              });
+            }
+            return;
+          }
+        }
+        return origLoad.apply(this, arguments);
+      };
+    }
+  } catch {}
 
   const VIDEO_OVERLAY_STYLE_ID = 'edgier-video-overlay-opt';
 
@@ -478,8 +611,8 @@
       } catch {}
     }
 
-    // 4. Multi-<source> elements: ONLY pick before active stream load (readyState === 0)
-    // and respect browser codec support via canPlayType().
+    // 4. Multi-<source> elements: pick target quality BEFORE active stream load (readyState === 0)
+    // and respect browser codec support via canPlayType(), plus preconnect the winning CDN origin.
     if (video.readyState === 0) {
       const sources = Array.from(video.querySelectorAll('source'));
       if (sources.length > 1) {
@@ -498,16 +631,57 @@
           const bestH = pickBestQualityHeight(scored.map((x) => x.h), target);
           const win = scored.find((x) => x.h === bestH);
           if (win && win.el.src && video.currentSrc !== win.el.src) {
+            try { maybePreconnectOrigin(new URL(win.el.src).origin); } catch {}
+            // Promote winning <source> to first child and set src cleanly once (zero wasted 360p fetch)
+            if (win.el.parentElement === video && video.firstElementChild !== win.el) {
+              try { video.insertBefore(win.el, video.firstElementChild); } catch {}
+            }
+            const siblingUrls = new Set(
+              sources.map((s) => {
+                try { return new URL(s.src, location.href).href; } catch { return s.src; }
+              }).filter(Boolean)
+            );
+            promotedMultiSourceMap.delete(video);
             video.src = win.el.src;
+            promotedMultiSourceMap.set(video, {
+              bestSrc: win.el.src,
+              siblingUrls,
+              lastPreservedAt: 0
+            });
             appliedVideoSrcs.set(video, `${win.el.src}:${target}`);
+            maybeBoostDedicatedIframePreload(video);
             return;
           }
         }
       }
     }
 
+    maybeBoostDedicatedIframePreload(video);
+
     if (!hasPlayerApi && (video.currentSrc || video.src)) {
       appliedVideoSrcs.set(video, srcKey);
+    }
+  }
+
+  function maybeBoostDedicatedIframePreload(video) {
+    if (!video || video.tagName !== 'VIDEO') return;
+    let isSubframe = false;
+    try { isSubframe = window.top !== window; } catch { isSubframe = true; }
+    const videoCount = document.getElementsByTagName('video').length;
+    if (shouldPromoteDedicatedIframePreload({
+      isSubframe,
+      videoCount,
+      preload: video.preload,
+      readyState: video.readyState,
+      saveData: Boolean(navigator.connection?.saveData)
+    })) {
+      try {
+        const srcUrl = video.currentSrc || video.src || video.querySelector('source')?.src || '';
+        if (srcUrl && /^https?:/i.test(srcUrl)) {
+          maybePreconnectOrigin(new URL(srcUrl).origin);
+        }
+        video.preload = 'auto';
+      } catch {}
     }
   }
 
@@ -582,19 +756,30 @@
   document.addEventListener('yt-player-updated', () => {
     scheduleYouTubeRetry(350);
   });
-  for (const mediaEvt of ['loadedmetadata', 'canplay', 'play', 'playing']) {
+  for (const mediaEvt of ['loadstart', 'loadedmetadata', 'canplay', 'play', 'playing']) {
     document.addEventListener(mediaEvt, (e) => {
       if (e.target && e.target.tagName === 'VIDEO') {
         trackVideoElement(e.target);
         if (mediaEvt === 'loadedmetadata') {
           scheduleYouTubeRetry(0);
         }
-        if (mediaEvt !== 'playing') {
+        if (mediaEvt === 'playing') {
+          playedVideos.add(e.target);
+          promotedMultiSourceMap.delete(e.target);
+        } else {
           applyHtml5Quality(e.target);
         }
       }
     }, true);
   }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    const vids = document.getElementsByTagName('video');
+    for (let i = 0; i < vids.length; i += 1) {
+      trackVideoElement(vids[i]);
+      applyHtml5Quality(vids[i]);
+    }
+  }, { once: true });
 
   const stallTimers = new WeakMap();
   const stallBaseline = new WeakMap();

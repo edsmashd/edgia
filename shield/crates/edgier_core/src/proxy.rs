@@ -263,6 +263,33 @@ fn hedge_pool_client() -> anyhow::Result<&'static Client<DirectEdgierConnector, 
     Ok(HEDGE_POOL_CLIENT.get().expect("hedge client initialized"))
 }
 
+/// Only hedge bounded idempotent media fetches (HLS playlists/segments, DASH init/chunks,
+/// or closed Range requests <= 8 MiB). Never hedge open-ended `Range: bytes=0-` full-file
+/// progressive MP4 downloads so connection-limited video CDNs are never hit with duplicate
+/// multi-hundred-MB streams that trigger per-IP rate limiting.
+fn should_hedge_media_request(
+    method: &Method,
+    full_url: &str,
+    parsed_req_range: Option<(u64, Option<u64>)>,
+) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    if is_hls_playlist(full_url, "") || is_hls_segment_url(full_url) {
+        return true;
+    }
+    if let Some((start, Some(end))) = parsed_req_range {
+        return end >= start && (end - start) <= 8 * 1024 * 1024;
+    }
+    if matches!(parsed_req_range, Some((_, None))) {
+        return false;
+    }
+    let path = Url::parse(full_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    path.ends_with(".mpd") || path.ends_with(".m4v") || path.ends_with(".m4a")
+}
+
 /// Executes an idempotent media GET with tail-latency hedging across an independent TCP socket.
 /// On healthy Wi-Fi (< hedge_delay TTFB): 0ms overhead, 0 extra requests.
 /// On 5x Wi-Fi jitter / packet-loss TCP RTO blackout (> hedge_delay TTFB): races a fresh socket
@@ -1325,10 +1352,7 @@ async fn handle_http_exchange(
             return simple_response(StatusCode::INTERNAL_SERVER_ERROR, "text/plain", "Pool init failed");
         };
         let is_idempotent_empty = method == Method::GET || method == Method::HEAD;
-        let should_hedge_media = method == Method::GET
-            && (is_media_url(&full_url)
-                || is_hls_playlist(&full_url, "")
-                || req_range_hdr.is_some());
+        let should_hedge_media = should_hedge_media_request(&method, &full_url, parsed_req_range);
         if should_hedge_media {
             if let Ok(hedge_client) = hedge_pool_client() {
                 send_hedged_media_request(
@@ -2862,6 +2886,35 @@ mod tests {
         assert_eq!(ifr.status(), StatusCode::OK);
         let doc = blocked_response_for_dest("document", "https://ads.example/landing");
         assert_eq!(doc.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn media_hedging_targets_bounded_segments_and_skips_open_ended_mp4() {
+        assert!(should_hedge_media_request(
+            &Method::GET,
+            "https://cdn.example.net/master.m3u8",
+            None
+        ));
+        assert!(should_hedge_media_request(
+            &Method::GET,
+            "https://cdn.example.net/seg_0.ts",
+            None
+        ));
+        assert!(should_hedge_media_request(
+            &Method::GET,
+            "https://cdn.example.net/movie.mp4",
+            Some((0, Some(4 * 1024 * 1024 - 1)))
+        ));
+        assert!(!should_hedge_media_request(
+            &Method::GET,
+            "https://cdn.example.net/movie.mp4",
+            Some((0, None))
+        ));
+        assert!(!should_hedge_media_request(
+            &Method::POST,
+            "https://cdn.example.net/seg_0.ts",
+            None
+        ));
     }
 
     #[tokio::test]
