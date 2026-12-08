@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;*.twimg.com;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
+const DEFAULT_BYPASS_LIST: &str = "<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;*.nflxso.net;*.nflxext.com;*.nflximg.net;*.aiv-cdn.net;*.aiv-delivery.net;*.pv-cdn.net;*.dssott.com;*.bamgrid.com;*.hulustream.com;*.warnermediacdn.com;*.v.aaplimg.com;*.hls.itunes.apple.com;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;*.twimg.com;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net";
 const DEFAULT_ENABLE_FEATURES: &str = "PlatformHEVCDecoderSupport,ParallelDownloading";
 const DEFAULT_DISABLE_FEATURES: &str = "msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages,BackgroundVideoTrackOptimization";
 const BLANK_WINDOW_URL: &str = "chrome-extension://ednpmdiblmigkopkilpfnmmokcdpeiin/newtab/newtab.html?blank=1";
@@ -103,6 +103,13 @@ fn extract_manifest_version(manifest_json: &str) -> Option<String> {
     } else {
         Some(ver.to_string())
     }
+}
+
+/// Detects when the previous Edge session exited unexpectedly (crash, power loss, or forced close)
+/// so Edgia can automatically pass `--restore-last-session` and reopen all tabs without a popup bubble.
+fn needs_crash_session_restore(prefs_json: &str) -> bool {
+    let compact: String = prefs_json.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("\"exit_type\":\"Crashed\"") || compact.contains("\"exited_cleanly\":false")
 }
 
 fn purge_stale_sw_cache_if_bumped(repo_root: &Path, profile_dir: &Path) {
@@ -321,6 +328,15 @@ fn try_fast_cold_launch(targets: &[String], extra_edge_flags: &[&str]) -> bool {
         ext_dirs.push(close_ext.to_string_lossy().into_owned());
     }
 
+    let is_inprivate = extra_edge_flags.iter().any(|f| f.eq_ignore_ascii_case("--inprivate"));
+    let is_headless_boost = extra_edge_flags.iter().any(|f| f.eq_ignore_ascii_case("--no-startup-window"));
+    let restore_after_crash = !is_inprivate
+        && !is_headless_boost
+        && !taskbar::is_edgier_profile_edge_running()
+        && fs::read_to_string(&prefs_file)
+            .map(|raw| needs_crash_session_restore(&raw))
+            .unwrap_or(false);
+
     let mut edge_cmd = Command::new(&edge_exe);
     edge_cmd
         .arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -329,6 +345,10 @@ fn try_fast_cold_launch(targets: &[String], extra_edge_flags: &[&str]) -> bool {
         .arg(format!("--load-extension={}", ext_dirs.join(",")))
         .arg(format!("--enable-features={}", DEFAULT_ENABLE_FEATURES))
         .arg(format!("--disable-features={}", DEFAULT_DISABLE_FEATURES));
+
+    if restore_after_crash {
+        edge_cmd.arg("--restore-last-session");
+    }
 
     for flag in extra_edge_flags {
         edge_cmd.arg(flag);
@@ -755,6 +775,22 @@ mod tests {
         );
         assert_eq!(extract_open_targets(&["-DryRun".to_string()]), None);
         assert_eq!(extract_open_targets(&["-AgentMode".to_string()]), None);
+    }
+
+    #[test]
+    fn crash_session_restore_detects_unexpected_exit_cleanly() {
+        assert!(super::needs_crash_session_restore(
+            r#"{"profile":{"exit_type":"Crashed","exited_cleanly":false}}"#
+        ));
+        assert!(super::needs_crash_session_restore(
+            "{\n  \"profile\": { \"exit_type\": \"Crashed\" }\n}"
+        ));
+        assert!(super::needs_crash_session_restore(
+            r#"{"profile":{"exit_type":"Normal","exited_cleanly":false}}"#
+        ));
+        assert!(!super::needs_crash_session_restore(
+            r#"{"profile":{"exit_type":"Normal","exited_cleanly":true}}"#
+        ));
     }
 
     #[test]

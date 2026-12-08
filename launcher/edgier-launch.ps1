@@ -6,7 +6,7 @@ param(
     [switch]$AgentMode,
     [string]$SocksProxy = '',
     [string]$ProfileDir = (Join-Path $env:LOCALAPPDATA 'Edgier\profile'),
-    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;*.twimg.com;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
+    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;*.nflxso.net;*.nflxext.com;*.nflximg.net;*.aiv-cdn.net;*.aiv-delivery.net;*.pv-cdn.net;*.dssott.com;*.bamgrid.com;*.hulustream.com;*.warnermediacdn.com;*.v.aaplimg.com;*.hls.itunes.apple.com;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;*.twimg.com;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
     [int]$ProxyPort = 18420,
     [int]$ApiPort = 18421,
     [switch]$StartupBoost,
@@ -449,6 +449,23 @@ if ($AgentMode) {
 }
 if ($StartupBoost) {
     $edgeArgs += '--no-startup-window'
+}
+$hasInPrivateArg = @($ExtraArgs | Where-Object { $_ -and $_.Equals('--inprivate', [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+if (-not $DryRun -and -not $StartupBoost -and -not $hasInPrivateArg) {
+    try {
+        $crashPrefFile = Join-Path $ProfileDir 'Default\Preferences'
+        if (Test-Path -LiteralPath $crashPrefFile) {
+            $prefCompact = ([System.IO.File]::ReadAllText($crashPrefFile)) -replace '\s+', ''
+            if (($prefCompact.IndexOf('"exit_type":"Crashed"', [System.StringComparison]::Ordinal) -ge 0) -or
+                ($prefCompact.IndexOf('"exited_cleanly":false', [System.StringComparison]::Ordinal) -ge 0)) {
+                $edgeAlreadyRunning = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($ProfileDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0
+                if (-not $edgeAlreadyRunning) {
+                    $edgeArgs += '--restore-last-session'
+                }
+            }
+        }
+    } catch {}
 }
 $positionalTargets = New-Object System.Collections.Generic.List[string]
 foreach ($target in $OpenTarget) {

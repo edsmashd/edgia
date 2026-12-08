@@ -415,12 +415,62 @@ async function measureYouTubeTabReturn(ctx) {
   return { ...protoInfo, ...ret };
 }
 
-async function measurePublicVideo(ctx, url, { clickPlaySelector = null, hlsUrl = null, baseUrl = null, durationMs = 5500 } = {}) {
+async function measureTabChurnDuringPlayback(ctx, baseUrl) {
+  const vidPage = await ctx.newPage();
+  await vidPage.goto(`${baseUrl}/player.html`, { waitUntil: 'domcontentloaded', timeout: 15000 });
+  await vidPage.evaluate(async (u) => {
+    const v = document.getElementById('v');
+    v.src = `${u}/rigor_1080p60.mp4`;
+    v.loop = true;
+    try { await v.play(); } catch {}
+    window.__churnFrames = 0;
+    const cb = () => { window.__churnFrames++; v.requestVideoFrameCallback(cb); };
+    v.requestVideoFrameCallback(cb);
+  }, baseUrl);
+  await vidPage.waitForTimeout(800);
+
+  const openTimes = [];
+  const switchTimes = [];
+  const closeTimes = [];
+  const tabs = [];
+  const fStart = await vidPage.evaluate(() => window.__churnFrames);
+  const tStart = Date.now();
+  for (let i = 0; i < 5; i++) {
+    const t0 = Date.now();
+    const p = await ctx.newPage();
+    await p.goto('about:blank');
+    openTimes.push(Date.now() - t0);
+    tabs.push(p);
+
+    const s0 = Date.now();
+    await vidPage.bringToFront();
+    switchTimes.push(Date.now() - s0);
+    await vidPage.waitForTimeout(150);
+  }
+  for (const p of tabs) {
+    const c0 = Date.now();
+    await p.close();
+    closeTimes.push(Date.now() - c0);
+  }
+  await vidPage.waitForTimeout(400);
+  const fEnd = await vidPage.evaluate(() => window.__churnFrames);
+  const elapsedSec = Math.max(0.5, (Date.now() - tStart) / 1000);
+  await vidPage.close().catch(() => {});
+  const avg = (arr) => arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+  return {
+    avgTabOpenMs: avg(openTimes),
+    avgTabSwitchMs: avg(switchTimes),
+    avgTabCloseMs: avg(closeTimes),
+    videoFpsDuringChurn: Number(((fEnd - fStart) / elapsedSec).toFixed(1))
+  };
+}
+
+async function measurePublicVideo(ctx, url, { clickPlaySelector = null, hlsUrl = null, mp4Url = null, baseUrl = null, durationMs = 5500 } = {}) {
   const page = await ctx.newPage();
   try {
-    if (hlsUrl && baseUrl) {
+    if ((hlsUrl || mp4Url) && baseUrl) {
       await page.goto(`${baseUrl}/player.html`, { waitUntil: 'domcontentloaded', timeout: 15000 });
-      return await page.evaluate(async ({ src, dur }) => {
+      return await page.evaluate(async ({ hSrc, mSrc, dur }) => {
         const v = document.getElementById('v');
         const t0 = performance.now();
         let ttffMs = null;
@@ -431,9 +481,13 @@ async function measurePublicVideo(ctx, url, { clickPlaySelector = null, hlsUrl =
           waitingCount++;
           if (v.buffered.length && v.buffered.end(v.buffered.length - 1) - v.currentTime >= 1.0) waitBuf++;
         });
-        const hls = new window.Hls({ enableWorker: true });
-        hls.loadSource(src);
-        hls.attachMedia(v);
+        if (hSrc) {
+          const hls = new window.Hls({ enableWorker: true });
+          hls.loadSource(hSrc);
+          hls.attachMedia(v);
+        } else {
+          v.src = mSrc;
+        }
         let active = true;
         const cb = (now) => {
           if (!active) return;
@@ -458,7 +512,7 @@ async function measurePublicVideo(ctx, url, { clickPlaySelector = null, hlsUrl =
           waitingCount,
           waitBuf
         };
-      }, { src: hlsUrl, dur: durationMs });
+      }, { hSrc: hlsUrl, mSrc: mp4Url, dur: durationMs });
     }
 
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
@@ -690,8 +744,10 @@ async function runStack(stackName, edgeArgs, loadExt, baseUrl, resetProfile) {
     await safeRun('T7b_youtube_video2_costa_rica', () => measurePublicVideo(ctx, 'https://www.youtube.com/watch?v=LXb3EKWsInQ', { durationMs: 5500 }));
     await safeRun('T9a_mux_public_hls', () => measurePublicVideo(ctx, null, { hlsUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8', baseUrl, durationMs: 6000 }));
     await safeRun('T9b_vimeo_embed', () => measurePublicVideo(ctx, 'https://player.vimeo.com/video/76979871?muted=1&autoplay=1', { clickPlaySelector: 'button[aria-label*="Play" i], .vp-target', durationMs: 5500 }));
-    await safeRun('T9c_gcs_public_mp4', () => measurePublicVideo(ctx, 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4', { durationMs: 5500 }));
+    await safeRun('T9c_gcs_public_mp4', () => measurePublicVideo(ctx, null, { mp4Url: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4', baseUrl, durationMs: 5500 }));
     await safeRun('T9d_live_x_video', () => measureLiveX(ctx));
+    resetProfile('clean', 808);
+    await safeRun('T12_tab_churn_smoothness', () => measureTabChurnDuringPlayback(ctx, baseUrl));
     await safeRun('T11_instant_x_close', () => measureRealWin32XClose(dir, ctx));
   } finally {
     await ctx.close().catch(() => {});
@@ -718,13 +774,13 @@ async function main() {
     path.join(REPO_ROOT, 'extension-close-tab')
   ].join(',');
 
-  // For local jitter tests T1-T6 we route 127.0.0.1 through edgier-shield (no 127.0.0.1 in bypass list,
-  // only real bypass CDNs) so edgier-shield's Happy Eyeballs + media_accel + proxy pipeline is ACTUALLY tested!
+  // Include <-loopback> (without 127.0.0.1) so T1-T6 local jitter streams route THROUGH edgier-shield
+  // and live-test Happy Eyeballs + 900ms independent-socket media hedging + media_accel prefetch!
   const edgiaArgs = [
     '--enable-features=PlatformHEVCDecoderSupport,ParallelDownloading',
     '--disable-features=msEdgeRoundedContainers,msWindows11MicaTitlebar,TabHoverCardImages,BackgroundVideoTrackOptimization',
     '--proxy-server=http://127.0.0.1:18420',
-    '--proxy-bypass-list=*.googlevideo.com;*.googleusercontent.com;*.vimeocdn.com;*.twimg.com;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.ytimg.com;*.ggpht.com',
+    '--proxy-bypass-list=<-loopback>;*.googlevideo.com;*.googleusercontent.com;*.vimeocdn.com;*.twimg.com;*.nflxvideo.net;*.nflxso.net;*.nflxext.com;*.nflximg.net;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.ytimg.com;*.ggpht.com',
     `--disable-extensions-except=${edgiaExts}`,
     `--load-extension=${edgiaExts}`
   ];
