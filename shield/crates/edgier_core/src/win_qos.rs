@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn filters_strictly_to_edgier_profile() {
-        assert!(is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="C:\Users\x\AppData\Local\Edgier\profile""#));
-        assert!(!is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="C:\Users\x\AppData\Local\Microsoft\Edge\User Data""#));
+        assert!(is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="C:\Profiles\x\AppData\Local\Edgier\profile""#));
+        assert!(!is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="C:\Profiles\x\AppData\Local\Microsoft\Edge\User Data""#));
     }
 }
