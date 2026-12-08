@@ -1844,7 +1844,8 @@ test('Fast-Start Video ABR: YouTube quality range preserves downward safety floo
   const src = nodeFs.readFileSync(require.resolve('../content/video-quality-main.js'), 'utf8');
   assert.equal(src.includes('this.startLevel = bestIdx'), false);
   assert.equal(src.includes('this.nextLevel = bestIdx'), false);
-  assert.equal(src.includes('this.nextAutoLevel = bestIdx'), true);
+  assert.equal(src.includes('this.nextAutoLevel = bestIdx'), false);
+  assert.equal(src.includes('this.autoLevelCapping = bestIdx'), true);
 });
 
 test('Zero-Clone YouTube Adblock: prunes /youtubei/v1/player in-place via resp.json() without cloning', async () => {

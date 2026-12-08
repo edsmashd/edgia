@@ -227,12 +227,12 @@
     if (!parent) return;
     const style = document.createElement('style');
     style.id = VIDEO_OVERLAY_STYLE_ID;
-    // Suppress CSS backdrop-filter blur overlays directly atop actively playing <video> containers
-    // so Windows DirectComposition hardware video overlays (MPO) stay engaged instead of falling
-    // back to 3D GPU shader blur compositing on every frame.
+    // Scope backdrop-filter suppression strictly to the local playing video container (never on <html>)
+    // so Blink never invalidates styles across 5,000+ feed nodes on X/YouTube while still preserving
+    // Windows DirectComposition hardware video overlays (MPO) over custom blur control bars.
     style.textContent = [
-      'html[data-edgier-video-state="playing"] [data-edgier-video-host="1"] *,',
-      'html[data-edgier-video-state="fullscreen"] [data-edgier-video-host="1"] * {',
+      '[data-edgier-video-playing="1"] > :not(video),',
+      '[data-edgier-video-playing="1"] > :not(video) > * {',
       '  backdrop-filter: none !important;',
       '  -webkit-backdrop-filter: none !important;',
       '}'
@@ -240,17 +240,30 @@
     parent.appendChild(style);
   }
 
-  function tagVideoOverlayHost(video) {
-    if (!video || !video.parentElement) return;
+  function getVideoOverlayHosts(video) {
+    const hosts = [];
+    if (!video || !video.parentElement) return hosts;
     let cur = video.parentElement;
     for (let depth = 0; depth < 2 && cur; depth += 1) {
       const tag = String(cur.tagName || '').toUpperCase();
       if (['BODY', 'HTML', 'MAIN', 'ARTICLE', 'HEADER', 'NAV', 'FOOTER'].includes(tag)) break;
       if (cur.querySelector && cur.querySelector('main, article, nav, header, footer')) break;
-      if (cur.dataset && cur.dataset.edgierVideoHost !== '1') {
-        cur.dataset.edgierVideoHost = '1';
-      }
+      hosts.push(cur);
       cur = cur.parentElement;
+    }
+    return hosts;
+  }
+
+  function syncLocalVideoOverlayState(video, isPlaying) {
+    for (const host of getVideoOverlayHosts(video)) {
+      if (!host.dataset) continue;
+      if (isPlaying) {
+        if (host.dataset.edgierVideoPlaying !== '1') {
+          host.dataset.edgierVideoPlaying = '1';
+        }
+      } else if (host.dataset.edgierVideoPlaying === '1') {
+        delete host.dataset.edgierVideoPlaying;
+      }
     }
   }
 
@@ -258,7 +271,9 @@
     if (video && video.tagName === 'VIDEO') {
       trackedVideos.add(video);
       ensureVideoOverlayStyle();
-      tagVideoOverlayHost(video);
+      if (!video.paused && !video.ended) {
+        syncLocalVideoOverlayState(video, true);
+      }
     }
   }
 
@@ -465,19 +480,14 @@
             if (curTarget <= 0) return;
             const bestIdx = pickBestLevelIndex(this.levels, curTarget);
             if (bestIdx >= 0) {
-              // Fast-Start First: leave startLevel = -1 so segment 0 decodes immediately at
-              // fast-start bitrate; once seg 0 buffers, hint nextAutoLevel (keeps ABR enabled!).
-              const onFirstFrag = () => {
-                if (typeof this.off === 'function') {
-                  this.off(bufferedEvent, onFirstFrag);
+              // Smooth ABR ceiling only: leave startLevel = -1 and NEVER force nextAutoLevel
+              // above hls.js's measured bandwidth estimate (which caused 3.5s mid-stream stalls
+              // on InPrivate HLS when jumping cold from 720p -> 1080p before EWMA converged).
+              try {
+                if (this.autoLevelEnabled !== false && typeof this.autoLevelCapping === 'number') {
+                  this.autoLevelCapping = bestIdx;
                 }
-                try {
-                  if (this.autoLevelEnabled !== false) {
-                    this.nextAutoLevel = bestIdx;
-                  }
-                } catch {}
-              };
-              this.on(bufferedEvent, onFirstFrag);
+              } catch {}
               appliedHlsSrcs.set(this, `${src || ''}:${curTarget}`);
             }
           };
@@ -715,7 +725,7 @@
       return 'fullscreen';
     }
     for (const v of collectDocumentVideos()) {
-      if (v && !v.paused && !v.ended && v.readyState >= 2) {
+      if (v && !v.paused && !v.ended) {
         return 'playing';
       }
     }
@@ -737,10 +747,11 @@
     } catch {}
   }
 
-  for (const ev of ['playing', 'pause', 'ended']) {
+  for (const ev of ['play', 'playing', 'pause', 'ended']) {
     document.addEventListener(ev, (e) => {
       if (e.target && e.target.tagName === 'VIDEO') {
         trackVideoElement(e.target);
+        syncLocalVideoOverlayState(e.target, ev === 'play' || ev === 'playing');
         syncVideoComputeState();
       }
     }, true);
@@ -814,11 +825,12 @@
     globalThis.__edgierVideoSurfaceRecovery = { shouldKickBlackVideoSurface };
   }
 
+  // Only watch timeupdate on videos with an active stall-recovery timer (0 per-frame overhead during healthy playback)
   document.addEventListener(
     'timeupdate',
     (e) => {
       const video = e.target;
-      if (!video || video.tagName !== 'VIDEO' || !stallTimers.has(video)) return;
+      if (!video || !stallTimers.has(video)) return;
       const baseTime = stallBaseline.get(video);
       if (typeof baseTime === 'number' && Math.abs((Number(video.currentTime) || 0) - baseTime) >= 0.05) {
         clearStallRecovery(video);

@@ -521,6 +521,9 @@ fn is_clean_static_cdn_host(host: &str) -> bool {
             | "fonts.gstatic.com"
             | "fonts.googleapis.com"
             | "cdnjs.cloudflare.com"
+            | "cdn.jsdelivr.net"
+            | "unpkg.com"
+            | "ajax.googleapis.com"
             | "images.unsplash.com"
             | "i.ytimg.com"
             | "yt3.ggpht.com"
@@ -1455,8 +1458,9 @@ async fn handle_http_exchange(
             && !drm
             && is_distinct_media_host(host, ctx_headers.referer.as_deref());
         if promoted_hls_cdn {
-            // Promote dedicated external HLS media CDN hosts immediately to direct passthrough and
-            // gracefully retire this MITM socket so segments fetch straight over direct TCP/TLS.
+            // Promote dedicated external HLS media CDN hosts immediately to direct passthrough
+            // BEFORE seg_0/seg_1 start streaming (never mid-stream!) so segments flow straight
+            // over zero-MITM direct TCP/TLS without mid-playback GOAWAY interruptions.
             state.media_accel.mark_dynamic_media_bypass(host);
             if let Some(ref notify) = retire_mitm {
                 notify.notify_one();
@@ -2402,7 +2406,7 @@ async fn connect_upstream_tcp(
             list
         };
         if !addrs.is_empty() {
-            match connect_happy_eyeballs(&addrs, Duration::from_millis(200)).await {
+            match connect_happy_eyeballs(&addrs, Duration::from_millis(75)).await {
                 Ok((winner, stream)) => {
                     // Promote winning healthy IP to index 0 so future connections skip blackholed IPs.
                     if addrs.first().copied() != Some(winner) {
@@ -2424,7 +2428,7 @@ async fn connect_upstream_tcp(
         tokio::net::lookup_host((resolved_host.as_str(), resolved_port))
             .await?
             .collect();
-    let (_, stream) = connect_happy_eyeballs(&fallback_addrs, Duration::from_millis(200)).await?;
+    let (_, stream) = connect_happy_eyeballs(&fallback_addrs, Duration::from_millis(75)).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }

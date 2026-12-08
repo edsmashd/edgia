@@ -62,10 +62,11 @@
   }
 
   // Forward Active-Video / Fullscreen state from MAIN world to Service Worker -> native Win32 QoS daemon
+  // Debounced (350ms) so fast scrolling past auto-playing feed videos on X/YouTube never spams IPC/QoS sweeps.
   if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
     let lastSentState = 'idle';
-    const reportVideoState = (nextState) => {
-      const clean = nextState === 'fullscreen' || nextState === 'playing' ? nextState : 'idle';
+    let videoStateTimer = null;
+    const flushVideoState = (clean) => {
       if (clean === lastSentState) return;
       lastSentState = clean;
       try {
@@ -74,10 +75,25 @@
         });
       } catch {}
     };
+    const reportVideoState = (nextState, immediate = false) => {
+      const clean = nextState === 'fullscreen' || nextState === 'playing' ? nextState : 'idle';
+      if (videoStateTimer) {
+        clearTimeout(videoStateTimer);
+        videoStateTimer = null;
+      }
+      if (immediate || clean === 'fullscreen') {
+        flushVideoState(clean);
+      } else {
+        videoStateTimer = setTimeout(() => {
+          videoStateTimer = null;
+          flushVideoState(clean);
+        }, 350);
+      }
+    };
     window.addEventListener('message', (ev) => {
       if (ev.source !== window || !ev.data || ev.data.type !== 'EDGIER_VIDEO_STATE') return;
-      reportVideoState(ev.data.state);
+      reportVideoState(ev.data.state, false);
     });
-    window.addEventListener('pagehide', () => reportVideoState('idle'), { passive: true });
+    window.addEventListener('pagehide', () => reportVideoState('idle', true), { passive: true });
   }
 })();

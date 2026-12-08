@@ -112,6 +112,14 @@
         return true;
       }
     }
+    // YouTube natively respects prefers-color-scheme: dark; running full OKLCH CSSOM rewriting
+    // over YouTube's giant Polymer DOM causes 500-800ms main-thread frame freezes during playback.
+    const host = String(location.hostname || '').toLowerCase();
+    if (/(^|\.)(youtube|youtube-nocookie)\.com$/i.test(host)) {
+      if (document.documentElement?.hasAttribute('dark') || getSystemPrefersDark()) {
+        return true;
+      }
+    }
     return false;
   }
 
@@ -1483,8 +1491,18 @@
       setTimeout(tryProgressiveDark, 2400);
       document.addEventListener('DOMContentLoaded', () => {
         if (!isExcluded) {
-          lastSheetCount = document.styleSheets.length;
-          rebuildDynamicDarkCss(false);
+          // Defer heavy OKLCH CSSOM rebuild into idle slice (base dark canvas already prevents FOUC)
+          // so <video> decode & first frame paint never block behind stylesheet parsing.
+          const runDclDark = () => {
+            if (isExcluded || isVideoPlaybackActive()) return;
+            lastSheetCount = document.styleSheets.length;
+            rebuildDynamicDarkCss(false);
+          };
+          if (typeof window.requestIdleCallback === 'function') {
+            window.requestIdleCallback(runDclDark, { timeout: 250 });
+          } else {
+            setTimeout(runDclDark, 16);
+          }
           // Safety fallback for heavy sites whose third-party pixels delay window.load past 1.2s:
           // guarantees WCAG 2.1 AA contrast & bright-surface rescue runs without waiting forever.
           setTimeout(() => {
