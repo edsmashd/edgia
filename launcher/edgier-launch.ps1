@@ -6,7 +6,7 @@ param(
     [switch]$AgentMode,
     [string]$SocksProxy = '',
     [string]$ProfileDir = (Join-Path $env:LOCALAPPDATA 'Edgier\profile'),
-    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;*.nflxso.net;*.nflxext.com;*.nflximg.net;*.aiv-cdn.net;*.aiv-delivery.net;*.pv-cdn.net;*.dssott.com;*.bamgrid.com;*.hulustream.com;*.warnermediacdn.com;*.v.aaplimg.com;*.hls.itunes.apple.com;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;*.twimg.com;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;www.gstatic.com;*.stun.l.google.com;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
+    [string]$BypassList = '<-loopback>;127.0.0.1;localhost;*.googlevideo.com;*.googleusercontent.com;*.c.drive.google.com;*.ytimg.com;*.ggpht.com;*.vimeocdn.com;*.mux.com;*.wistia.com;*.wistia.net;*.b-cdn.net;*.cloudflarestream.com;*.videodelivery.net;*.ttvnw.net;*.live-video.net;*.nflxvideo.net;*.nflxso.net;*.nflxext.com;*.nflximg.net;*.aiv-cdn.net;*.aiv-delivery.net;*.pv-cdn.net;*.dssott.com;*.bamgrid.com;*.hulustream.com;*.warnermediacdn.com;*.v.aaplimg.com;*.hls.itunes.apple.com;v.redd.it;*.tiktokcdn.com;*.fbcdn.net;*.cdninstagram.com;*.twimg.com;cdn.jsdelivr.net;cdnjs.cloudflare.com;unpkg.com;*.jwpcdn.com;*.boltdns.net;*.dmcdn.net;meet.google.com;*.meet.google.com;meetings.googleapis.com;meet.googleapis.com;realtime-pa.clients6.google.com;meetings-pa.clients6.google.com;chat-pa.clients6.google.com;workspace-pa.clients6.google.com;signaler-pa.clients6.google.com;people-pa.clients6.google.com;calendar-pa.clients6.google.com;www.gstatic.com;*.gstatic.com;fonts.googleapis.com;*.gvt1.com;*.gvt2.com;*.stun.l.google.com;*.turn.goog;*.l.google.com;*.1e100.net;*.webrtc.org;*.awswaf.com;challenges.cloudflare.com;*.hcaptcha.com;*.recaptcha.net',
     [int]$ProxyPort = 18420,
     [int]$ApiPort = 18421,
     [switch]$StartupBoost,
@@ -436,9 +436,20 @@ $disableFeatures = @(
     'msEdgeRoundedContainers',
     'msWindows11MicaTitlebar',
     'TabHoverCardImages',
-    'BackgroundVideoTrackOptimization'
+    'BackgroundVideoTrackOptimization',
+    'MediaFoundationVideoCapture'
 )
 $edgeArgs += "--disable-features=$($disableFeatures -join ',')"
+if (-not $StartupBoost) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        $onAcPower = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -ne [System.Windows.Forms.PowerLineStatus]::Offline
+        $monitorCount = @([System.Windows.Forms.Screen]::AllScreens).Count
+        if ($onAcPower -or $monitorCount -gt 1) {
+            $edgeArgs += '--force_high_performance_gpu'
+        }
+    } catch {}
+}
 if ($AgentMode) {
     $edgeArgs += '--remote-debugging-port=9222'
     $edgeArgs += '--remote-debugging-address=127.0.0.1'

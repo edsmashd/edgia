@@ -26,11 +26,19 @@ realtime-pa.clients6.google.com
 meetings-pa.clients6.google.com
 chat-pa.clients6.google.com
 workspace-pa.clients6.google.com
+signaler-pa.clients6.google.com
+people-pa.clients6.google.com
+calendar-pa.clients6.google.com
 www.gstatic.com
+*.gstatic.com
+fonts.googleapis.com
+*.gvt1.com
+*.gvt2.com
 *.l.google.com
 *.1e100.net
 *.webrtc.org
 *.stun.l.google.com
+*.turn.goog
 
 # WAF / Anti-Bot TLS-Attestation Challenges
 *.awswaf.com

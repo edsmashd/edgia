@@ -410,10 +410,25 @@
       "name": "SleepingTabsBlockedForUrls",
       "type": "StringList",
       "value": [
-        "meet.google.com"
+        "meet.google.com",
+        "*.meet.google.com"
       ],
       "category": "performance",
       "description": "Never put Google Meet tabs to sleep."
+    },
+    {
+      "name": "WebRtcEventLogCollectionAllowed",
+      "type": "DWord",
+      "value": 0,
+      "category": "performance",
+      "description": "Disable background WebRTC diagnostic event log collection to reduce CPU/IO overhead during Google Meet calls."
+    },
+    {
+      "name": "WebRtcTextLogCollectionAllowed",
+      "type": "DWord",
+      "value": 0,
+      "category": "performance",
+      "description": "Disable background WebRTC text log collection during real-time video calls."
     }
   ]
 }

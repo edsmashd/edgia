@@ -92,7 +92,7 @@ $defaultJson = Invoke-ScriptCapture -ScriptPath $launchScript -Arguments @('-Dry
 Assert-True ($defaultJson.dry_run -eq $true) 'default dry_run must be true'
 Assert-True ($defaultJson.config_patch.proxy_mode -eq 'scrub') 'default proxy_mode must be scrub'
 Assert-True (-not ($defaultJson.edge_args -contains '--process-per-site')) 'must not pass --process-per-site (starves Meet WebGL/WebRTC)'
-Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '*MediaFoundationVideoCapture*' }).Count -eq 0) 'must keep MediaFoundationVideoCapture enabled for D3D11 zero-copy and FrameServer sharing'
+Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--disable-features=*MediaFoundationVideoCapture*' }).Count -eq 1) 'must disable MediaFoundationVideoCapture so Windows 11 UVC webcams use DirectShow instead of hanging on E_PENDING'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '*WebContentsForceDark*' }).Count -eq 0) 'WebContentsForceDark must not be passed by default (handled by Perceptual OKLCH engine)'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--enable-features=*PlatformHEVCDecoderSupport*' }).Count -eq 1) 'missing PlatformHEVCDecoderSupport by default'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--disable-features=*BackgroundVideoTrackOptimization*' }).Count -eq 1) 'default mode must disable BackgroundVideoTrackOptimization to prevent tab-return video decoder tear-down and backward seeks'

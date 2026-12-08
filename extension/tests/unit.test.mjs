@@ -2183,3 +2183,27 @@ test('Foreground Single-Hero Preload & Cross-Tab Budget: primes only foreground 
   assert.equal(shouldCapPausedPreload({ isPrimed: true, paused: false, bufferedSeconds: 15.0 }), false);
   assert.equal(shouldCapPausedPreload({ isPrimed: false, paused: true, bufferedSeconds: 20.0 }), false);
 });
+
+test('Meet Camera Guard: recovers transient NotReadable/Abort/Overconstrained errors and never retries permission denials', () => {
+  const { isRecoverableCameraError, relaxVideoConstraints } = require('../content/meet-camera-guard.js');
+
+  assert.equal(isRecoverableCameraError({ name: 'NotReadableError', message: 'Could not start video source' }), true);
+  assert.equal(isRecoverableCameraError({ name: 'AbortError', message: 'Starting videoinput failed' }), true);
+  assert.equal(isRecoverableCameraError({ name: 'OverconstrainedError', message: '' }), true);
+  assert.equal(isRecoverableCameraError({ name: 'NotAllowedError', message: 'Permission denied' }), false);
+  assert.equal(isRecoverableCameraError({ name: 'SecurityError', message: 'Blocked' }), false);
+
+  const strict = {
+    audio: true,
+    video: { deviceId: { exact: 'cam-1' }, width: { exact: 3840 }, height: { exact: 2160 }, frameRate: { exact: 60 } }
+  };
+  const relaxedKeepDev = relaxVideoConstraints(strict, { dropExactDevice: false });
+  assert.deepEqual(relaxedKeepDev.video.deviceId, { exact: 'cam-1' });
+  assert.deepEqual(relaxedKeepDev.video.width, { ideal: 1280 });
+  assert.deepEqual(relaxedKeepDev.video.height, { ideal: 720 });
+  assert.deepEqual(relaxedKeepDev.video.frameRate, { ideal: 30 });
+  assert.equal(relaxedKeepDev.audio, true);
+
+  const relaxedDropDev = relaxVideoConstraints(strict, { dropExactDevice: true });
+  assert.deepEqual(relaxedDropDev.video.deviceId, { ideal: 'cam-1' });
+});

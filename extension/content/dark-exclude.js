@@ -47,7 +47,7 @@
     const lowerHost = String(location.hostname || '').toLowerCase();
     const lowerPath = String(location.pathname || '').toLowerCase();
     if (
-      /^(player\.vimeo\.com|player\.twitch\.tv|iframe\.mediadelivery\.net|iframe\.videodelivery\.net|iframe\.cloudflarestream\.com|fast\.wistia\.net)$/i.test(lowerHost) ||
+      /^(meet\.google\.com|player\.vimeo\.com|player\.twitch\.tv|iframe\.mediadelivery\.net|iframe\.videodelivery\.net|iframe\.cloudflarestream\.com|fast\.wistia\.net)$/i.test(lowerHost) ||
       (/(^|\.)(youtube|youtube-nocookie|loom|dailymotion)\.com$/i.test(lowerHost) && lowerPath.startsWith('/embed'))
     ) {
       return;

@@ -61,6 +61,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/cosmetic-and-cookies.js"],
       "run_at": "document_start"
     },
@@ -71,6 +72,7 @@
     },
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/nav-guard-bridge.js"],
       "run_at": "document_start",
       "all_frames": true,
@@ -78,6 +80,7 @@
     },
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/nav-guard-main.js"],
       "run_at": "document_start",
       "world": "MAIN",
@@ -86,18 +89,21 @@
     },
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/dark-color-engine.js", "content/dark-exclude.js"],
       "run_at": "document_start",
       "all_frames": true
     },
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/video-quality-bridge.js"],
       "run_at": "document_start",
       "all_frames": true
     },
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/video-quality-main.js"],
       "run_at": "document_start",
       "world": "MAIN",
@@ -110,7 +116,14 @@
       "world": "MAIN"
     },
     {
+      "matches": ["https://meet.google.com/*", "https://*.meet.google.com/*"],
+      "js": ["content/meet-camera-guard.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/vault-autofill.js"],
       "run_at": "document_idle"
     },
@@ -121,6 +134,7 @@
     },
     {
       "matches": ["<all_urls>"],
+      "exclude_matches": ["https://meet.google.com/*", "https://*.meet.google.com/*", "https://workspace.google.com/products/meet/*"],
       "js": ["content/window-isolate-prompt.js"],
       "run_at": "document_idle",
       "all_frames": true
