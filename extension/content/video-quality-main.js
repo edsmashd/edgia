@@ -130,18 +130,25 @@
     return changed;
   }
 
-  function findInitialStartGapTarget(currentTime, readyState, ranges) {
+  function findInitialStartGapTarget(currentTime, readyState, ranges, totalVideoFrames = 0) {
     const t = Number(currentTime);
     const rs = Number(readyState);
-    if (!Number.isFinite(t) || t < 0 || t >= 0.05) return null;
+    if (!Number.isFinite(t) || t < 0 || t >= 0.25) return null;
     if (!Number.isFinite(rs) || rs > 1) return null;
+    if ((Number(totalVideoFrames) || 0) > 0) return null;
     const pairs = normalizeBufferedRanges(ranges);
     if (pairs.length === 0) return null;
     const [start, end] = pairs[0];
-    // Frozen-at-0 initial PTS priming offset (e.g. MPEG-TS AAC priming at 0.02s while
+    // Case 1: Frozen-at-0 initial PTS priming offset (e.g. MPEG-TS AAC priming at 0.02s while
     // currentTime sits at 0.00s in HAVE_METADATA=1 with seconds of video already buffered).
-    if (start > t + 0.005 && start <= 1.5 && end - start >= 0.5) {
+    if (t < 0.05 && start > t + 0.005 && start <= 1.5 && end - start >= 0.5) {
       return Number((start + 0.01).toFixed(3));
+    }
+    // Case 2: Frozen at t < 0.25 in HAVE_METADATA=1 with zero presented frames even though
+    // >= 2.0s is already buffered across t (e.g. MSE player set t=0.10 before IDR keyframe
+    // ready and Chromium waits 1.8s+ for a watchdog seek). A tiny +0.04s nudge wakes decode.
+    if (start <= t + 0.02 && end - t >= 2.0) {
+      return Number((t + 0.04).toFixed(3));
     }
     return null;
   }
@@ -607,14 +614,14 @@
     if (!video || video.paused || video.ended) return;
     if (isYouTubeHost()) return;
     const curT = Number(video.currentTime) || 0;
-    if (curT >= 0.05 || video.readyState > 1) return;
+    if (curT >= 0.25 || video.readyState > 1) return;
     const srcKey = String(video.currentSrc || video.src || '');
     if (srcKey && initialStartRescuedSrc.get(video) === srcKey) return;
     if (initialStartTimers.has(video)) return;
 
-    // Bounded watcher (max 16 ticks x 450ms = 7.2s) ONLY while actively stuck at t < 0.05
-    // in readyState <= 1. Needed because MSE SourceBuffer.appendBuffer() does NOT fire
-    // <video> progress events when appending [0.02, 65s] after play()/loadedmetadata!
+    // Bounded watcher (max 32 ticks x 250ms = 8.0s) ONLY while actively stuck at t < 0.25
+    // in readyState <= 1 with 0 presented frames. Needed because MSE SourceBuffer.appendBuffer()
+    // does NOT fire <video> progress events when appending [0.02, 65s] after play()/loadedmetadata.
     // Cancels immediately on playing/canplay/pause/ended/seeking -> 0% overhead once playing.
     let ticks = 0;
     let gapSeenOnce = false;
@@ -622,16 +629,20 @@
       initialStartTimers.delete(video);
       if (!video.isConnected || video.paused || video.ended) return;
       const t = Number(video.currentTime) || 0;
-      if (t >= 0.05 || video.readyState > 1) return;
+      if (t >= 0.25 || video.readyState > 1) return;
       const curSrc = String(video.currentSrc || video.src || '');
       if (curSrc && initialStartRescuedSrc.get(video) === curSrc) return;
+      const frames = typeof video.getVideoPlaybackQuality === 'function'
+        ? Number(video.getVideoPlaybackQuality()?.totalVideoFrames || 0)
+        : 0;
+      if (frames > 0) return;
 
-      const target = findInitialStartGapTarget(t, video.readyState, video.buffered);
+      const target = findInitialStartGapTarget(t, video.readyState, video.buffered, frames);
       if (target !== null) {
         if (!gapSeenOnce) {
-          // Give the site's own player (e.g. hls.js gap-controller) 450ms first crack
+          // Give the site's own player (e.g. hls.js gap-controller) 300ms first crack
           gapSeenOnce = true;
-          const tid = setTimeout(step, 450);
+          const tid = setTimeout(step, 300);
           initialStartTimers.set(video, tid);
           return;
         }
@@ -644,13 +655,13 @@
       }
 
       ticks += 1;
-      if (ticks < 16) {
-        const tid = setTimeout(step, 450);
+      if (ticks < 32) {
+        const tid = setTimeout(step, 250);
         initialStartTimers.set(video, tid);
       }
     };
 
-    const tid = setTimeout(step, 450);
+    const tid = setTimeout(step, 250);
     initialStartTimers.set(video, tid);
   }
 
@@ -917,7 +928,7 @@
     const link = target.closest?.('a[href]');
     if (link && link.href && /^https?:/i.test(link.href)) {
       const href = link.href;
-      if (/\/watch\?v=|youtu\.be\/|vimeo\.com\/\d+|loom\.com\/share\/|twitch\.tv\//i.test(href)) {
+      if (/\/watch\?v=|youtu\.be\/|vimeo\.com\/\d+|loom\.com\/share\/|twitch\.tv\/|\/(video|videos|clip|reel|shorts|embed)\//i.test(href)) {
         clearTimeout(hoverPreloadTimer);
         hoverPreloadTimer = setTimeout(() => {
           try {
@@ -925,6 +936,20 @@
             maybePreconnectOrigin(u.origin);
             if (/youtube\.com$|youtu\.be$/i.test(u.hostname)) {
               maybePreconnectOrigin('https://i.ytimg.com');
+            }
+            // Also warm any media/CDN origin already seen on this page (saves 500ms+ cold TLS on high-RTT CDNs)
+            if (typeof performance?.getEntriesByType === 'function') {
+              let warmed = 0;
+              for (const ent of performance.getEntriesByType('resource')) {
+                if (warmed >= 2) break;
+                if (/\.(m3u8|mpd|mp4|ts|m4s|webm|webp|jpg)(\?|$)/i.test(ent.name)) {
+                  const mo = new URL(ent.name).origin;
+                  if (mo !== location.origin && !preconnectedOrigins.has(mo)) {
+                    maybePreconnectOrigin(mo);
+                    warmed += 1;
+                  }
+                }
+              }
             }
           } catch {}
         }, 120);

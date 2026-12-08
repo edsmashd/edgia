@@ -1973,14 +1973,16 @@ test('MSE Stall Guard: skips external stall recovery on blob:/srcObject MSE play
 
 test('Initial-Start PTS Gap Rescue: snaps frozen t=0 HAVE_METADATA videos past priming offset without touching mid-stream', async () => {
   // Frozen at t=0.00 in readyState=1 with [0.02, 69.54] buffered -> snaps to 0.03
-  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 69.54]]), 0.03);
-  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 4.9]]), 0.03);
-  // Already decoding (readyState >= 2) or mid-stream (currentTime >= 0.05) -> no-op
-  assert.equal(findInitialStartGapTarget(0, 2, [[0.02, 69.54]]), null);
-  assert.equal(findInitialStartGapTarget(1.5, 1, [[0.02, 69.54]]), null);
-  // Buffered starts at 0.00 or too little buffered -> no-op
-  assert.equal(findInitialStartGapTarget(0, 1, [[0.0, 10.0]]), null);
-  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 0.2]]), null);
+  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 69.54]], 0), 0.03);
+  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 4.9]], 0), 0.03);
+  // Frozen at t=0.10 in readyState=1 with 0 frames & 32s buffered -> nudges +0.04s to wake decode
+  assert.equal(findInitialStartGapTarget(0.1, 1, [[0.02, 32.23]], 0), 0.14);
+  // Already presented frames or decoding (readyState >= 2) or mid-stream (currentTime >= 0.25) -> no-op
+  assert.equal(findInitialStartGapTarget(0.1, 1, [[0.02, 32.23]], 1), null);
+  assert.equal(findInitialStartGapTarget(0, 2, [[0.02, 69.54]], 0), null);
+  assert.equal(findInitialStartGapTarget(1.5, 1, [[0.02, 69.54]], 0), null);
+  // Too little buffered -> no-op
+  assert.equal(findInitialStartGapTarget(0, 1, [[0.02, 0.2]], 0), null);
   // dark-exclude.js must NEVER call chrome.storage.session directly from content scripts
   const fs = await import('node:fs');
   const darkSrc = fs.readFileSync(new URL('../content/dark-exclude.js', import.meta.url), 'utf8');

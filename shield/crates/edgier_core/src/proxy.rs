@@ -1570,13 +1570,11 @@ async fn handle_http_exchange(
             && !drm
             && is_distinct_media_host(host, ctx_headers.referer.as_deref());
         if promoted_hls_cdn {
-            // Promote dedicated external HLS media CDN hosts immediately to direct passthrough
-            // BEFORE seg_0/seg_1 start streaming (never mid-stream!) so segments flow straight
-            // over zero-MITM direct TCP/TLS without mid-playback GOAWAY interruptions.
+            // Promote dedicated external HLS media CDN hosts to direct passthrough for all
+            // subsequent connections, WITHOUT sending GOAWAY on the already-warm master.m3u8
+            // HTTP/2 socket (so media.m3u8 and seg_0.ts never pay a second 500ms+ cold TCP+TLS
+            // handshake to high-RTT overseas CDNs before the first frame paints).
             state.media_accel.mark_dynamic_media_bypass(host);
-            if let Some(ref notify) = retire_mitm {
-                notify.notify_one();
-            }
         }
         if !drm && !promoted_hls_cdn {
             // Move playlist segment parsing & lookahead scheduling off the HTTP response critical path
