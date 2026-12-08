@@ -1,7 +1,8 @@
 use crate::state::AppState;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoQosMode {
@@ -42,6 +43,7 @@ pub enum EdgeProcessRole {
     Gpu,
     AudioService,
     NetworkService,
+    MediaUtility,
     Renderer,
     Other,
 }
@@ -60,6 +62,13 @@ pub fn classify_edge_command_line(cmd: &str) -> EdgeProcessRole {
     }
     if lower.contains("network.mojom.networkservice") {
         return EdgeProcessRole::NetworkService;
+    }
+    if lower.contains("media.mojom.")
+        || lower.contains("video_capture.mojom.")
+        || lower.contains("cdm.mojom.")
+        || lower.contains("media_foundation")
+    {
+        return EdgeProcessRole::MediaUtility;
     }
     if lower.contains("--type=renderer") {
         return EdgeProcessRole::Renderer;
@@ -87,25 +96,165 @@ pub struct QosSweepStats {
     pub renderers_boosted: usize,
     pub dormant_eco_throttled: usize,
     pub native_fullscreen_detected: bool,
+    pub inferred_audio_active: bool,
+    pub high_priority_active: bool,
+    pub renderers_demoted: usize,
+}
+
+const MAX_HIGH_PRIORITY_RENDERERS: usize = 3;
+const AUDIO_ACTIVE_HOLD: Duration = Duration::from_secs(6);
+const MIN_CPU_DELTA_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
+
+/// Pure CPU-delta tracker used to identify active video-decoding renderers and OS-level
+/// AudioService playback (including InPrivate windows without extension signals).
+#[derive(Debug, Default)]
+pub struct QosCpuTracker {
+    last_sample_at: Option<Instant>,
+    last_cpu_ticks: HashMap<u32, u64>,
+    last_deltas: HashMap<u32, u64>,
+    last_elapsed_100ns: u64,
+    audio_hold_until: Option<Instant>,
+}
+
+impl QosCpuTracker {
+    /// Updates per-PID 100ns CPU deltas and returns `(elapsed_100ns, inferred_audio_active)`.
+    /// Rapid back-to-back calls (`< 250ms`) reuse the previous delta window so burst triggers
+    /// never skew CPU utilization estimates.
+    pub fn update_samples(
+        &mut self,
+        now: Instant,
+        current_ticks: &HashMap<u32, u64>,
+        audio_pids: &[u32],
+    ) -> (u64, bool) {
+        let mut audio_busy = false;
+
+        if let Some(prev_at) = self.last_sample_at {
+            let elapsed = now.saturating_duration_since(prev_at);
+            if elapsed >= MIN_CPU_DELTA_SAMPLE_WINDOW {
+                let elapsed_100ns = (elapsed.as_nanos() / 100).max(1) as u64;
+                let mut deltas = HashMap::with_capacity(current_ticks.len());
+                for (&pid, &ticks) in current_ticks {
+                    let delta = self
+                        .last_cpu_ticks
+                        .get(&pid)
+                        .map(|&prev| ticks.saturating_sub(prev))
+                        .unwrap_or(0);
+                    deltas.insert(pid, delta);
+                }
+                for &apid in audio_pids {
+                    let d = deltas.get(&apid).copied().unwrap_or(0);
+                    // >= 1.5% of a single core in AudioService indicates active media audio mixing.
+                    if d.saturating_mul(1000) >= elapsed_100ns.saturating_mul(15) {
+                        audio_busy = true;
+                        break;
+                    }
+                }
+                self.last_sample_at = Some(now);
+                self.last_cpu_ticks = current_ticks.clone();
+                self.last_deltas = deltas;
+                self.last_elapsed_100ns = elapsed_100ns;
+            } else {
+                for &apid in audio_pids {
+                    let d = self.last_deltas.get(&apid).copied().unwrap_or(0);
+                    if self.last_elapsed_100ns > 0
+                        && d.saturating_mul(1000) >= self.last_elapsed_100ns.saturating_mul(15)
+                    {
+                        audio_busy = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.last_sample_at = Some(now);
+            self.last_cpu_ticks = current_ticks.clone();
+            self.last_deltas.clear();
+            self.last_elapsed_100ns = 0;
+        }
+
+        if audio_busy {
+            self.audio_hold_until = Some(now + AUDIO_ACTIVE_HOLD);
+        }
+        let inferred_audio_active = self
+            .audio_hold_until
+            .map(|until| now < until)
+            .unwrap_or(false);
+        (self.last_elapsed_100ns, inferred_audio_active)
+    }
+
+    pub fn delta_for(&self, pid: u32) -> u64 {
+        self.last_deltas.get(&pid).copied().unwrap_or(0)
+    }
+}
+
+/// Selects up to `max_count` active video-decoding renderer PIDs to promote to HIGH_PRIORITY_CLASS.
+///
+/// Safety guarantees (100% hardware-agnostic):
+/// - Requires active decoding/compositing (`>= 2.0%` of a single core), which also rescues
+///   unfocused multi-monitor video tabs that Chromium demoted to `IDLE_PRIORITY_CLASS`.
+/// - Caps any single runaway renderer burning `>= 50%` of total machine CPU out of `HIGH`
+///   priority so a frozen JS infinite loop can never starve the OS desktop/input.
+pub fn select_high_priority_renderers(
+    renderer_deltas: &[(u32, u64)],
+    elapsed_100ns: u64,
+    logical_cpus: usize,
+    max_count: usize,
+) -> (HashSet<u32>, HashSet<u32>) {
+    let mut high_pids = HashSet::new();
+    let mut runaway_pids = HashSet::new();
+    if elapsed_100ns == 0 || max_count == 0 {
+        return (high_pids, runaway_pids);
+    }
+
+    let min_active_ticks = elapsed_100ns.saturating_mul(20) / 1000; // 2.0% of 1 core
+    let machine_capacity = elapsed_100ns.saturating_mul(logical_cpus.max(1) as u64);
+
+    let mut eligible: Vec<(u32, u64)> = Vec::new();
+    for &(pid, delta) in renderer_deltas {
+        if delta < min_active_ticks {
+            continue;
+        }
+        if delta.saturating_mul(2) >= machine_capacity {
+            runaway_pids.insert(pid);
+            continue;
+        }
+        eligible.push((pid, delta));
+    }
+
+    eligible.sort_by(|a, b| b.1.cmp(&a.1));
+    for (pid, _) in eligible.into_iter().take(max_count) {
+        high_pids.insert(pid);
+    }
+    (high_pids, runaway_pids)
+}
+
+fn global_cpu_tracker() -> &'static Mutex<QosCpuTracker> {
+    static TRACKER: OnceLock<Mutex<QosCpuTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(QosCpuTracker::default()))
 }
 
 /// Spawns the lightweight native Win32 QoS daemon (zero PowerShell / zero WMI).
-/// Every 5 seconds it heals Edge process priorities & Windows 11 EcoQoS flags so Chromium's
-/// `ChildProcessLauncher` or GPU process restarts can never drop core media services to Normal.
+/// Maintains `#1` CPU priority (`HIGH_PRIORITY_CLASS` + 1ms timer lock + normal memory priority)
+/// for the active video pipeline while playback or Meet is running, and drops cleanly back to
+/// `AboveNormal`/`Normal` when idle.
 pub fn spawn_qos_daemon(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let is_test_sandbox = std::env::var_os("EDGIER_DATA_DIR").is_some();
         if is_test_sandbox {
             return;
         }
-        // Run an initial sweep quickly after boot, then maintain every 5 seconds.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
-            tick.tick().await;
             let meet = state.meet_priority_active.load(Ordering::Relaxed);
             let mode = VideoQosMode::from_u8(state.video_qos_mode.load(Ordering::Relaxed));
-            let _ = tokio::task::spawn_blocking(move || apply_edgier_qos_sweep(meet, mode)).await;
+            let stats = tokio::task::spawn_blocking(move || apply_edgier_qos_sweep(meet, mode))
+                .await
+                .unwrap_or_default();
+            let sleep_secs = if stats.high_priority_active || meet || mode != VideoQosMode::Idle {
+                2
+            } else {
+                5
+            };
+            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
     })
 }
@@ -130,11 +279,15 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const PROCESS_MEMORY_PRIORITY: i32 = 0;
+    const MEMORY_PRIORITY_NORMAL: u32 = 5;
     const PROCESS_POWER_THROTTLING: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
     const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
     const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
@@ -167,6 +320,18 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
     }
 
     #[repr(C)]
+    struct MemoryPriorityInformation {
+        memory_priority: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy)]
     struct Rect {
         left: i32,
@@ -189,9 +354,18 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
         fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
         fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+        fn GetCurrentProcess() -> isize;
         fn CloseHandle(hObject: isize) -> i32;
         fn GetPriorityClass(h_process: isize) -> u32;
         fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> i32;
+        fn SetProcessPriorityBoost(h_process: isize, b_disable_priority_boost: i32) -> i32;
+        fn GetProcessTimes(
+            h_process: isize,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
         fn SetProcessInformation(
             h_process: isize,
             process_information_class: i32,
@@ -245,18 +419,51 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
         Some(String::from_utf16_lossy(slice))
     }
 
-    unsafe fn set_eco_qos(handle: isize, control_mask: u32, state_mask: u32) {
+    unsafe fn query_process_cpu_ticks(handle: isize) -> Option<u64> {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        let k = ((kernel.dw_high_date_time as u64) << 32) | (kernel.dw_low_date_time as u64);
+        let u = ((user.dw_high_date_time as u64) << 32) | (user.dw_low_date_time as u64);
+        Some(k.saturating_add(u))
+    }
+
+    unsafe fn set_eco_qos(handle: isize, control_mask: u32, state_mask: u32) -> bool {
         let state = ProcessPowerThrottlingState {
             version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             control_mask,
             state_mask,
         };
-        let _ = SetProcessInformation(
+        SetProcessInformation(
             handle,
             PROCESS_POWER_THROTTLING,
             &state as *const ProcessPowerThrottlingState as *const c_void,
             size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0
+    }
+
+    /// Disables both EcoQoS speed throttling AND Windows 11's 15.6ms timer-resolution
+    /// throttling for unfocused/secondary-monitor video windows (falls back cleanly on Win10).
+    unsafe fn disable_throttling_and_timer_cap(handle: isize) {
+        let full_mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        if !set_eco_qos(handle, full_mask, 0) {
+            let _ = set_eco_qos(handle, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+        }
+        let mem = MemoryPriorityInformation {
+            memory_priority: MEMORY_PRIORITY_NORMAL,
+        };
+        let _ = SetProcessInformation(
+            handle,
+            PROCESS_MEMORY_PRIORITY,
+            &mem as *const MemoryPriorityInformation as *const c_void,
+            size_of::<MemoryPriorityInformation>() as u32,
         );
+        let _ = SetProcessPriorityBoost(handle, 0);
     }
 
     unsafe fn detect_fullscreen_pid() -> Option<u32> {
@@ -302,8 +509,10 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
         let mut pe: ProcessEntry32W = zeroed();
         pe.dw_size = size_of::<ProcessEntry32W>() as u32;
 
-        // First pass: collect all Edgia msedge.exe PIDs and their roles.
+        // First pass: collect all Edgia msedge.exe PIDs, roles, and CPU tick totals.
         let mut edgia_procs: Vec<(u32, EdgeProcessRole)> = Vec::new();
+        let mut cpu_ticks: HashMap<u32, u64> = HashMap::new();
+        let mut audio_pids: Vec<u32> = Vec::new();
         if Process32FirstW(snap, &mut pe) != 0 {
             loop {
                 let end = pe
@@ -325,6 +534,16 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
                                 if fs_pid == Some(pe.th32_process_id) {
                                     stats.native_fullscreen_detected = true;
                                 }
+                                if role == EdgeProcessRole::AudioService {
+                                    audio_pids.push(pe.th32_process_id);
+                                }
+                                if role == EdgeProcessRole::AudioService
+                                    || role == EdgeProcessRole::Renderer
+                                {
+                                    if let Some(ticks) = query_process_cpu_ticks(h) {
+                                        cpu_ticks.insert(pe.th32_process_id, ticks);
+                                    }
+                                }
                                 edgia_procs.push((pe.th32_process_id, role));
                             }
                         }
@@ -338,9 +557,55 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
         }
         let _ = CloseHandle(snap);
 
+        let now = Instant::now();
+        let (elapsed_100ns, inferred_audio_active, renderer_deltas) = {
+            let mut tracker = global_cpu_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (elapsed, audio_active) = tracker.update_samples(now, &cpu_ticks, &audio_pids);
+            let r_deltas: Vec<(u32, u64)> = edgia_procs
+                .iter()
+                .filter(|(_, role)| *role == EdgeProcessRole::Renderer)
+                .map(|(pid, _)| (*pid, tracker.delta_for(*pid)))
+                .collect();
+            (elapsed, audio_active, r_deltas)
+        };
+
+        stats.inferred_audio_active = inferred_audio_active;
         let fullscreen_active =
             video_mode == VideoQosMode::Fullscreen || stats.native_fullscreen_detected;
-        let playing_or_fs = fullscreen_active || video_mode == VideoQosMode::Playing;
+        let playback_active = meet_active
+            || fullscreen_active
+            || video_mode == VideoQosMode::Playing
+            || inferred_audio_active;
+        stats.high_priority_active = playback_active;
+
+        let core_target_prio = if playback_active {
+            HIGH_PRIORITY_CLASS
+        } else {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        };
+
+        // Keep edgier-shield.exe itself ahead of background CPU saturation too.
+        let self_handle = GetCurrentProcess();
+        if GetPriorityClass(self_handle) != core_target_prio {
+            let _ = SetPriorityClass(self_handle, core_target_prio);
+        }
+        disable_throttling_and_timer_cap(self_handle);
+
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let (high_renderers, runaway_renderers) = if playback_active {
+            select_high_priority_renderers(
+                &renderer_deltas,
+                elapsed_100ns,
+                logical_cpus,
+                MAX_HIGH_PRIORITY_RENDERERS,
+            )
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
 
         for (pid, role) in edgia_procs {
             stats.inspected += 1;
@@ -356,39 +621,42 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
                 EdgeProcessRole::Browser
                 | EdgeProcessRole::Gpu
                 | EdgeProcessRole::AudioService
-                | EdgeProcessRole::NetworkService => {
-                    // Permanently protect Edgia's browser shell, GPU decoder/compositor, audio,
-                    // and network stack at AboveNormal + EcoQoS OFF (immune to background CPU load).
-                    if GetPriorityClass(h) != ABOVE_NORMAL_PRIORITY_CLASS {
-                        let _ = SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);
+                | EdgeProcessRole::NetworkService
+                | EdgeProcessRole::MediaUtility => {
+                    // During active video/Meet playback, promote the lean real-time media pipeline
+                    // to HIGH_PRIORITY_CLASS (13) so it strictly preempts Normal (8) and AboveNormal (10)
+                    // workloads under 100% CPU load; drop cleanly to AboveNormal (10) when idle.
+                    if GetPriorityClass(h) != core_target_prio {
+                        let _ = SetPriorityClass(h, core_target_prio);
                     }
-                    set_eco_qos(h, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+                    disable_throttling_and_timer_cap(h);
                     stats.core_boosted += 1;
                 }
                 EdgeProcessRole::Renderer => {
                     let cur_prio = GetPriorityClass(h);
-                    if meet_active {
+                    if playback_active && high_renderers.contains(&pid) {
+                        if cur_prio != HIGH_PRIORITY_CLASS {
+                            let _ = SetPriorityClass(h, HIGH_PRIORITY_CLASS);
+                        }
+                        disable_throttling_and_timer_cap(h);
+                        stats.renderers_boosted += 1;
+                    } else if playback_active && (meet_active || runaway_renderers.contains(&pid)) {
+                        // Safety cap for runaway JS tabs (>=50% total CPU) or secondary Meet renderers:
+                        // AboveNormal (10) prevents OS starvation while staying responsive.
                         if cur_prio != ABOVE_NORMAL_PRIORITY_CLASS {
                             let _ = SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);
                         }
-                        set_eco_qos(h, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+                        disable_throttling_and_timer_cap(h);
                         stats.renderers_boosted += 1;
-                    } else if playing_or_fs {
-                        // Never force EcoQoS ON for renderers (especially on multi-monitor setups where
-                        // an unfocused video window can be marked Idle by Chromium). Instead ensure active
-                        // normal/elevated renderers stay free of Windows EcoQoS throttling.
-                        if cur_prio == NORMAL_PRIORITY_CLASS || cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
-                            set_eco_qos(h, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
-                            stats.renderers_boosted += 1;
-                        } else {
-                            set_eco_qos(h, 0, 0);
-                        }
                     } else {
-                        // Idle: return renderer priority & EcoQoS control back to Windows/Chromium defaults.
-                        if cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
+                        // Demote non-playing renderers from High/AboveNormal back to Normal (8) so
+                        // background tabs never steal CPU from the active video pipeline.
+                        // Never force EcoQoS ON on renderers (protects multi-monitor unfocused video).
+                        if cur_prio == HIGH_PRIORITY_CLASS || cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
                             let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
+                            stats.renderers_demoted += 1;
                         }
-                        set_eco_qos(h, 0, 0);
+                        let _ = set_eco_qos(h, 0, 0);
                     }
                 }
                 EdgeProcessRole::Other => {}
@@ -428,6 +696,14 @@ mod tests {
             EdgeProcessRole::NetworkService
         );
         assert_eq!(
+            classify_edge_command_line(r#""msedge.exe" --type=utility --utility-sub-type=video_capture.mojom.VideoCaptureService"#),
+            EdgeProcessRole::MediaUtility
+        );
+        assert_eq!(
+            classify_edge_command_line(r#""msedge.exe" --type=utility --utility-sub-type=media.mojom.MediaFoundationService"#),
+            EdgeProcessRole::MediaUtility
+        );
+        assert_eq!(
             classify_edge_command_line(r#""msedge.exe" --type=renderer --lang=en-US"#),
             EdgeProcessRole::Renderer
         );
@@ -437,5 +713,53 @@ mod tests {
     fn filters_strictly_to_edgier_profile() {
         assert!(is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="D:\TestData\Edgier\profile""#));
         assert!(!is_edgier_profile_cmdline(r#"msedge.exe --user-data-dir="D:\TestData\Microsoft\Edge\User Data""#));
+    }
+
+    #[test]
+    fn selects_active_video_renderers_and_guards_against_runaway_js() {
+        let elapsed_2s = 20_000_000u64; // 2.0s in 100ns ticks
+        let samples = vec![
+            (101, 100_000),       // 0.5% of 1 core -> idle, ignore
+            (102, 2_000_000),     // 10% of 1 core -> active video tab #2
+            (103, 5_000_000),     // 25% of 1 core -> active video tab #1
+            (104, 1_000_000),     // 5% of 1 core -> active video tab #3
+            (105, 600_000),       // 3% of 1 core -> 4th active, exceeds max_count=3
+            (106, 100_000_000),   // 500% of 1 core on 8-core box (62.5% machine) -> runaway guard!
+        ];
+        let (high, runaway) = select_high_priority_renderers(&samples, elapsed_2s, 8, 3);
+        assert!(high.contains(&103));
+        assert!(high.contains(&102));
+        assert!(high.contains(&104));
+        assert!(!high.contains(&101));
+        assert!(!high.contains(&105));
+        assert!(!high.contains(&106));
+        assert!(runaway.contains(&106));
+    }
+
+    #[test]
+    fn infers_audio_playback_with_hysteresis_and_expires_cleanly() {
+        let mut tracker = QosCpuTracker::default();
+        let t0 = Instant::now();
+
+        let mut s0 = HashMap::new();
+        s0.insert(500, 10_000_000);
+        let (e0, a0) = tracker.update_samples(t0, &s0, &[500]);
+        assert_eq!(e0, 0);
+        assert!(!a0);
+
+        // 2s later: AudioService burned 0.10s (5% of 1 core) -> playback inferred!
+        let mut s1 = HashMap::new();
+        s1.insert(500, 11_000_000);
+        let (e1, a1) = tracker.update_samples(t0 + Duration::from_secs(2), &s1, &[500]);
+        assert!(e1 > 0);
+        assert!(a1);
+
+        // 3s later (still within 6s hold): AudioService silent -> still held briefly
+        let (_, a2) = tracker.update_samples(t0 + Duration::from_secs(5), &s1, &[500]);
+        assert!(a2);
+
+        // 7s after active burst: hold expired -> drops back to idle
+        let (_, a3) = tracker.update_samples(t0 + Duration::from_secs(9), &s1, &[500]);
+        assert!(!a3);
     }
 }

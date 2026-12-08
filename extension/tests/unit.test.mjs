@@ -31,7 +31,8 @@ import {
   isTrackerCookie,
   evaluateBackgroundInPrivateTab,
   shouldPromptWindowIsolation,
-  shouldPrivateLockEngage
+  shouldPrivateLockEngage,
+  computeAggregateVideoQosState
 } from '../background/service-worker.js';
 
 const require = createRequire(import.meta.url);
@@ -1949,4 +1950,11 @@ test('Nav-Guard Zero-Reflow Proof: clicking video/play controls performs ZERO ge
     }
   }
   assert.equal(reflowCalls, 0, `expected 0 forced reflows on video click, got ${reflowCalls}`);
+});
+
+test('Video QoS aggregator: prioritizes fullscreen > playing/audible > idle across tabs', () => {
+  assert.equal(computeAggregateVideoQosState(new Map(), new Set()), 'idle');
+  assert.equal(computeAggregateVideoQosState(new Map(), new Set([42])), 'playing');
+  assert.equal(computeAggregateVideoQosState(new Map([[1, 'playing']]), new Set()), 'playing');
+  assert.equal(computeAggregateVideoQosState(new Map([[1, 'playing'], [2, 'fullscreen']]), new Set([42])), 'fullscreen');
 });

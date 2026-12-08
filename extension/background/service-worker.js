@@ -940,15 +940,22 @@ async function refreshActionBadge(force = false) {
 let meetQosActive = false;
 let meetManualForce = null; // null = auto, true/false = manual override
 const activeVideoTabs = new Map(); // tabId -> 'playing' | 'fullscreen'
+const audibleTabs = new Set(); // tabId of any currently audible tab (fallback for InPrivate/custom players)
 let lastReportedVideoQosState = 'idle';
 
-function getAggregateVideoState() {
-  let hasPlaying = false;
-  for (const st of activeVideoTabs.values()) {
-    if (st === 'fullscreen') return 'fullscreen';
-    if (st === 'playing') hasPlaying = true;
+export function computeAggregateVideoQosState(videoTabStates, audibleTabIds) {
+  let hasPlaying = Boolean(audibleTabIds && audibleTabIds.size > 0);
+  if (videoTabStates) {
+    for (const st of videoTabStates.values()) {
+      if (st === 'fullscreen') return 'fullscreen';
+      if (st === 'playing') hasPlaying = true;
+    }
   }
   return hasPlaying ? 'playing' : 'idle';
+}
+
+function getAggregateVideoState() {
+  return computeAggregateVideoQosState(activeVideoTabs, audibleTabs);
 }
 
 function syncVideoQosState() {
@@ -959,6 +966,15 @@ function syncVideoQosState() {
     method: 'POST',
     body: { state: agg },
     timeoutMs: 1200
+  }).catch(() => {});
+}
+
+if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
+  chrome.tabs.query({ audible: true }).then((tabs) => {
+    for (const t of tabs || []) {
+      if (typeof t?.id === 'number') audibleTabs.add(t.id);
+    }
+    if (audibleTabs.size > 0) syncVideoQosState();
   }).catch(() => {});
 }
 
@@ -1363,6 +1379,14 @@ function scheduleAutoSyncPinnedTabs() {
   }
   if (chrome.tabs?.onUpdated) {
     chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+      if (typeof info.audible === 'boolean') {
+        if (info.audible) {
+          audibleTabs.add(tabId);
+        } else {
+          audibleTabs.delete(tabId);
+        }
+        syncVideoQosState();
+      }
       if (info.url && isStartupExtensionOnboardingTab({
         url: info.url,
         openerTabId: tab?.openerTabId,
@@ -1433,7 +1457,9 @@ function scheduleAutoSyncPinnedTabs() {
       recentDetachedTabs.delete(tabId);
       eagerPreloadedPinnedTabIds.delete(tabId);
       pinnedTabLastWakeAt.delete(tabId);
-      if (activeVideoTabs.delete(tabId)) {
+      const hadVideo = activeVideoTabs.delete(tabId);
+      const hadAudio = audibleTabs.delete(tabId);
+      if (hadVideo || hadAudio) {
         syncVideoQosState();
       }
       if (meetQosActive) {
