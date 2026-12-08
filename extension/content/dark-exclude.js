@@ -42,10 +42,8 @@
   if (typeof document === 'undefined' || typeof window === 'undefined') {
     return;
   }
-  // Skip tiny/hidden ad, tracking, and dedicated video-player embed iframes immediately (0ms overhead)
-  if (window !== window.top) {
-    const href = String(location.href || '');
-    if (href === 'about:blank' || href.startsWith('javascript:')) return;
+  // Skip dedicated video-player surfaces (both iframe and top-level) plus tiny/hidden ad iframes (0ms overhead)
+  {
     const lowerHost = String(location.hostname || '').toLowerCase();
     const lowerPath = String(location.pathname || '').toLowerCase();
     if (
@@ -54,8 +52,12 @@
     ) {
       return;
     }
-    if (window.innerWidth > 0 && window.innerHeight > 0 && window.innerWidth < 120 && window.innerHeight < 80) {
-      return;
+    if (window !== window.top) {
+      const href = String(location.href || '');
+      if (href === 'about:blank' || href.startsWith('javascript:')) return;
+      if (window.innerWidth > 0 && window.innerHeight > 0 && window.innerWidth < 120 && window.innerHeight < 80) {
+        return;
+      }
     }
   }
 
@@ -1214,7 +1216,13 @@
 
   function isVideoPlaybackActive() {
     const st = document.documentElement?.dataset?.edgierVideoState;
-    return st === 'playing' || st === 'fullscreen';
+    if (st === 'playing' || st === 'fullscreen') return true;
+    const vids = document.getElementsByTagName('video');
+    for (let i = 0; i < vids.length; i++) {
+      const v = vids[i];
+      if (v && !v.paused && !v.ended && v.readyState >= 2) return true;
+    }
+    return false;
   }
 
   function scheduleRebuild(forceRescue = false) {
@@ -1466,7 +1474,7 @@
     if (document.readyState === 'loading') {
       // Progressive-render fallback: if a slow resource delays DOMContentLoaded, transform stylesheets once body exists
       const tryProgressiveDark = () => {
-        if (!isExcluded && !document.documentElement?.dataset?.edgierDarkState && document.body) {
+        if (!isExcluded && !isVideoPlaybackActive() && !document.documentElement?.dataset?.edgierDarkState && document.body) {
           lastSheetCount = document.styleSheets.length;
           rebuildDynamicDarkCss(false);
         }
@@ -1480,7 +1488,7 @@
           // Safety fallback for heavy sites whose third-party pixels delay window.load past 1.2s:
           // guarantees WCAG 2.1 AA contrast & bright-surface rescue runs without waiting forever.
           setTimeout(() => {
-            if (!isExcluded && !isNativeDark && lastRescueAt === 0) {
+            if (!isExcluded && !isNativeDark && !isVideoPlaybackActive() && lastRescueAt === 0) {
               scheduleComputedContrastRescue(true);
             }
           }, 1200);
@@ -1488,7 +1496,7 @@
       }, { once: true });
     }
     window.addEventListener('load', () => {
-      if (!isExcluded) {
+      if (!isExcluded && !isVideoPlaybackActive()) {
         if (isNativeDark || document.styleSheets.length !== lastSheetCount || !document.getElementById(DYNAMIC_STYLE_ID)) {
           lastSheetCount = document.styleSheets.length;
           rebuildDynamicDarkCss(true);

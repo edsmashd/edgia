@@ -528,7 +528,13 @@
 
   function isVideoPlaybackActive() {
     const st = document.documentElement?.dataset?.edgierVideoState;
-    return st === 'playing' || st === 'fullscreen';
+    if (st === 'playing' || st === 'fullscreen') return true;
+    const vids = document.getElementsByTagName('video');
+    for (let i = 0; i < vids.length; i++) {
+      const v = vids[i];
+      if (v && !v.paused && !v.ended && v.readyState >= 2) return true;
+    }
+    return false;
   }
 
   function collapseEmptyAdSlots() {
@@ -609,15 +615,18 @@
 
   function scheduleCookieHybrid() {
     const host = String(window.location.hostname || '').toLowerCase();
+    if (/^(player\.vimeo\.com|player\.twitch\.tv|iframe\.mediadelivery\.net|iframe\.videodelivery\.net|iframe\.cloudflarestream\.com|fast\.wistia\.net)$/i.test(host)) {
+      return;
+    }
     if (!isRealtimeAppHost(host)) {
       scheduleIdleCollapse();
       ensureCollapseObserver();
       window.addEventListener('load', () => scheduleIdleCollapse(), { once: true });
     }
     if (AUTH_CONSENT_SKIP_HOSTS.has(host)) return;
-    runTier1Reject();
-    setTimeout(runTier1Reject, 500);
-    setTimeout(runTier2StubbornFallback, 1200);
+    if (!isVideoPlaybackActive()) runTier1Reject();
+    setTimeout(() => { if (!isVideoPlaybackActive()) runTier1Reject(); }, 500);
+    setTimeout(() => { if (!isVideoPlaybackActive()) runTier2StubbornFallback(); }, 1200);
   }
 
   if (document.readyState === 'loading') {

@@ -2292,6 +2292,76 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     (trimmed.to_ascii_lowercase(), default_port)
 }
 
+/// RFC 8305-style staggered Happy Eyeballs TCP connect across candidate IPs.
+/// Eliminates 5s-21s blackholed-IP stalls on multi-IP CDNs (Fastly, OVH, Cloudflare, Akamai)
+/// by racing up to 6 addresses with a 200ms stagger and returning the winning address first.
+async fn connect_happy_eyeballs(
+    addrs: &[SocketAddr],
+    stagger: Duration,
+) -> io::Result<(SocketAddr, TcpStream)> {
+    let candidates: Vec<SocketAddr> = addrs.iter().copied().take(6).collect();
+    if candidates.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no candidate socket addresses",
+        ));
+    }
+    let mut join_set: tokio::task::JoinSet<(SocketAddr, io::Result<TcpStream>)> =
+        tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err: Option<io::Error> = None;
+
+    let spawn_next = |set: &mut tokio::task::JoinSet<(SocketAddr, io::Result<TcpStream>)>,
+                      idx: &mut usize| {
+        if *idx < candidates.len() {
+            let addr = candidates[*idx];
+            *idx += 1;
+            set.spawn(async move { (addr, TcpStream::connect(addr).await) });
+        }
+    };
+
+    spawn_next(&mut join_set, &mut next_idx);
+
+    while !join_set.is_empty() || next_idx < candidates.len() {
+        if next_idx < candidates.len() {
+            match tokio::time::timeout(stagger, join_set.join_next()).await {
+                Ok(Some(Ok((addr, Ok(stream))))) => {
+                    join_set.abort_all();
+                    return Ok((addr, stream));
+                }
+                Ok(Some(Ok((_addr, Err(err))))) => {
+                    last_err = Some(err);
+                    // Immediate failover to the next IP when an attempt fails fast (e.g. ECONNREFUSED)
+                    spawn_next(&mut join_set, &mut next_idx);
+                }
+                Ok(Some(Err(_join_err))) => {
+                    spawn_next(&mut join_set, &mut next_idx);
+                }
+                Ok(None) | Err(_) => {
+                    // Stagger elapsed while earlier attempt is still pending: race the next IP
+                    spawn_next(&mut join_set, &mut next_idx);
+                }
+            }
+        } else {
+            match join_set.join_next().await {
+                Some(Ok((addr, Ok(stream)))) => {
+                    join_set.abort_all();
+                    return Ok((addr, stream));
+                }
+                Some(Ok((_addr, Err(err)))) => {
+                    last_err = Some(err);
+                }
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::TimedOut, "all upstream TCP connect attempts failed")
+    }))
+}
+
 async fn connect_upstream_tcp(
     host: &str,
     port: u16,
@@ -2317,7 +2387,7 @@ async fn connect_upstream_tcp(
     if !has_test_override && !is_loopback {
         let key = (resolved_host.to_ascii_lowercase(), resolved_port);
         let cache = dns_cache();
-        let addrs = if let Some(cached) = cache.get(&key).await {
+        let mut addrs = if let Some(cached) = cache.get(&key).await {
             cached
         } else {
             let mut list: Vec<SocketAddr> =
@@ -2332,8 +2402,14 @@ async fn connect_upstream_tcp(
             list
         };
         if !addrs.is_empty() {
-            match TcpStream::connect(&addrs[..]).await {
-                Ok(stream) => {
+            match connect_happy_eyeballs(&addrs, Duration::from_millis(200)).await {
+                Ok((winner, stream)) => {
+                    // Promote winning healthy IP to index 0 so future connections skip blackholed IPs.
+                    if addrs.first().copied() != Some(winner) {
+                        addrs.retain(|a| *a != winner);
+                        addrs.insert(0, winner);
+                        cache.insert(key, addrs).await;
+                    }
                     let _ = stream.set_nodelay(true);
                     return Ok(stream);
                 }
@@ -2344,7 +2420,11 @@ async fn connect_upstream_tcp(
         }
     }
 
-    let stream = TcpStream::connect((resolved_host.as_str(), resolved_port)).await?;
+    let fallback_addrs: Vec<SocketAddr> =
+        tokio::net::lookup_host((resolved_host.as_str(), resolved_port))
+            .await?
+            .collect();
+    let (_, stream) = connect_happy_eyeballs(&fallback_addrs, Duration::from_millis(200)).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -2628,5 +2708,21 @@ mod tests {
             Some("https://example.com/video/123")
         ));
         assert!(is_distinct_media_host("cdn-media.storage.example.net", None));
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_fails_over_past_dead_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+        let good_addr = listener.local_addr().expect("local addr");
+        // Bind and immediately drop a second socket to get a guaranteed refused port
+        let dead_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").await.expect("bind temp");
+            tmp.local_addr().expect("temp addr").port()
+        };
+        let dead_addr: SocketAddr = format!("127.0.0.1:{dead_port}").parse().expect("dead addr");
+        let (winner, _stream) = connect_happy_eyeballs(&[dead_addr, good_addr], Duration::from_millis(50))
+            .await
+            .expect("happy eyeballs should connect to healthy second addr");
+        assert_eq!(winner, good_addr);
     }
 }

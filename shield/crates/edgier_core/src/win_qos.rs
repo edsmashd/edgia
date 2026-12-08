@@ -101,6 +101,7 @@ pub struct QosSweepStats {
     pub renderers_demoted: usize,
 }
 
+#[allow(dead_code)]
 const MAX_HIGH_PRIORITY_RENDERERS: usize = 3;
 const AUDIO_ACTIVE_HOLD: Duration = Duration::from_secs(6);
 const MIN_CPU_DELTA_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
@@ -558,17 +559,11 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
         let _ = CloseHandle(snap);
 
         let now = Instant::now();
-        let (elapsed_100ns, inferred_audio_active, renderer_deltas) = {
+        let (_elapsed_100ns, inferred_audio_active) = {
             let mut tracker = global_cpu_tracker()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let (elapsed, audio_active) = tracker.update_samples(now, &cpu_ticks, &audio_pids);
-            let r_deltas: Vec<(u32, u64)> = edgia_procs
-                .iter()
-                .filter(|(_, role)| *role == EdgeProcessRole::Renderer)
-                .map(|(pid, _)| (*pid, tracker.delta_for(*pid)))
-                .collect();
-            (elapsed, audio_active, r_deltas)
+            tracker.update_samples(now, &cpu_ticks, &audio_pids)
         };
 
         stats.inferred_audio_active = inferred_audio_active;
@@ -580,32 +575,20 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
             || inferred_audio_active;
         stats.high_priority_active = playback_active;
 
-        let core_target_prio = if playback_active {
-            HIGH_PRIORITY_CLASS
-        } else {
-            ABOVE_NORMAL_PRIORITY_CLASS
-        };
+        // NEVER use HIGH_PRIORITY_CLASS (13) for browser/proxy processes: Windows dwm.exe
+        // runs at priority 13, so promoting 6-9 Edge/Shield processes to High fights the
+        // desktop compositor and starves newly focused Normal (8) tabs.
+        // Instead keep the lean real-time media core cleanly at ABOVE_NORMAL (10) (strictly
+        // below dwm.exe, strictly above Normal/BelowNormal background workloads) and let
+        // Chromium's own native foreground/audible scheduler manage Renderer priorities.
+        let core_target_prio = ABOVE_NORMAL_PRIORITY_CLASS;
 
-        // Keep edgier-shield.exe itself ahead of background CPU saturation too.
+        // Keep edgier-shield.exe itself at AboveNormal + unthrottled.
         let self_handle = GetCurrentProcess();
         if GetPriorityClass(self_handle) != core_target_prio {
             let _ = SetPriorityClass(self_handle, core_target_prio);
         }
         disable_throttling_and_timer_cap(self_handle);
-
-        let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let (high_renderers, runaway_renderers) = if playback_active {
-            select_high_priority_renderers(
-                &renderer_deltas,
-                elapsed_100ns,
-                logical_cpus,
-                MAX_HIGH_PRIORITY_RENDERERS,
-            )
-        } else {
-            (HashSet::new(), HashSet::new())
-        };
 
         for (pid, role) in edgia_procs {
             stats.inspected += 1;
@@ -623,9 +606,6 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
                 | EdgeProcessRole::AudioService
                 | EdgeProcessRole::NetworkService
                 | EdgeProcessRole::MediaUtility => {
-                    // During active video/Meet playback, promote the lean real-time media pipeline
-                    // to HIGH_PRIORITY_CLASS (13) so it strictly preempts Normal (8) and AboveNormal (10)
-                    // workloads under 100% CPU load; drop cleanly to AboveNormal (10) when idle.
                     if GetPriorityClass(h) != core_target_prio {
                         let _ = SetPriorityClass(h, core_target_prio);
                     }
@@ -634,29 +614,25 @@ pub fn apply_edgier_qos_sweep(meet_active: bool, video_mode: VideoQosMode) -> Qo
                 }
                 EdgeProcessRole::Renderer => {
                     let cur_prio = GetPriorityClass(h);
-                    if playback_active && high_renderers.contains(&pid) {
-                        if cur_prio != HIGH_PRIORITY_CLASS {
-                            let _ = SetPriorityClass(h, HIGH_PRIORITY_CLASS);
-                        }
-                        disable_throttling_and_timer_cap(h);
-                        stats.renderers_boosted += 1;
-                    } else if playback_active && (meet_active || runaway_renderers.contains(&pid)) {
-                        // Safety cap for runaway JS tabs (>=50% total CPU) or secondary Meet renderers:
-                        // AboveNormal (10) prevents OS starvation while staying responsive.
+                    if meet_active {
                         if cur_prio != ABOVE_NORMAL_PRIORITY_CLASS {
                             let _ = SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);
                         }
                         disable_throttling_and_timer_cap(h);
                         stats.renderers_boosted += 1;
                     } else {
-                        // Demote non-playing renderers from High/AboveNormal back to Normal (8) so
-                        // background tabs never steal CPU from the active video pipeline.
-                        // Never force EcoQoS ON on renderers (protects multi-monitor unfocused video).
+                        // Match Stock Edge renderer scheduling: never starve newly focused tabs
+                        // behind High-priority sibling renderers, and never force EcoQoS ON.
                         if cur_prio == HIGH_PRIORITY_CLASS || cur_prio == ABOVE_NORMAL_PRIORITY_CLASS {
                             let _ = SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
                             stats.renderers_demoted += 1;
                         }
-                        let _ = set_eco_qos(h, 0, 0);
+                        if playback_active && cur_prio == NORMAL_PRIORITY_CLASS {
+                            disable_throttling_and_timer_cap(h);
+                            stats.renderers_boosted += 1;
+                        } else {
+                            let _ = set_eco_qos(h, 0, 0);
+                        }
                     }
                 }
                 EdgeProcessRole::Other => {}
