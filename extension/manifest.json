@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Edgia Companion",
-  "version": "0.1.45",
+  "version": "0.1.46",
   "description": "Edgia Control Center: local ad/tracker shield, Popup Guard, Media Picker, Private Lock, Vault, and Google account pinning.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAy3z+LGYH1JfpSfjujBbLECSGvB1o8tEIFG8adjsiaA2OGVLh1PNNw0/ISwlTL1c2Qmc6JVHH7geaotbLzagkCTX0Sn0ZzIMysCoq2IW8PScHuwcIIOQ8e/gzSoNE3YCwIbse5i4eCU/49zg3zfSWbS38Kx47u2QbKLdMA3xwMyjJYvIFTMYHeI0oLosg6IJwdsysJtyRoxkoWTeckKOIdxzsorBd6jMX+gZ50mvGn7gs7HNfd0yY9SomFoknx/duPI9JMyVQcj8NxfFs/a5K8xkCCofs4IklERrOxdqxSDR6Wor7gSVUPaWHyrMgF5ypGHqpneif5Ju2em8RUyLhSQIDAQAB",
   "incognito": "spanning",
