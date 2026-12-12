@@ -142,6 +142,45 @@ async fn api_request(
     Ok((status, json_val))
 }
 
+#[cfg(windows)]
+fn memory_snapshot() -> Option<Value> {
+    // MEMORYSTATUSEX, in the field order defined by Windows.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+    }
+    let mut status = Status {
+        length: std::mem::size_of::<Status>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: writable, initialized MEMORYSTATUSEX with its size set above.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(json!({
+        "ramMiB": status.avail_phys >> 20,
+        "commitMiB": status.avail_page_file >> 20
+    }))
+}
+
+#[cfg(not(windows))]
+fn memory_snapshot() -> Option<Value> {
+    None
+}
+
 pub async fn dispatch_message(req: NativeMessageEnvelope) -> NativeResponseEnvelope {
     let id = req.id.clone();
     let api_port = api_port_from_env();
@@ -149,6 +188,10 @@ pub async fn dispatch_message(req: NativeMessageEnvelope) -> NativeResponseEnvel
     let paths = EdgierPaths::resolve();
 
     match req.op.as_str() {
+        "memory.status" => match memory_snapshot() {
+            Some(data) => NativeResponseEnvelope::ok(id, data),
+            None => NativeResponseEnvelope::err(id, "unavailable", "memory status unavailable".to_string()),
+        },
         "ping" => NativeResponseEnvelope::ok(
             id,
             json!({

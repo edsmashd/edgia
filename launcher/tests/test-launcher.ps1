@@ -95,7 +95,7 @@ Assert-True (-not ($defaultJson.edge_args -contains '--process-per-site')) 'must
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--disable-features=*MediaFoundationVideoCapture*' }).Count -eq 1) 'must disable MediaFoundationVideoCapture so Windows 11 UVC webcams use DirectShow instead of hanging on E_PENDING'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '*WebContentsForceDark*' }).Count -eq 0) 'WebContentsForceDark must not be passed by default (handled by Perceptual OKLCH engine)'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--enable-features=*PlatformHEVCDecoderSupport*' }).Count -eq 1) 'missing PlatformHEVCDecoderSupport by default'
-Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--disable-features=*BackgroundVideoTrackOptimization*' }).Count -eq 1) 'default mode must disable BackgroundVideoTrackOptimization to prevent tab-return video decoder tear-down and backward seeks'
+Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--disable-features=*BackgroundVideoTrackOptimization*' }).Count -eq 0) 'default mode must allow background video optimization'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--user-data-dir=*' }).Count -eq 1) 'missing --user-data-dir'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--proxy-server="http://127.0.0.1:18420"' }).Count -eq 1) 'missing --proxy-server'
 Assert-True (@($defaultJson.edge_args | Where-Object { $_ -like '--proxy-bypass-list="*<-loopback>;127.0.0.1;localhost*googlevideo.com*meet.google.com*realtime-pa.clients6.google.com*www.gstatic.com*"' }).Count -eq 1) 'missing --proxy-bypass-list with googlevideo.com, Meet, and www.gstatic.com'
@@ -117,7 +117,7 @@ $agentJson = Invoke-ScriptCapture -ScriptPath $launchScript -Arguments @('-Agent
 Assert-True ($agentJson.edge_args -contains '--remote-debugging-port=9222') '-AgentMode missing remote-debugging-port'
 Assert-True ($agentJson.edge_args -contains '--remote-debugging-address=127.0.0.1') '-AgentMode missing remote-debugging-address'
 Assert-True ($agentJson.edge_args -contains '--disable-background-timer-throttling') '-AgentMode missing background timer throttling flag'
-Assert-True (@($agentJson.edge_args | Where-Object { $_ -like '--disable-features=*BackgroundVideoTrackOptimization*' }).Count -eq 1) '-AgentMode must disable BackgroundVideoTrackOptimization'
+Assert-True (@($agentJson.edge_args | Where-Object { $_ -like '--disable-features=*BackgroundVideoTrackOptimization*' }).Count -eq 0) '-AgentMode must allow background video optimization'
 Assert-True ($agentJson.agent_mode -eq $true) '-AgentMode dry-run summary missing agent_mode=true'
 Assert-True ($agentJson.mcp_url -like 'http://127.0.0.1:*/v1/agent/mcp') '-AgentMode missing mcp_url'
 

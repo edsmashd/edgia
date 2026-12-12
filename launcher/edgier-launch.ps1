@@ -436,7 +436,6 @@ $disableFeatures = @(
     'msEdgeRoundedContainers',
     'msWindows11MicaTitlebar',
     'TabHoverCardImages',
-    'BackgroundVideoTrackOptimization',
     'MediaFoundationVideoCapture'
 )
 $edgeArgs += "--disable-features=$($disableFeatures -join ',')"

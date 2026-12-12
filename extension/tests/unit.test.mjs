@@ -2207,3 +2207,38 @@ test('Meet Camera Guard: recovers transient NotReadable/Abort/Overconstrained er
   const relaxedDropDev = relaxVideoConstraints(strict, { dropExactDevice: true });
   assert.deepEqual(relaxedDropDev.video.deviceId, { ideal: 'cam-1' });
 });
+
+test('CSS fetcher bounds retained text and URLs, refreshes hits and accounts for racing requests', async () => {
+  const { createCssFetcher } = await import('../background/service-worker.js');
+  const calls = [];
+  const body = 'x'.repeat(1024 * 1024);
+  const get = createCssFetcher(async (url, options) => {
+    assert.equal(options.credentials, 'omit');
+    calls.push(url);
+    return { ok: true, text: async () => body };
+  });
+  await Promise.all([get('a'), get('a')]);
+  await get('b');
+  await get('c');
+  assert.equal((await get('a')).cssText, body);
+  await get('d'); // Four 1 Mi-character bodies plus keys exceed the budget.
+  await get('a');
+  await get('b');
+  assert.deepEqual(calls, ['a', 'a', 'b', 'c', 'd', 'b']);
+});
+
+test('CSS fetcher retains at most 200 small sheets and never caches oversized responses', async () => {
+  const { createCssFetcher } = await import('../background/service-worker.js');
+  let calls = 0;
+  const get = createCssFetcher(async url => {
+    calls++;
+    return { ok: true, text: async () => url === 'large' ? 'x'.repeat(2 * 1024 * 1024 + 1) : '' };
+  });
+  for (let i = 0; i <= 200; i++) await get(String(i));
+  await get('1');
+  await get('0');
+  assert.equal(calls, 202);
+  assert.equal((await get('large')).ok, false);
+  assert.equal((await get('large')).ok, false);
+  assert.equal(calls, 204);
+});
