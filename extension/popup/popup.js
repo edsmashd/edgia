@@ -880,6 +880,26 @@ for (const segBtn of document.querySelectorAll('#quality-segment .seg-btn')) {
   });
 }
 
+function renderWinFsSegment(mode) {
+  const clean = ['auto', 'always', 'off'].includes(mode) ? mode : 'auto';
+  for (const btn of document.querySelectorAll('#winfs-segment .seg-btn')) {
+    btn.classList.toggle('active', btn.dataset.winfs === clean);
+  }
+}
+
+async function refreshWinFsToggle() {
+  const local = await chrome.storage.local.get(['edgier_window_fullscreen_mode']);
+  renderWinFsSegment(local.edgier_window_fullscreen_mode || 'auto');
+}
+
+for (const segBtn of document.querySelectorAll('#winfs-segment .seg-btn')) {
+  segBtn.addEventListener('click', async () => {
+    const next = segBtn.dataset.winfs || 'auto';
+    renderWinFsSegment(next);
+    await chrome.storage.local.set({ edgier_window_fullscreen_mode: next });
+  });
+}
+
 async function refreshNavGuardPill() {
   const sw = $('nav-guard-btn');
   const sub = $('nav-guard-sub');
@@ -1281,6 +1301,7 @@ async function init() {
     refreshPrivateState(),
     refreshStartupPinned(),
     refreshQualityToggle(),
+    refreshWinFsToggle(),
     refreshMeetPill(),
     refreshNavGuardPill(),
     refreshNoAutoNewTabsPill(),

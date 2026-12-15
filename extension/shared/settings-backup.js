@@ -110,7 +110,10 @@ export function buildSettingsBackupPayload({ storageLocal = {}, shieldConfig = n
     dark_remember_per_site: storageLocal.edgier_dark_remember_per_site !== false,
     dark_site_overrides: storageLocal.edgier_dark_site_overrides && typeof storageLocal.edgier_dark_site_overrides === 'object'
       ? { ...storageLocal.edgier_dark_site_overrides }
-      : {}
+      : {},
+    window_fullscreen_mode: ['auto', 'always', 'off'].includes(storageLocal.edgier_window_fullscreen_mode)
+      ? storageLocal.edgier_window_fullscreen_mode
+      : 'auto'
   };
 
   if (storageLocal.edgier_google_config && typeof storageLocal.edgier_google_config === 'object') {
@@ -200,7 +203,10 @@ export function validateSettingsBackupPayload(raw) {
     edgier_dark_remember_per_site: s.dark_remember_per_site !== false,
     edgier_dark_site_overrides: s.dark_site_overrides && typeof s.dark_site_overrides === 'object'
       ? { ...s.dark_site_overrides }
-      : {}
+      : {},
+    edgier_window_fullscreen_mode: ['auto', 'always', 'off'].includes(s.window_fullscreen_mode)
+      ? s.window_fullscreen_mode
+      : 'auto'
   };
 
   if (s.google_config && typeof s.google_config === 'object') {

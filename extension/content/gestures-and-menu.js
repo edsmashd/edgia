@@ -1072,6 +1072,17 @@
           }
         );
       } else {
+        const isWinFsActive = document.documentElement?.getAttribute('data-edgier-winfs') === '1';
+        addItem(
+          isWinFsActive ? 'Exit Window Fullscreen' : 'Fullscreen in Window',
+          'Alt+Shift+F',
+          () => {
+            if (!isWinFsActive && media.el && typeof media.el.setAttribute === 'function') {
+              media.el.setAttribute('data-edgier-winfs-pick', '1');
+            }
+            window.dispatchEvent(new CustomEvent('edgier-winfs-toggle'));
+          }
+        );
         addItem(
           'Save video (Edgia)',
           'Scarlet',

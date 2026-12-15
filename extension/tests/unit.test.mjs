@@ -61,6 +61,12 @@ const {
   shouldUseExternalStallRecovery
 } = require('../content/video-quality-main.js');
 const { evaluateNavAction } = require('../content/nav-guard-main.js');
+const {
+  normalizeWindowFullscreenMode,
+  isWindowTiled,
+  shouldUseWindowFullscreen,
+  pickPlayerContainer
+} = require('../content/window-fullscreen-main.js');
 const { buildOnlyLightCss, buildVideoPlayerControlsFixCss, hostMatchesPattern, isProtectedControlSelector } = require('../content/dark-exclude.js');
 const {
   parseCssColor,
@@ -2241,4 +2247,48 @@ test('CSS fetcher retains at most 200 small sheets and never caches oversized re
   assert.equal((await get('large')).ok, false);
   assert.equal((await get('large')).ok, false);
   assert.equal(calls, 204);
+});
+
+test('Window Fullscreen: tiled detection handles 4-up TV quadrants, split-screen, and maximized windows', () => {
+  // 4-up quadrant on a 4K TV (3840x2120 avail)
+  assert.equal(isWindowTiled({ outerWidth: 1920, outerHeight: 1060, availWidth: 3840, availHeight: 2120 }), true);
+  // Half-screen left/right split
+  assert.equal(isWindowTiled({ outerWidth: 1920, outerHeight: 2120, availWidth: 3840, availHeight: 2120 }), true);
+  // Maximized window on Windows 11 (outerWidth slightly exceeds availWidth due to invisible borders)
+  assert.equal(isWindowTiled({ outerWidth: 3856, outerHeight: 2136, availWidth: 3840, availHeight: 2120 }), false);
+  // Near-full single window (92% x 95%)
+  assert.equal(isWindowTiled({ outerWidth: 3532, outerHeight: 2014, availWidth: 3840, availHeight: 2120 }), false);
+  // Invalid / zero metrics fail safe to false
+  assert.equal(isWindowTiled({ outerWidth: 0, outerHeight: 0, availWidth: 3840, availHeight: 2120 }), false);
+});
+
+test('Window Fullscreen: mode resolution and Shift modifier override matrix', () => {
+  assert.equal(normalizeWindowFullscreenMode('auto'), 'auto');
+  assert.equal(normalizeWindowFullscreenMode('ALWAYS'), 'always');
+  assert.equal(normalizeWindowFullscreenMode('off'), 'off');
+  assert.equal(normalizeWindowFullscreenMode('bogus'), 'auto');
+
+  // Auto mode: tiled -> window fullscreen; maximized -> monitor fullscreen
+  assert.equal(shouldUseWindowFullscreen({ mode: 'auto', isTiled: true, shiftKey: false }), true);
+  assert.equal(shouldUseWindowFullscreen({ mode: 'auto', isTiled: false, shiftKey: false }), false);
+  // Shift modifier inverts Auto mode in both directions
+  assert.equal(shouldUseWindowFullscreen({ mode: 'auto', isTiled: true, shiftKey: true }), false);
+  assert.equal(shouldUseWindowFullscreen({ mode: 'auto', isTiled: false, shiftKey: true }), true);
+
+  // Always mode + Shift override
+  assert.equal(shouldUseWindowFullscreen({ mode: 'always', isTiled: false, shiftKey: false }), true);
+  assert.equal(shouldUseWindowFullscreen({ mode: 'always', isTiled: false, shiftKey: true }), false);
+
+  // Off mode + Shift override
+  assert.equal(shouldUseWindowFullscreen({ mode: 'off', isTiled: true, shiftKey: false }), false);
+  assert.equal(shouldUseWindowFullscreen({ mode: 'off', isTiled: true, shiftKey: true }), true);
+});
+
+test('Window Fullscreen: pickPlayerContainer resolves known player wrapper without overshooting', () => {
+  const playerDiv = { id: 'movie_player', getBoundingClientRect: () => ({ width: 800, height: 450 }) };
+  const videoEl = {
+    closest: (sel) => (sel === '#movie_player' ? playerDiv : null),
+    getBoundingClientRect: () => ({ width: 800, height: 450 })
+  };
+  assert.equal(pickPlayerContainer(videoEl), playerDiv);
 });
