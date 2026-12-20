@@ -1,6 +1,6 @@
 # Edgia
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-4cc2ff.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-4cc2ff.svg)](LICENSE)
 ![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2011-0f172a.svg)
 ![Agent Ready: MCP + CDP](https://img.shields.io/badge/Agent%20Ready-MCP%20%2B%20CDP-10b981.svg)
 
@@ -189,4 +189,4 @@ cargo test --manifest-path shield\Cargo.toml
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Licensed under the MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE](LICENSE).
